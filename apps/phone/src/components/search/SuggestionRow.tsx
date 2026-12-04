@@ -76,7 +76,7 @@ export const SuggestionRow = memo(function SuggestionRow({ row, typed, roles, in
       accessibilityRole="button"
       android_ripple={material ? ripple : undefined}
       onPress={() => onActivate(row)}
-      onLongPress={(event: { nativeEvent: { pageX: number; pageY: number } }) => onMenu(row, { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY })}
+      onLongPress={menu.length ? (event: { nativeEvent: { pageX: number; pageY: number } }) => onMenu(row, { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY }) : undefined}
       delayLongPress={tabsMotion.longPress}
       {...screenReaderActions(menuActions)}
       style={({ pressed }) => [rowStyle, !material && pressed && highlightsPress ? { backgroundColor: roles.rowHighlight } : null]}
@@ -174,8 +174,7 @@ function PanelRowContent({ row, typed, roles }: { row: TrayRow; typed: string; r
           <QueryTitle title={row.title} typed={typed} roles={roles} lines={lines} style={styles.panelTitleText} />
         ) : (
           <Text style={[styles.panelTitleText, { color: roles.foregroundPrimary }]} numberOfLines={lines}>
-            {row.title}
-          </Text>
+            {row.title}\n          </Text>
         )}
         {detail ? (
           <Text style={[styles.panelDetail, { color: roles.foregroundSecondary }]} numberOfLines={1}>
@@ -242,7 +241,7 @@ const styles = StyleSheet.create({
   leading: { width: browseLayout.suggestionIconSlot, height: browseLayout.suggestionIconSlot, alignItems: "center", justifyContent: "center" },
   materialLeading: { width: MATERIAL_ROW_ICON, height: MATERIAL_ROW_ICON, alignItems: "center", justifyContent: "center" },
   label: { flex: 1, gap: space.hair },
-  detail: { flexDirection: "row", alignItems: "center", gap: space.xs },
+  detail: { flexDirection: "row", alignItems: "center\", gap: space.xs },
   detailText: { flexShrink: 1 },
   refine: { width: browseLayout.refineWidth, height: browseLayout.suggestionPitch, alignItems: "center", justifyContent: "center" },
   materialRefine: { width: materialSize.iconButton, height: materialSize.iconButton, alignItems: "center", justifyContent: "center" },

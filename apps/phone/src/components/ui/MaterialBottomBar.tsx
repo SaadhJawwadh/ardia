@@ -101,6 +101,7 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
             label="Tabs"
             value={{ text: `${count} ${count === 1 ? "tab" : "tabs"}` }}
             hint="Touch and hold for recent tabs."
+            longPressLabel={onLongPress ? "Recent Tabs" : undefined}
             scheme={scheme}
             {...screenReaderActions([
               { name: "activate", run: onTabs },
@@ -125,7 +126,7 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
           accessibilityValue={{ text: spokenAddress(address) }}
           accessibilityHint="Opens search with this page’s address. Touch and hold for the page menu."
           ref={addressField}
-          {...screenReaderActions([{ name: "activate", run: onAddress }, { name: "pageMenu", label: "Page Menu", run: openMenuFromField }])}
+          {...screenReaderActions([{ name: "activate", run: onAddress }, { name: "longpress", label: "Page Menu", run: openMenuFromField }])}
           android_ripple={field}
           onPress={onAddress}
           onLongPress={openMenuFromField}
@@ -201,6 +202,7 @@ function OverviewControls({ scheme, search, incognito, privateCount = 0, onClose
             onPressIn={haptics.barPress}
             onPress={switchDeckIncognito}
             onLongPress={closesIncognito && onLongPress ? () => onLongPress() : undefined}
+            longPressLabel={closesIncognito ? incognitoWords.closeIncognitoTabs : undefined}
           >
             <IncognitoEyes incognito={incognito} size={materialSize.icon} color={scheme.onSurfaceVariant} />
           </MaterialIconButton>
@@ -247,11 +249,11 @@ function OverviewControls({ scheme, search, incognito, privateCount = 0, onClose
             testID="materialDeckFab"
             icon="plus"
             label={fabLabel}
-            hint="Touch and hold for more options."
+            hint={menusShown ? "Touch and hold for more options." : undefined}
             scheme={scheme}
             onPressIn={haptics.barPress}
             onPress={newTab}
-            onLongPress={onLongPress ? () => onLongPress() : undefined}
+            onLongPress={menusShown && onLongPress ? () => onLongPress() : undefined}
           />
         )}
       </MenuTrigger>

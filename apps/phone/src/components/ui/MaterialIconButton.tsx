@@ -44,6 +44,7 @@ export type MaterialIconButtonProps = {
   onPress: (event: PressableEvent) => void;
   onPressIn?: (event: PressableEvent) => void;
   onLongPress?: (event: PressableEvent) => void;
+  longPressLabel?: string;
   buttonRef?: Ref<ViewInstance>;
 };
 
@@ -125,6 +126,7 @@ export function MaterialIconButton({
   onPress,
   onPressIn,
   onLongPress,
+  longPressLabel,
   buttonRef,
 }: MaterialIconButtonProps) {
   const theme = useMaterialTheme();
@@ -153,6 +155,7 @@ export function MaterialIconButton({
       onPressIn={onPressIn}
       onPress={onPress}
       onLongPress={onLongPress}
+      longPressLabel={longPressLabel}
       style={targetStyle}
     >
       <View

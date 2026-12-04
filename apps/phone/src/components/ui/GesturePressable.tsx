@@ -1,15 +1,12 @@
 import { useCallback, useRef, type Ref } from "react";
-import { Platform, type AccessibilityActionEvent, type ViewInstance } from "react-native";
-import { Pressable, type PressableEvent, type PressableProps } from "react-native-gesture-handler";
+import { Platform, type ViewInstance } from "react-native";
+import { Pressable, type PressableProps } from "react-native-gesture-handler";
+import { gesturePressableActionWiring } from "./gesturePressableActions";
 
-export type GesturePressableProps = Omit<PressableProps, "ref"> & { ref?: Ref<ViewInstance> };
-
-const ACTIVATE = "activate";
-
-function pressAtCenter(pageX: number, pageY: number, width: number, height: number): PressableEvent {
-  const touch = { identifier: 0, locationX: width / 2, locationY: height / 2, pageX: pageX + width / 2, pageY: pageY + height / 2, target: 0, timestamp: 0 };
-  return { nativeEvent: { ...touch, changedTouches: [], touches: [] } };
-}
+export type GesturePressableProps = Omit<PressableProps, "ref"> & {
+  ref?: Ref<ViewInstance>;
+  longPressLabel?: string;
+};
 
 function useViewRef(ref: Ref<ViewInstance> | undefined) {
   const view = useRef<ViewInstance | null>(null);
@@ -30,20 +27,25 @@ function useViewRef(ref: Ref<ViewInstance> | undefined) {
   return { view, keepView };
 }
 
-export function GesturePressable({ ref, accessibilityActions, onAccessibilityAction, ...props }: GesturePressableProps) {
+export function GesturePressable({ ref, accessibilityActions, onAccessibilityAction, longPressLabel, ...props }: GesturePressableProps) {
   const { view, keepView } = useViewRef(ref);
-  const { onPress, disabled } = props;
-  const ownsActivate = accessibilityActions?.some((action) => action.name === ACTIVATE) ?? false;
-  if (Platform.OS !== "android" || !onPress || ownsActivate) {
+  const { onPress, onLongPress, disabled } = props;
+  const wiring = gesturePressableActionWiring({
+    os: Platform.OS,
+    disabled,
+    accessibilityActions,
+    onAccessibilityAction,
+    onPress,
+    onLongPress,
+    longPressLabel,
+    measureTarget: () => {
+      const target = view.current;
+      if (!target) return null;
+      return (done) => target.measure((_x, _y, width, height, pageX, pageY) => done({ pageX, pageY, width, height }));
+    },
+  });
+  if (!wiring.intercepts) {
     return <Pressable ref={ref} accessibilityActions={accessibilityActions} onAccessibilityAction={onAccessibilityAction} {...props} />;
   }
-  const activate = () => {
-    if (disabled) return;
-    const target = view.current;
-    if (!target) return onPress(pressAtCenter(0, 0, 0, 0));
-    target.measure((_x, _y, width, height, pageX, pageY) => onPress(pressAtCenter(pageX, pageY, width, height)));
-  };
-  const onAction = (event: AccessibilityActionEvent) => (event.nativeEvent.actionName === ACTIVATE ? activate() : onAccessibilityAction?.(event));
-  const actions = disabled ? accessibilityActions : [...(accessibilityActions ?? []), { name: ACTIVATE }];
-  return <Pressable ref={keepView} accessibilityActions={actions} onAccessibilityAction={onAction} {...props} />;
+  return <Pressable ref={keepView} accessibilityActions={wiring.accessibilityActions} onAccessibilityAction={wiring.onAccessibilityAction} {...props} />;
 }
