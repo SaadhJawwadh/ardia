@@ -82,6 +82,22 @@ export function keyboardIsUp(height: number): boolean {
   return height > TRAY_LIFT.keyboardThreshold;
 }
 
+export function keyboardRisenNow(target: number, standby: boolean): boolean {
+  return !standby && keyboardIsUp(target);
+}
+
+export function keyboardRoom(
+  target: number,
+  risen: boolean,
+  closing: boolean,
+  standby: boolean,
+  hardwareKeyboard: boolean,
+  remembered: number,
+): number {
+  if (keyboardRisenNow(target, standby) || risen || closing || hardwareKeyboard) return target;
+  return Math.max(target, remembered);
+}
+
 export function keyboardProgress(current: number, source: number, target: number): number {
   "worklet";
   const full = Math.max(source, target);

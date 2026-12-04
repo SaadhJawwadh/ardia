@@ -4,6 +4,8 @@ import test from "node:test";
 import { nodeDatabase } from "../../../test/nodeDatabase.ts";
 import { PENDING_CRASH_KEY } from "../../lib/crashReports.ts";
 import { createHistoryLog } from "../history/historyLog.ts";
+import { SUMMARY_LIMIT } from "../history/historySummary.ts";
+import { recentSearches } from "../search/sources.ts";
 import { parsePreferences } from "../settings/preferences.ts";
 import type { BrowserTab } from "../tabs/tabModels.ts";
 import {
@@ -212,4 +214,57 @@ test("forgetting a search that matches more urls than one delete statement binds
   assert.equal(log.forget((url) => url.includes("otters")), 1201);
   assert.equal(log.search("otters", 2000).length, 0);
   assert.deepEqual(log.search("", 2000).map((visit) => visit.url), ["https://site.example/"]);
+});
+
+test("ordinary visits bump the recent-search revision as soon as they push the oldest listed search past summaryLimit or summaryScan", () => {
+  const db = fresh();
+  const log = createHistoryLog(db, { summaryLimit: 5, summaryScan: 6 });
+  let changes = 0;
+  const unsubscribe = log.subscribeSearches(() => {
+    changes += 1;
+  });
+  assert.equal(log.searchesRevision(), 0);
+  log.record("https://www.google.com/search?q=otters", "otters", "typed", null, 10);
+  log.record("https://www.google.com/search?q=trams", "trams", "typed", null, 20);
+  assert.deepEqual(recentSearches(log.summary()), ["trams", "otters"]);
+  assert.equal(log.searchesRevision(), 2);
+  assert.equal(changes, 2);
+
+  log.record("https://a.example/", "A", "link", null, 21);
+  log.record("https://a.example/", "A", "link", null, 22);
+  log.record("https://b.example/", "B", "link", null, 23);
+  log.record("https://c.example/", "C", "link", null, 25);
+  assert.deepEqual(recentSearches(log.summary()), ["trams", "otters"]);
+  assert.equal(log.searchesRevision(), 2);
+  assert.equal(changes, 2);
+
+  log.record("https://c.example/", "C", "link", null, 26);
+  assert.deepEqual(recentSearches(log.summary()), ["trams"]);
+  assert.equal(log.searchesRevision(), 3);
+  assert.equal(changes, 3);
+
+  log.clear(21);
+  assert.deepEqual(recentSearches(log.summary()), ["trams", "otters"]);
+  assert.equal(log.searchesRevision(), 4);
+  assert.equal(changes, 4);
+  unsubscribe();
+});
+
+test("five thousand distinct ordinary visits evict the oldest search at the production summaryLimit boundary", () => {
+  const db = fresh();
+  const log = createHistoryLog(db);
+  assert.equal(log.searchesRevision(), 0);
+  log.record("https://www.google.com/search?q=otters", "otters", "typed", null, 1);
+  log.record("https://www.google.com/search?q=trams", "trams", "typed", null, 2);
+  assert.equal(log.searchesRevision(), 2);
+
+  for (let index = 1; index <= SUMMARY_LIMIT - 2; index += 1) {
+    log.record(`https://site${index}.example/`, "site", "link", null, 10 + index);
+  }
+  assert.deepEqual(recentSearches(log.summary()), ["trams", "otters"]);
+  assert.equal(log.searchesRevision(), 2);
+
+  log.record(`https://site${SUMMARY_LIMIT - 1}.example/`, "site", "link", null, 10 + SUMMARY_LIMIT);
+  assert.deepEqual(recentSearches(log.summary()), ["trams"]);
+  assert.equal(log.searchesRevision(), 3);
 });

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   clampedProgress,
   keyboardIsUp,
   keyboardProgress,
+  keyboardRisenNow,
+  keyboardRoom,
   liveLift,
   TRAY_DRAG,
   trayDismissDistance,
@@ -96,4 +99,21 @@ test("the tray's release speed follows the finger downward and slows with the ru
   assert.equal(trayVelocity(50, 900), 900);
   assert.equal(trayVelocity(0, -300), -300);
   close(trayVelocity(-TRAY_DRAG.upwardLimit, -400), -100);
+});
+
+test("keyboard room uses a live target immediately without latching before commit, and holds the lowered height once risen", () => {
+  assert.equal(keyboardRisenNow(120, false), false);
+  assert.equal(keyboardRisenNow(121, false), true);
+  assert.equal(keyboardRisenNow(280, true), false);
+  assert.equal(keyboardRoom(0, false, false, false, false, 310), 310);
+  assert.equal(keyboardRoom(280, false, false, false, false, 310), 280);
+  assert.equal(keyboardRoom(0, false, false, false, false, 310), 310);
+  assert.equal(keyboardRoom(280, false, false, true, false, 310), 310);
+  assert.equal(keyboardRoom(0, true, false, false, false, 310), 0);
+  assert.equal(keyboardRoom(0, false, true, false, false, 310), 0);
+  assert.equal(keyboardRoom(0, false, false, false, true, 310), 0);
+  const traySource = readFileSync(new URL("../components/search/SearchTray.tsx", import.meta.url), "utf8");
+  const hookMatch = /function useKeyboardRoom[\s\S]*?\n\}/.exec(traySource);
+  assert.ok(hookMatch);
+  assert.match(hookMatch[0], /useLayoutEffect\(\(\) => \{\s*if \(up\) risen\.current = true;\s*\}, \[up\]\)/);
 });

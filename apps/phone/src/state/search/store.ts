@@ -15,7 +15,6 @@ import { spaceTabs } from "../tabs/tabsState";
 import { browseForMeOffered } from "../browseForMe/offer";
 import { markSearchClosing, markSearchLocalRows, markSearchPhase, markSearchPressed, markSearchRemoteRows, markSearchTyped } from "./searchTiming";
 import { countUsage } from "../telemetry/telemetry";
-import { searchQuery } from "../page/pageMenu";
 
 export type SearchOrigin = "home" | "start" | "page";
 
@@ -82,21 +81,7 @@ type IdleRows = { revision: string; engine: number; rows: TrayRow[] };
 const idleMade = new Map<string, IdleRows>();
 
 const idleScope = () => `${useTabs.getState().incognito}:${useTabs.getState().spaces.current}:${selectedProfile()?.syncId ?? ""}`;
-const touchesSearches = (url: string | null) => url === null || searchQuery(url) !== null;
-let searchesRevision = 0;
-let followsSearches = false;
-
-function historySearchesRevision(): number {
-  if (!followsSearches) {
-    followsSearches = true;
-    history().subscribe((url) => {
-      if (touchesSearches(url)) searchesRevision += 1;
-    });
-  }
-  return searchesRevision;
-}
-
-const idleRevision = () => `${historySearchesRevision()}:${syncData().revision}:${searchEngineRevision()}`;
+const idleRevision = () => `${history().searchesRevision()}:${syncData().revision}:${searchEngineRevision()}`;
 const idleIsCurrent = () => idleMade.get(idleScope())?.revision === idleRevision();
 
 function idleRowsNow(): TrayRow[] {
@@ -115,11 +100,7 @@ export const preparedIdleRows = (): TrayRow[] => withPasteRow(idleRowsNow(), "",
 export const preparedIdleKey = () => `${idleScope()}|${idleRevision()}|${paste === null ? "" : "paste"}`;
 
 export function subscribeIdleRows(onChange: () => void): () => void {
-  historySearchesRevision();
-  const afterHistory = (url: string | null) => {
-    if (touchesSearches(url)) onChange();
-  };
-  const stops = [history().subscribe(afterHistory), useSync.subscribe(onChange), useTabs.subscribe(onChange), whenSearchEngineChanges(onChange)];
+  const stops = [history().subscribeSearches(onChange), useSync.subscribe(onChange), useTabs.subscribe(onChange), whenSearchEngineChanges(onChange)];
   return () => {
     for (const stop of stops) stop();
   };
@@ -349,9 +330,9 @@ function showRows(text: string, typedAt: number = Date.now()) {
     remembers: !draft.incognito,
     current: () => (ownsSearch(draft) && remoteScope() === scope ? useSearch.getState().text : null),
     show: (answer: RemoteAnswer, cached: boolean) => {
-      const now = useSearch.getState().text;
-      const merged = suggestionsFor(now, carriedValues(answer, now));
-      useSearch.setState({ rows: merged.rows, completion: merged.completion, completedFor: now });
+      const now = useSearch.getState();
+      const merged = suggestionsFor(now.text, carriedValues(answer, now.text));
+      useSearch.setState({ rows: merged.rows, completion: merged.completion, completedFor: now.text });
       if (answer.values.length) markSearchRemoteRows(typedAt, sentAt, cached, draft.incognito);
     },
   });
