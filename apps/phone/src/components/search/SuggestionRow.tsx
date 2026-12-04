@@ -147,7 +147,8 @@ function RowContent({ row, typed, roles, interactive, onRefine }: { row: TrayRow
         ) : (
           <View style={material ? styles.materialRefine : styles.refine}>
             <View style={styles.refineGlyph}>
-              <Symbol name="arrowUpForward" size={15} color={roles.rowIcon} />\n            </View>
+              <Symbol name="arrowUpForward" size={15} color={roles.rowIcon} />
+            </View>
           </View>
         )
       ) : null}
@@ -183,7 +184,7 @@ function PanelRowContent({ row, typed, roles }: { row: TrayRow; typed: string; r
         ) : null}
       </View>
       {fromMac ? (
-        <View testID="panelRowFromMac" accessible accessibilityLabel={fromMac} style={styles.panelTrailing}>
+        <View testID="panelRowFromMac" accessible={true} accessibilityLabel={fromMac} style={styles.panelTrailing}>
           <Symbol name="laptop" size={searchPanel.trailingGlyph} color={roles.rowIcon} />
         </View>
       ) : null}
