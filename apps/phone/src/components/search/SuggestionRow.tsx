@@ -147,8 +147,7 @@ function RowContent({ row, typed, roles, interactive, onRefine }: { row: TrayRow
         ) : (
           <View style={material ? styles.materialRefine : styles.refine}>
             <View style={styles.refineGlyph}>
-              <Symbol name="arrowUpForward" size={15} color={roles.rowIcon} />
-            </View>
+              <Symbol name="arrowUpForward" size={15} color={roles.rowIcon} />\n            </View>
           </View>
         )
       ) : null}
@@ -174,7 +173,8 @@ function PanelRowContent({ row, typed, roles }: { row: TrayRow; typed: string; r
           <QueryTitle title={row.title} typed={typed} roles={roles} lines={lines} style={styles.panelTitleText} />
         ) : (
           <Text style={[styles.panelTitleText, { color: roles.foregroundPrimary }]} numberOfLines={lines}>
-            {row.title}\n          </Text>
+            {row.title}
+          </Text>
         )}
         {detail ? (
           <Text style={[styles.panelDetail, { color: roles.foregroundSecondary }]} numberOfLines={1}>
@@ -241,7 +241,7 @@ const styles = StyleSheet.create({
   leading: { width: browseLayout.suggestionIconSlot, height: browseLayout.suggestionIconSlot, alignItems: "center", justifyContent: "center" },
   materialLeading: { width: MATERIAL_ROW_ICON, height: MATERIAL_ROW_ICON, alignItems: "center", justifyContent: "center" },
   label: { flex: 1, gap: space.hair },
-  detail: { flexDirection: "row", alignItems: "center\", gap: space.xs },
+  detail: { flexDirection: "row", alignItems: "center", gap: space.xs },
   detailText: { flexShrink: 1 },
   refine: { width: browseLayout.refineWidth, height: browseLayout.suggestionPitch, alignItems: "center", justifyContent: "center" },
   materialRefine: { width: materialSize.iconButton, height: materialSize.iconButton, alignItems: "center", justifyContent: "center" },
