@@ -1,5 +1,6 @@
 pub mod alert;
 pub mod bookmarks_bar;
+pub mod chrome_slots;
 pub mod content;
 pub mod host;
 pub mod host_data;
@@ -26,6 +27,7 @@ pub mod profiles;
 pub mod report;
 pub mod scale;
 pub mod settings;
+pub mod shell_widgets;
 pub mod sidebar;
 pub mod site;
 pub mod store_link;
@@ -49,7 +51,7 @@ pub use host::{
     DownloadSettings, HostTabView, LoginItemState, NativeMenuItem, OnboardingRecord,
     OnboardingSystem, OnboardingSystemChoice, OpenWindowTarget, PageCommand, PluginRow,
     ProfileFlagKind, ProfileFlags, TextPrompt, ThemePresetEvent, UiHost, UtilityWindowKind,
-    bind_global_keybindings,
+    WindowCorner, bind_global_keybindings,
 };
 pub use mock::{HostCall, MockUiHost};
 pub use pages::InternalPage;
@@ -93,7 +95,7 @@ pub fn open_browser_window(
         background: target.background,
         host_window: target.host_window,
         resizable: true,
-        deep_color: true,
+        deep_color: false,
     });
     let id = target.window_id.clone();
     let view_host = Arc::clone(&host);
@@ -149,7 +151,7 @@ pub fn open_little_ardia_window(
         background: target.background,
         host_window: target.host_window,
         resizable: true,
-        deep_color: true,
+        deep_color: false,
     });
     let id = target.window_id.clone();
     let view_host = Arc::clone(&host);
@@ -235,6 +237,19 @@ fn open_settings(
         cx.new(|cx| settings::SettingsWindowView::new(host, window, cx))
     })?;
     Ok(handle.into())
+}
+
+pub fn bring_forward_utility(handle: AnyWindowHandle, activate: bool, cx: &mut App) -> bool {
+    handle
+        .update(cx, |view, window, cx| {
+            if let Ok(settings) = view.downcast::<settings::SettingsWindowView>() {
+                settings.update(cx, |settings, cx| settings.reopen(window, cx));
+            }
+            if activate {
+                window.activate_window();
+            }
+        })
+        .is_ok()
 }
 
 pub fn open_import_window(host: Arc<dyn UiHost>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {

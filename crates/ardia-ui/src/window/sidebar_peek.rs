@@ -185,7 +185,8 @@ impl BrowserWindowView {
                 || matches!(popover, Some(Popover::Downloads)),
             popover: field_in_sidebar
                 && popover.is_some_and(|p| !matches!(p, Popover::Downloads | Popover::History)),
-            history_menu: field_in_sidebar && matches!(popover, Some(Popover::History)),
+            history_menu: field_in_sidebar
+                && (matches!(popover, Some(Popover::History)) || self.overlays.history_open()),
         }
     }
 
@@ -470,7 +471,16 @@ impl BrowserWindowView {
             } else {
                 (Duration::from_millis(PEEK_IN_MS), Curve::EaseOut)
             };
+            if !reduce {
+                window.hold_interactive_motion();
+            }
             if wanted {
+                if !reduce && cx.power_mode() == gpui::PowerMode::LowPower {
+                    ardia_telemetry::counts::count("sidebar_peeks_low_power");
+                }
+                if !reduce && !window.is_window_active() {
+                    ardia_telemetry::counts::count("sidebar_peeks_inactive_window");
+                }
                 self.sidebar_edge.empty.opened();
                 crate::window::hover_hold::note_peek_arrived(self.window_id.as_str(), now);
                 note_sidebar_peek(

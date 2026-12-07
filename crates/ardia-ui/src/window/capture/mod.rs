@@ -7,7 +7,7 @@ mod overlay;
 pub use model::{
     CaptureLookup, CaptureMsg, CapturePress, CaptureRect, CaptureShown, DRAG_SLOP, SMALLEST_DRAG,
 };
-pub use overlay::{CAPTURE_BLOCK_HINT, CAPTURE_HINT, CaptureScene, LensScene};
+pub use overlay::{CAPTURE_HINT, CaptureScene, LensScene, capture_block_hint_on};
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -302,7 +302,7 @@ impl BrowserWindowView {
 
     pub(crate) fn capture_scrolled(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if event.modifiers.platform {
+        if crate::keybindings::primary_held(&event.modifiers) {
             if self.capture.press.is_some() || event.momentum_phase != ScrollPhase::None {
                 return;
             }

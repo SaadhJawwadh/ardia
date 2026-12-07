@@ -18,6 +18,7 @@ import {
   type SendRecord,
 } from "./adapters.ts";
 import { fromLegacyUrl } from "./legacy.ts";
+import { pruneQueuedLogins, queuedLogins } from "./saves.ts";
 import { buildView, dataOwner, defaultProfileId, liveProfiles, type View } from "./view.ts";
 import { host, loaded, save, viewIsNew, type CompanionState } from "./state.ts";
 
@@ -27,6 +28,7 @@ export type CycleInput = {
   name: string;
   now?: number;
   retiring?: boolean;
+  drivePayloadBytes?: number;
   tabs?: LocalTab[] | null;
   visits?: LocalVisit[] | null;
   fetchedDue?: string[];
@@ -44,11 +46,34 @@ type CycleOutput = {
   published: number;
   changed: number;
   pending: number;
+  oversized?: number;
+  skippedOversized?: Record<string, number>;
   saved: boolean;
 };
 
 const APP = "app";
 const GHOST_MS = 30 * 86_400_000;
+
+const oversizedKinds = new Map([
+  ["tabs", "tab list"],
+  ["h", "history item"],
+  ["bm", "bookmark"],
+  ["send", "sent tab"],
+  ["dev", "device"],
+]);
+
+function oversizedByKind(scopes: (ScopeState | undefined)[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const scope of scopes) {
+    if (!scope) continue;
+    for (const [key, stamp] of Object.entries(scope.skippedOversized ?? {})) {
+      if (scope.records[key]?.h !== stamp) continue;
+      const kind = oversizedKinds.get(key.slice(0, key.indexOf(":"))) ?? "item";
+      counts[kind] = (counts[kind] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
 
 function removalsOf(c: CompanionState): Removal[] {
   const fallback = defaultProfileId(liveProfiles(c.scopes[APP]));
@@ -75,7 +100,8 @@ const persistJournal =
     if (host().persistJournal(scope, JSON.stringify(batches.map((batch) => JSON.stringify(batch)))) !== "ok") throw new Error("couldn't save the sync journal");
   };
 
-const scopeOptions = (scope: string, profile: boolean): ScopeOptions => ({
+const scopeOptions = (scope: string, profile: boolean, driveOptions: ScopeOptions): ScopeOptions => ({
+  ...driveOptions,
   persist: persistJournal(scope),
   compactAfterFiles: Infinity,
   ...(profile ? { expired: historyExpired } : {}),
@@ -102,12 +128,23 @@ export async function runCompanionCycle(input: CycleInput): Promise<CycleOutput>
   let published = 0;
   let changed = 0;
   let pending = 0;
+  let oversized = 0;
+  const checkpointOutgoing = input.drivePayloadBytes === undefined ? undefined : () => {
+    c.clock = clock.last;
+    if (!save(true)) throw new Error("couldn't checkpoint the Google Drive sync journal");
+  };
+  const driveOptions: ScopeOptions = {
+    maxPayloadBytes: input.drivePayloadBytes,
+    checkpointOutgoing,
+    countOversized: (count) => { oversized += count; },
+  };
   const run = async (scope: string, adapters: Adapter[], profile: boolean) => {
     const state = (c.scopes[scope] ??= emptyScope());
+    const options = scopeOptions(scope, profile, driveOptions);
     const passes = retiring && !state.joined ? 2 : 1;
     let remaining = 0;
     for (let pass = 0; pass < passes; pass++) {
-      const result = await syncScope({ scope, state, transport, adapters, clock, device, now, options: scopeOptions(scope, profile) });
+      const result = await syncScope({ scope, state, transport, adapters, clock, device, now, options });
       published += result.published;
       changed += result.changed;
       remaining = result.pending;
@@ -121,8 +158,9 @@ export async function runCompanionCycle(input: CycleInput): Promise<CycleOutput>
   c.ghosts = (c.ghosts ?? []).filter((g) => now() - g.since < GHOST_MS);
   const ghosts = c.ghosts.map((g) => g.id);
   const app = await run(APP, [deviceAdapter(device, input.name, retiring, ghosts)], false);
+  pruneQueuedLogins(c, app, now());
   if (retiring) {
-    for (const scope of Object.keys(c.scopes).filter((s) => s.startsWith("p:"))) await run(scope, [deviceTabsAdapter(device, input.name, [], true, ghosts)], true);
+    for (const scope of Object.keys(c.scopes).filter((s) => s.startsWith("p:"))) await run(scope, [deviceTabsAdapter(device, input.name, [], true, ghosts), queuedLogins(c, scope)], true);
   } else {
     const profiles = liveProfiles(app);
     const ids = new Set(profiles.keys());
@@ -199,6 +237,7 @@ export async function runCompanionCycle(input: CycleInput): Promise<CycleOutput>
                   c.bookmarks = dropFrom(c.bookmarks, s, keys);
                 },
               }),
+              queuedLogins(c, scope),
             ]
           : []),
       ];
@@ -236,6 +275,9 @@ export async function runCompanionCycle(input: CycleInput): Promise<CycleOutput>
     received.sort((a, z) => a.at - z.at || (a.key < z.key ? -1 : 1));
   }
 
+  const skippedOversized = input.drivePayloadBytes !== undefined && !retiring
+    ? oversizedByKind([app, ...[...liveProfiles(app).keys()].map((id) => c.scopes[profileScope(id)])])
+    : undefined;
   const out: CycleOutput = {
     status,
     received,
@@ -244,6 +286,8 @@ export async function runCompanionCycle(input: CycleInput): Promise<CycleOutput>
     published,
     changed,
     pending,
+    ...(oversized ? { oversized } : {}),
+    ...(skippedOversized && Object.keys(skippedOversized).length ? { skippedOversized } : {}),
     saved: save(published > 0 || changed > 0),
   };
   if (!retiring) {

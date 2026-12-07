@@ -6,8 +6,9 @@ import WebKit
 
 extension PageView {
   @MainActor
-  func fillPassword() async -> Bool {
-    guard passwordFill == nil, let attempt = PagePasswordAttempt(host: self) else { return false }
+  func fillPassword(preselected: LoginPick? = nil, viaSuggestion: Bool = false) async -> Bool {
+    clearPasswordOffer()
+    guard passwordFill == nil, let attempt = PagePasswordAttempt(host: self, preselected: preselected, viaSuggestion: viaSuggestion) else { return false }
     passwordFill = attempt
     defer {
       attempt.finish()
@@ -36,6 +37,8 @@ final class PagePasswordAttempt {
   private let document: Int
   private let origin: String
   private let session: PhoneLoginSession
+  private let preselected: LoginPick?
+  private let viaSuggestion: Bool
   private let context = LAContext()
   private let nonce = UUID().uuidString
   private let sampledWindow: Int?
@@ -50,7 +53,7 @@ final class PagePasswordAttempt {
   private var delivery: PagePasswordDelivery?
   private var activation: PagePasswordDelivery?
 
-  init?(host: PageView) {
+  init?(host: PageView, preselected: LoginPick? = nil, viaSuggestion: Bool = false) {
     guard let page = host.page, let webView = host.hostedWebView, let window = host.window, let scene = window.windowScene,
           let pageID = host.registeredPageID, let origin = webView.url.flatMap({ RequestedOrigin.canonical($0.absoluteString) }),
           LoginOrigin.fillable(origin), let session = PhoneLogins.shared.session() else { return nil }
@@ -62,6 +65,8 @@ final class PagePasswordAttempt {
     self.pageID = pageID
     self.origin = origin
     self.session = session
+    self.preselected = preselected
+    self.viaSuggestion = viaSuggestion
     observing = host.observing
     shownGeneration = PhonePages.shared.engine.shownTabGeneration
     navigation = page.navigationGeneration
@@ -76,12 +81,35 @@ final class PagePasswordAttempt {
     watch()
     guard current() else { return false }
     let prepared = await PagePasswordFields.prepare(in: webView, origin: origin, nonce: nonce)
-    guard current(), prepared else { return false }
-    let rows = await PhoneLogins.shared.rows(for: session, origin: origin)
-    guard current() else { return false }
-    let chosen = await choose(rows)
+    guard current(), let mode = prepared else { return false }
+    let chosen: LoginPick?
+    if let preselected {
+      chosen = preselected
+    } else {
+      let rows = await PhoneLogins.shared.rows(for: session, origin: origin)
+      guard current() else { return false }
+      chosen = await choose(rows)
+    }
     trace(chosen == nil ? "picker-cancelled" : "picked")
     guard let pick = chosen, current(), pick.origin == origin else { return false }
+    if mode == .username {
+      guard !pick.username.isEmpty else { return false }
+      let rows = await PhoneLogins.shared.rows(for: session, origin: origin)
+      guard current(), rows.contains(where: { $0.pick == pick }) else { return false }
+      let answer = PagePasswordDelivery()
+      delivery = answer
+      dispatched = true
+      PagePasswordFields.dispatchUsername(in: webView, origin: origin, nonce: nonce, username: pick.username) { confirmed in
+        answer.finish(confirmed)
+      }
+      let confirmed = await answer.wait()
+      if confirmed {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let field: AutoFillCounts.Field = viaSuggestion ? .fillsSuggestion : .fillsList
+        PendingCounts.add(field.rawValue, sampledWindow: sampledWindow)
+      }
+      return current() && confirmed
+    }
     var error: NSError?
     guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
       if PhoneTestBuild.isOn { NSLog("PAGELAB password auth-unavailable=%ld", error?.code ?? 0) }
@@ -127,7 +155,11 @@ final class PagePasswordAttempt {
       return false
     }
     let confirmed = await answer.wait()
-    if confirmed { PendingCounts.add(AutoFillCounts.Field.fillsList.rawValue, sampledWindow: sampledWindow) }
+    if confirmed {
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      let field: AutoFillCounts.Field = viaSuggestion ? .fillsSuggestion : .fillsList
+      PendingCounts.add(field.rawValue, sampledWindow: sampledWindow)
+    }
     return current() && confirmed
   }
 

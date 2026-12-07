@@ -1,5 +1,7 @@
 #include "ardia/linux/ac_linux_app_core.h"
 
+#include "ardia/linux/ac_linux_app_call.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -160,12 +162,19 @@ int32_t ValidateWindowSurface(const ArdiaEngineWindowSurface* surface,
   }
   if (surface->kind == ARDIA_ENGINE_SURFACE_WAYLAND) {
     if (surface->size < sizeof(ArdiaEngineWindowSurface) ||
-        !surface->nativeSurface ||
+        !surface->nativeSurface || !surface->nativeShellSurface ||
+        surface->windowHandle !=
+            static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(surface->nativeSurface)) ||
         (expected_native_display &&
          surface->nativeDisplay != expected_native_display)) {
       return ARDIA_ENGINE_ERROR_BAD_ARGUMENT;
     }
-    return ARDIA_ENGINE_ERROR_UNSUPPORTED;
+    if (active_display_kind != ARDIA_ENGINE_SURFACE_WAYLAND ||
+        !expected_native_display) {
+      return ARDIA_ENGINE_ERROR_UNSUPPORTED;
+    }
+    return ARDIA_ENGINE_OK;
   }
   return ARDIA_ENGINE_ERROR_UNSUPPORTED;
 }
@@ -246,7 +255,7 @@ struct QuestionExchange::ActiveRegistry {
 };
 
 QuestionExchange::ActiveRegistry& QuestionExchange::Registry() {
-  static ActiveRegistry registry;
+  static ActiveRegistry& registry = *new ActiveRegistry();
   return registry;
 }
 
@@ -294,8 +303,8 @@ std::optional<std::string> QuestionExchange::Ask(
       registry->open.erase(token);
     }
   } close_guard{&registry, token};
-  handler(context, payload.c_str(), &QuestionExchange::OnAnswer,
-          reinterpret_cast<void*>(token));
+  CallIntoApp(handler, context, payload.c_str(), &QuestionExchange::OnAnswer,
+              reinterpret_cast<void*>(token));
   {
     std::lock_guard<std::mutex> lock(registry.mutex);
     registry.open.erase(token);

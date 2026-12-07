@@ -70,7 +70,9 @@ final class TalkToMe {
   @ObservationIgnored private var countedRead = false
   @ObservationIgnored private let readings = TalkReadings()
   @ObservationIgnored private var overrideRemoved = false
-  @ObservationIgnored private var sessionActive = false
+  @ObservationIgnored private let audioSession = TalkAudioSession {
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+  }
   @ObservationIgnored private var observers: [NSObjectProtocol] = []
   @ObservationIgnored private var transcript: FileHandle?
   @ObservationIgnored private var transcriptStart = ContinuousClock.now
@@ -220,7 +222,7 @@ final class TalkToMe {
       readings.cancel()
       isPreparing = false
       speaker?.stop()
-      deactivateAudio()
+      audioSession.deactivate()
       listening.reset()
       startedAtEar = false
       countedRead = false
@@ -283,7 +285,7 @@ final class TalkToMe {
     speaker?.stop()
     speaker?.finishRecording()
     if listening.isPlaying { listening.routeFailed() }
-    deactivateAudio()
+    audioSession.deactivate()
   }
 
   private func proximityChanged(_ near: Bool) {
@@ -302,13 +304,10 @@ final class TalkToMe {
       guard route(output) else { return listening.routeFailed() }
       speaker.resume()
     case .reroute(let output):
-      guard route(output) else {
-        speaker?.pause()
-        return listening.routeFailed()
-      }
+      guard route(output) else { return listening.routeFailed() }
     case .pause:
       speaker?.pause()
-      deactivateAudio()
+      audioSession.deactivate()
     }
   }
 
@@ -322,18 +321,14 @@ final class TalkToMe {
       settled: { self.isPreparing = false },
       play: { speaker in
         guard self.listeningSessionID == id, self.listening.isPlaying, let current = self.listening.output else { return }
-        guard self.route(current) else {
-          self.listening.routeFailed()
-          self.deactivateAudio()
-          return
-        }
+        guard self.route(current) else { return self.listening.routeFailed() }
         speaker.play(texts, from: index)
       },
       failed: {
         guard self.listeningSessionID == id else { return }
         BrowseForMeHost.shared.countTalkToMe("failed")
         self.listening.routeFailed()
-        self.deactivateAudio()
+        self.audioSession.deactivate()
       }
     )
   }
@@ -384,14 +379,14 @@ final class TalkToMe {
   private func finishedSpeaking() {
     if sampling != nil {
       sampling = nil
-      deactivateAudio()
+      audioSession.deactivate()
       return
     }
     guard listeningSessionID != nil else { return }
     listening.finished()
     spokenFraction = 1
     speaker?.finishRecording()
-    deactivateAudio()
+    audioSession.deactivate()
   }
 
   private func progressed(_ fraction: Double) {
@@ -415,7 +410,7 @@ final class TalkToMe {
 
   private func route(_ output: ListeningOutput) -> Bool {
     let audio = AVAudioSession.sharedInstance()
-    do {
+    return audioSession.route {
       switch output {
       case .earpiece:
         try audio.setCategory(.playAndRecord, mode: .spokenAudio, options: [.allowBluetoothHFP])
@@ -424,18 +419,11 @@ final class TalkToMe {
         try audio.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
       }
       try audio.setActive(true)
-      sessionActive = true
-      return true
-    } catch {
+    } onFailure: { error in
       NSLog("TALKTOME audio route %@: %@", output == .earpiece ? "earpiece" : "speaker", error.localizedDescription)
-      return false
+      speaker?.pause()
+      BrowseForMeHost.shared.countTalkToMe("route_failed")
     }
-  }
-
-  private func deactivateAudio() {
-    guard sessionActive else { return }
-    sessionActive = false
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
   }
 
   private func watchAudio() {
@@ -465,7 +453,7 @@ final class TalkToMe {
     guard listening.isPlaying else { return }
     speaker?.pause()
     listening.routeFailed()
-    deactivateAudio()
+    audioSession.deactivate()
   }
 
   private func wentToBackground() {

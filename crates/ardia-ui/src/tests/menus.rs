@@ -190,6 +190,7 @@ fn the_group_menu_matches_the_old_sections(cx: &mut TestAppContext) {
         titles(&entries),
         [
             "New Tab in Group",
+            "Rename…",
             "Copy All Links",
             "Duplicate Group",
             "-",
@@ -202,6 +203,10 @@ fn the_group_menu_matches_the_old_sections(cx: &mut TestAppContext) {
             "Ungroup",
             "Close Group",
         ]
+    );
+    assert_eq!(
+        submenu_titles(&entries, &["Customize"]),
+        ["Add Icon…", "Color", "-", "New Nested Group"]
     );
     assert_eq!(
         submenu_titles(&entries, &["Customize", "Color"])[..4],
@@ -504,6 +509,7 @@ fn the_group_profile_menu_moves_the_whole_group(cx: &mut TestAppContext) {
                 group,
                 profile: work,
                 background: false,
+                place: None,
             })]
         ),
         other => panic!("{other:?}"),

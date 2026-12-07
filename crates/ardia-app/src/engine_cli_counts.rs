@@ -72,9 +72,22 @@ const ENGINE_CLI: Fields = &[
     ("screenshots", "cli_engine_screenshots"),
     ("screenshotsHidden", "cli_engine_screenshots_hidden"),
     ("screenshotsFailed", "cli_engine_screenshots_failed"),
+    ("screenshotsDownscaled", "cli_engine_screenshots_downscaled"),
+    ("screenshotsInstant", "cli_engine_screenshots_instant"),
+    (
+        "screenshotsInstantFallbacks",
+        "cli_engine_screenshots_instant_fallbacks",
+    ),
     ("cancelled", "cli_engine_cancelled"),
     ("clicksUnverified", "cli_engine_clicks_unverified"),
     ("refused", "cli_engine_refused"),
+    ("probesReused", "cli_engine_probes_reused"),
+    ("probesMissed", "cli_engine_probes_missed"),
+    ("quickRechecks", "cli_engine_quick_rechecks"),
+    (
+        "quickRecheckFallbacks",
+        "cli_engine_quick_recheck_fallbacks",
+    ),
 ];
 
 const GROUPS: [(&str, Fields); 4] = [

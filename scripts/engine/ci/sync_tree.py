@@ -6,13 +6,17 @@ symlink target and bytes already match, so siso rebuilds only what the change to
 
 1. Refuses a series with a patch series.py can't inventory (one that deletes, renames, copies or only changes a mode:
    series.py reads only +++ lines, so capture-base and check can't cover it either).
-2. Materializes the whole series from the base into a scratch dir (series.py materialize --until <last step>): every
+2. Adds to the base each file the series now changes that the base lacks and the series never touched on this tree
+   (not in the ledger; a seed captures every file its series touched), copied from the tree, where it is still as step
+   3 left it. A warm tree's base was captured for the series it was seeded with, so a newer patch's file would
+   otherwise come from chromium's git HEAD, which lacks step 3's patches and substitutions.
+3. Materializes the whole series from the base into a scratch dir (series.py materialize --until <last step>): every
    touched file, and every file under the layers' own directories, as the series leaves them.
-3. Reconciles the tree over the union of what the series touches now, what it touched last time (the ledger,
+4. Reconciles the tree over the union of what the series touches now, what it touched last time (the ledger,
    .ardia-ci-touched.json beside src) and what sits under the layers' directories: writes a path only when it differs,
    removes what the series no longer makes there, and puts a path the series stopped touching back to the base (or
    chromium's git HEAD), or removes it when neither has it.
-4. Runs series.py check (the tree must equal the series from the base, byte for byte), then writes the ledger.
+5. Runs series.py check (the tree must equal the series from the base, byte for byte), then writes the ledger.
 """
 
 import argparse
@@ -33,7 +37,9 @@ SERIES = REPO / "engine" / "patches" / "series.py"
 UNSUPPORTED = re.compile(r"^(?:\+\+\+ /dev/null(?:\s|$)|(?:rename|copy) (?:from|to) |(?:old|new) mode )", re.M)
 
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO / "engine" / "patches" / "build"))
 import series_inventory  # noqa: E402
+from target_config import configuration  # noqa: E402
 
 
 def files_under(root, rel_dirs):
@@ -111,6 +117,51 @@ def reconcile(tree, want, inventory, previous, original_of):
     return {"paths": sorted(desired), "changed": changed, "removed": removed, "restored": restored}
 
 
+def check_base_target(base, platform, cpu):
+    marker = pathlib.Path(base, ".ardia-series-target")
+    if not marker.exists():
+        return
+    try:
+        recorded = json.loads(marker.read_text())
+    except (ValueError, OSError) as error:
+        sys.exit(f"sync: {marker}: invalid base identity: {error}")
+    if recorded != {"platform": platform, "cpu": cpu}:
+        sys.exit(f"sync: {base} belongs to {recorded}; use a separate base for {platform}/{cpu}")
+
+
+def tracked_in_git(tree, rel):
+    return subprocess.run(
+        ["git", "-C", str(tree), "cat-file", "-e", f"HEAD:{rel}"],
+        capture_output=True,
+    ).returncode == 0
+
+
+def write_ledger(ledger, paths, complete=True):
+    record = {"paths": sorted(paths)}
+    if not complete:
+        record["complete"] = False
+    tmp_ledger = ledger.with_name(ledger.name + ".tmp")
+    tmp_ledger.write_text(json.dumps(record) + "\n")
+    os.replace(tmp_ledger, ledger)
+
+
+def hydrate_base(tree, base, inventory, previous, is_tracked=None):
+    earlier = set(previous["paths"]) if previous else set()
+    created = set(inventory["created"])
+    hydrated = []
+    for rel in inventory["files"]:
+        if rel in created or rel in earlier or os.path.lexists(pathlib.Path(base, rel)):
+            continue
+        if is_tracked is not None and not is_tracked(rel):
+            continue
+        source = pathlib.Path(tree, rel)
+        if not os.path.lexists(source) or (source.is_dir() and not source.is_symlink()):
+            continue
+        place(source, pathlib.Path(base, rel))
+        hydrated.append(rel)
+    return hydrated
+
+
 def run_series(env, *args):
     p = subprocess.run([sys.executable, "-B", str(SERIES), *args], env=env, capture_output=True, text=True)
     if p.returncode:
@@ -125,17 +176,31 @@ def main():
     p.add_argument("--platform", choices=["mac", "linux"], required=True)
     p.add_argument("--cpu", choices=["arm64", "x64"])
     a = p.parse_args()
+    try:
+        target = configuration(a.platform, a.cpu)
+    except ValueError as error:
+        sys.exit(f"sync: {error}")
+    target_os, target_cpu = target["AC_TARGET_OS"], target["AC_TARGET_CPU"]
     src, base = pathlib.Path(a.src).resolve(), pathlib.Path(a.base).resolve()
     ledger = src.parent / ".ardia-ci-touched.json"
-    env = dict(os.environ, CHROMIUM_SRC=str(src), AC_SERIES_BASE=str(base), AC_TARGET_OS=a.platform,
-               AC_CHROMIUM_BUILD=str(src.parents[2]))
-    platform_args = ["--platform", a.platform] + (["--cpu", a.cpu] if a.cpu else [])
-    inventory = series_inventory.inventory(a.platform, a.cpu)
+    env = dict(os.environ, CHROMIUM_SRC=str(src), AC_SERIES_BASE=str(base), AC_TARGET_OS=target_os,
+               AC_TARGET_CPU=target_cpu, AC_CHROMIUM_BUILD=str(src.parents[2]))
+    platform_args = ["--platform", target_os, "--cpu", target_cpu]
+    inventory = series_inventory.inventory(target_os, target_cpu)
     for patch in inventory["patches"]:
         text = (REPO / "engine" / "patches" / patch).read_text(encoding="utf-8", errors="surrogateescape")
         if UNSUPPORTED.search(text):
             sys.exit(f"sync: {patch} deletes, renames, copies or changes a mode, which series.py can't inventory")
+    check_base_target(base, target_os, target_cpu)
     previous = json.loads(ledger.read_text()) if ledger.exists() else None
+    had_complete_ledger = previous is not None and previous.get("complete", True)
+    hydrated = hydrate_base(
+        src,
+        base,
+        inventory,
+        previous,
+        is_tracked=None if had_complete_ledger else (lambda rel: tracked_in_git(src, rel)),
+    )
     with tempfile.TemporaryDirectory(prefix="ci-sync-") as tmp:
         scratch = pathlib.Path(tmp)
         want = scratch / "want"
@@ -155,13 +220,16 @@ def main():
             return out
 
         run_series(env, "materialize", "--until", inventory["last"], str(want), *platform_args)
+        earlier = set(previous["paths"]) if previous else set()
+        desired = set(inventory["files"]) | files_under(want, inventory["dirs"])
+        write_ledger(ledger, earlier | desired, complete=had_complete_ledger)
         result = reconcile(src, want, inventory, previous, original_of)
     run_series(env, "check", *platform_args)
-    tmp_ledger = ledger.with_name(ledger.name + ".tmp")
-    tmp_ledger.write_text(json.dumps({"paths": result["paths"]}) + "\n")
-    os.replace(tmp_ledger, ledger)
-    print(f"sync: {len(result['changed'])} written, {len(result['restored'])} put back to the base, "
-          f"{len(result['removed'])} removed")
+    write_ledger(ledger, result["paths"])
+    print(f"sync: {len(hydrated)} added to the base, {len(result['changed'])} written, "
+          f"{len(result['restored'])} put back to the base, {len(result['removed'])} removed")
+    for rel in hydrated[:100]:
+        print(f"  based {rel}")
     for kind in ("changed", "restored", "removed"):
         for rel in result[kind][:100]:
             print(f"  {kind} {rel}")

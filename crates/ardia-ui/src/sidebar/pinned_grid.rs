@@ -29,6 +29,7 @@ use crate::sidebar::drag::{self, DragKind, DropContext, Ghost, GridTarget};
 use crate::sidebar::drag_motion;
 use crate::sidebar::folders::{self, TileCell};
 use crate::sidebar::hover_card;
+use crate::sidebar::pinned_split::{self, SplitSeat, seat_rounded};
 use crate::sidebar::row_look;
 use crate::sidebar::tab_row::{drag_payload, row_id};
 use crate::window::chrome::{Chrome, TabDrag};
@@ -110,6 +111,71 @@ pub fn pin_grid(count: usize, inner_width: f32, balanced: bool) -> (usize, f32) 
     };
     let width = ((inner_width - gap * (columns as f32 - 1.0)) / columns as f32 * 2.0).floor() / 2.0;
     (columns, width.max(0.0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeviceScale {
+    pub interface: f32,
+    pub backing: f32,
+}
+
+impl DeviceScale {
+    pub fn of(c: &Chrome) -> Self {
+        DeviceScale {
+            interface: crate::scale::current(),
+            backing: f32::from_bits(c.ui.scale_bits),
+        }
+    }
+
+    pub fn bits(self) -> u64 {
+        (u64::from(self.interface.to_bits()) << 32) | u64::from(self.backing.to_bits())
+    }
+
+    fn usable(self) -> bool {
+        [self.interface, self.backing]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+    }
+
+    pub fn drawn_pixels(self, points: f32) -> f32 {
+        let pixels = points * self.interface * self.backing;
+        (pixels.abs() - 0.5).ceil().copysign(pixels)
+    }
+
+    fn points_of(self, pixels: f32) -> f32 {
+        pixels / self.backing / self.interface
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridFit {
+    pub columns: usize,
+    pub width: f32,
+    pub gap: f32,
+    pub height: f32,
+}
+
+pub fn fitted_grid(count: usize, inner_width: f32, balanced: bool, scale: DeviceScale) -> GridFit {
+    let (columns, width) = pin_grid(count, inner_width, balanced);
+    let gap = sidebar::PINNED_TILE_GAP;
+    let height = sidebar::pinned_tile_height();
+    if !scale.usable() {
+        return GridFit {
+            columns,
+            width,
+            gap,
+            height,
+        };
+    }
+    let gap_pixels = scale.drawn_pixels(gap);
+    let room = scale.drawn_pixels(inner_width) - gap_pixels * (columns - 1) as f32;
+    let fitting = (room / columns as f32).floor().max(0.0);
+    GridFit {
+        columns,
+        width: scale.points_of(scale.drawn_pixels(width).min(fitting)),
+        gap: scale.points_of(gap_pixels),
+        height: scale.points_of(scale.drawn_pixels(height)),
+    }
 }
 
 pub(crate) fn top_app_look(
@@ -207,8 +273,7 @@ fn status(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
     }
     let (box_w, box_h) = row_look::TILE_STATUS_BOX;
     let (inset_x, inset_y) = row_look::TILE_STATUS_INSET;
-    let mute = ardia_state::mute::mute_state(c.state, tab);
-    let playing = tab.live.audible || mute.is_some();
+    let speaker = crate::sidebar::tab_row::speaker_glyph(c, tab);
     let pip = c.host.media_pip_open(&tab.id);
     let unread = tab_unread(&c.state.settings, tab);
     Some(
@@ -233,26 +298,23 @@ fn status(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
                         )),
                 )
             })
-            .when(playing, |this| {
+            .when_some(speaker, |this, glyph| {
                 this.child(
-                    div()
-                        .absolute()
-                        .bottom(px(inset_y))
-                        .right(px(inset_x))
-                        .w(px(box_w))
-                        .h(px(box_h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(
-                            if mute.is_some() {
-                                Icon::SpeakerSlash
-                            } else {
-                                Icon::Speaker
-                            },
-                            row_look::TILE_STATUS_SPEAKER,
-                            c.p.text_secondary,
-                        )),
+                    crate::sidebar::tab_row::speaker_badge(
+                        c,
+                        tab,
+                        crate::sidebar::tab_row::SpeakerBadge {
+                            id: "tile-mute",
+                            size: (box_w, box_h),
+                            radius: row_look::TILE_STATUS_RADIUS,
+                            backing: None,
+                        },
+                        icon(glyph, row_look::TILE_STATUS_SPEAKER, c.p.text_secondary)
+                            .into_any_element(),
+                    )
+                    .absolute()
+                    .bottom(px(inset_y))
+                    .right(px(inset_x)),
                 )
             })
             .when_some(unread, |this, unread| {
@@ -298,6 +360,7 @@ pub(crate) fn refresh_shown(tab: &Tab, shown: bool) -> Option<Msg> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tile(
     c: &Chrome,
     glass_group: u64,
@@ -306,51 +369,56 @@ fn tile(
     drops: &DropContext,
     folder: Option<(&TileFolder, &[Arc<Tab>])>,
     folder_press: Option<folders::FolderPress>,
+    seat: Option<SplitSeat>,
 ) -> AnyElement {
     let p = *c.p;
     let tokens = row_look::tokens_of(c);
     let quiet = row_look::quiet(c);
     let active = c.is_active(&tab.id);
-    let selected = !active && c.is_selected(&tab.id);
+    let joined = seat.is_some();
+    let frame_lit = seat.is_some_and(|seat| seat.open);
+    let lit_face = active || frame_lit;
+    let selected = pinned_split::draws_selected(c.is_selected(&tab.id), active, joined);
     let glass = c.look.glass;
     let bare = row_look::closed_top_app(c.state, tab);
     let radius = sidebar::PINNED_TILE_RADIUS;
-    let selection = (active && !quiet).then(|| {
+    let theme = icon_theme(c, tab);
+    let selection = (active && !quiet && !joined).then(|| {
         let look = top_app_look(
-            selected_tile_look(icon_theme(c, tab), c),
+            selected_tile_look(theme, c),
             c.state.settings.shown_selected_top_app(),
             c.p,
         );
         if glass {
-            glass_ring(glass_selection(look), icon_theme(c, tab))
+            glass_ring(glass_selection(look), theme)
         } else {
             look
         }
     });
     let favicon = c.favicon(tab);
-    let backdrop = selection
-        .filter(|_| {
-            c.state.settings.shown_selected_top_app() == SelectedTopApp::Ring
-                && matches!(icon_theme(c, tab), IconTheme::Blur { .. })
-        })
-        .and_then(|look| {
-            c.host.pinned_backdrop(
-                &favicon,
-                crate::host::PinnedBackdrop {
-                    width,
-                    height: sidebar::pinned_tile_height(),
-                    radius,
-                    stroke: look.ring.map_or(0.0, |(_, stroke)| stroke),
-                    dark: p.dark,
-                    glass,
-                    scale: crate::primitives::cap_letter::RETINA_PIXELS_PER_POINT,
-                },
-            )
-        });
+    let blurred_ring = c.state.settings.shown_selected_top_app() == SelectedTopApp::Ring
+        && matches!(theme, IconTheme::Blur { .. });
+    if blurred_ring && !active && !quiet {
+        c.host.warm_pinned_backdrop(&favicon, p.dark);
+    }
+    let backdrop = selection.filter(|_| blurred_ring).and_then(|look| {
+        c.host.pinned_backdrop(
+            &favicon,
+            crate::host::PinnedBackdrop {
+                width,
+                height: sidebar::pinned_tile_height(),
+                radius,
+                stroke: look.ring.map_or(0.0, |(_, stroke)| stroke),
+                dark: p.dark,
+                glass,
+                scale: crate::primitives::cap_letter::RETINA_PIXELS_PER_POINT,
+            },
+        )
+    });
     let marks = row_look::row_marks(c.state, tab);
     let glyph = if quiet && c.state.settings.minimalism_pinned_icons != MinimalismPinnedIcons::Logos
     {
-        letter_face(c, tab, width, active)
+        letter_face(c, tab, width, lit_face)
     } else {
         match (&favicon, selection) {
             (Favicon::Letter(letter), Some(look)) if look.white_glyph => {
@@ -411,7 +479,9 @@ fn tile(
     } else {
         p.tab_pressed
     };
-    let rest = if quiet {
+    let rest = if joined {
+        None
+    } else if quiet {
         Some(if active {
             tokens.quiet_tile_live
         } else {
@@ -455,7 +525,9 @@ fn tile(
     let close_id = tab.id.clone();
     let drop_ctx = drops.clone();
     let double_click = refresh_shown(tab, active);
-    let defer_pick = c.layout.peek.is_some() && folder_press.is_none();
+    let defer_pick = (c.layout.peek.is_some()
+        || crate::sidebar::tab_row::shows_another_split(c, &tab.id))
+        && folder_press.is_none();
     let row = div()
         .id(row_id("tile", tab.id.as_str()))
         .a11y_button(crate::sidebar::tab_row::shown_title(c, tab))
@@ -468,34 +540,44 @@ fn tile(
         .flex_none()
         .w(px(width))
         .h(px(sidebar::pinned_tile_height()))
-        .rounded(px(radius))
+        .map(|this| seat_rounded(this, seat, radius))
+        .continuous_corners()
         .flex()
         .items_center()
         .justify_center()
         .when(drag::is_dragged(c, &tab.id), |this| this.invisible())
-        .when(glass && !quiet && !(bare && !active && !selected), |this| {
-            this.child(grouped_control_glass(
-                c.look,
-                radius,
-                if active && c.state.settings.shown_selected_top_app() != SelectedTopApp::Outline {
-                    GlassState::Active
-                } else if tile_fade > 0.5 || selected {
-                    GlassState::Lit
-                } else {
-                    GlassState::Rest
-                },
-                glass_group,
-            ))
-        })
+        .when(
+            glass && !quiet && !joined && !(bare && !active && !selected),
+            |this| {
+                this.child(grouped_control_glass(
+                    c.look,
+                    radius,
+                    if active
+                        && c.state.settings.shown_selected_top_app() != SelectedTopApp::Outline
+                    {
+                        GlassState::Active
+                    } else if tile_fade > 0.5 || selected {
+                        GlassState::Lit
+                    } else {
+                        GlassState::Rest
+                    },
+                    glass_group,
+                ))
+            },
+        )
         .when_some(
-            if selection.is_none() && !selected && tile_fade > 0.0 {
+            if selection.is_none() && !frame_lit && !selected && tile_fade > 0.0 {
                 Some(row_look::mix(rest, hover, tile_fade))
             } else {
                 rest
             },
             |this, fill| {
                 if glass && !quiet {
-                    this.child(div().absolute().inset_0().rounded(px(radius)).bg(fill))
+                    this.child(
+                        seat_rounded(div().absolute().inset_0(), seat, radius)
+                            .continuous_corners()
+                            .bg(fill),
+                    )
                 } else {
                     this.bg(fill)
                 }
@@ -505,7 +587,7 @@ fn tile(
             this.child(crate::sidebar::tab_row::frame_pump())
         })
         .when(
-            !glass && !quiet && selection.is_none() && !selected && !bare,
+            !glass && !quiet && !joined && selection.is_none() && !selected && !bare,
             |this| {
                 this.border(px(sidebar::PINNED_RESTING_HAIRLINE))
                     .border_color(p.pinned_resting_stroke)
@@ -527,7 +609,6 @@ fn tile(
                 Vec::new()
             };
             let drawn = backdrop.clone();
-            let theme = icon_theme(c, tab);
             this.when(
                 glass && c.state.settings.shown_selected_top_app() != SelectedTopApp::Outline,
                 |this| this.child(glass_hue(theme, width, radius, p.dark)),
@@ -537,6 +618,7 @@ fn tile(
                     .absolute()
                     .inset_0()
                     .rounded(px(radius))
+                    .continuous_corners()
                     .shadow(glow)
                     .map(|this| match drawn {
                         Some(image) => this.child(
@@ -558,13 +640,14 @@ fn tile(
                                 .absolute()
                                 .inset(px(0.5))
                                 .rounded(px(radius - 0.5))
+                                .continuous_corners()
                                 .border(px(width))
                                 .border_color(color),
                         )
                     }),
             )
         })
-        .when(selection.is_none() && !selected, |this| {
+        .when(selection.is_none() && !frame_lit && !selected, |this| {
             this.active(move |style| style.bg(pressed))
         })
         .when(selected, |this| this.active(move |style| style.bg(pressed)))
@@ -616,8 +699,27 @@ fn tile(
                 cx,
             );
         })
-        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-            close_emit.send(Msg::CloseTab(close_id.clone()), window, cx)
+        .on_mouse_down(MouseButton::Middle, {
+            let emit = close_emit.clone();
+            let id = close_id.clone();
+            move |_, window, cx| emit.send(Msg::MiddlePressTab(id.clone()), window, cx)
+        })
+        .on_mouse_up(MouseButton::Middle, {
+            let emit = close_emit.clone();
+            let id = close_id.clone();
+            move |_, window, cx| {
+                emit.send(
+                    Msg::MiddleReleaseTab {
+                        tab: id.clone(),
+                        direct_close: true,
+                    },
+                    window,
+                    cx,
+                )
+            }
+        })
+        .on_mouse_up_out(MouseButton::Middle, move |_, window, cx| {
+            close_emit.send(Msg::MiddleCancelTab(close_id.clone()), window, cx)
         })
         .on_mouse_up(MouseButton::Left, |_, _, _| {
             crate::press_telemetry::note_press_released()
@@ -689,6 +791,105 @@ fn retired_backdrop_sweep(c: &Chrome) -> impl IntoElement {
     .size_0()
 }
 
+fn grid_row(cells: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(sidebar::PINNED_TILE_GAP))
+        .children(cells)
+        .into_any_element()
+}
+
+enum GridSlot<'a> {
+    Cell(&'a TileCell),
+    Gap,
+}
+
+fn slot_tab<'a>(slot: &GridSlot<'a>) -> Option<&'a Arc<Tab>> {
+    match slot {
+        GridSlot::Cell(cell) => match *cell {
+            TileCell::Tab(tab) => Some(tab),
+            TileCell::Folder { .. } => None,
+        },
+        GridSlot::Gap => None,
+    }
+}
+
+fn joined_rows(
+    c: &Chrome,
+    glass_group: u64,
+    slots: &[GridSlot],
+    columns: usize,
+    width: f32,
+    gap: f32,
+    mut element: impl FnMut(&GridSlot, Option<SplitSeat>) -> AnyElement,
+) -> Vec<AnyElement> {
+    let splits: Vec<Option<ardia_state::SplitId>> = slots
+        .iter()
+        .map(|slot| {
+            slot_tab(slot).and_then(|tab| c.state.split_of(tab.id.as_str()).map(|s| s.id.clone()))
+        })
+        .collect();
+    let columns = columns.max(1);
+    let runs = pinned_split::split_runs(&splits, columns);
+    let mut rows = Vec::new();
+    let mut cells = Vec::new();
+    let mut at = 0;
+    while at < slots.len() {
+        if at > 0 && at % columns == 0 {
+            rows.push(grid_row(std::mem::take(&mut cells)));
+        }
+        let joined_run = runs
+            .iter()
+            .find(|run| run.start == at)
+            .zip(splits[at].clone());
+        let Some((run, split)) = joined_run else {
+            cells.push(element(&slots[at], None));
+            at += 1;
+            continue;
+        };
+        let open = pinned_split::split_shown(c, &split);
+        let members: Vec<Arc<Tab>> = slots[run.clone()]
+            .iter()
+            .filter_map(slot_tab)
+            .cloned()
+            .collect();
+        let backed = pinned_split::card_backed(
+            row_look::quiet(c),
+            open,
+            pinned_split::split_bare(c, &members),
+        );
+        let mut joined = Vec::new();
+        for index in run.clone() {
+            if index > run.start {
+                joined.push(pinned_split::split_divider(c, gap, backed));
+            }
+            joined.push(element(
+                &slots[index],
+                Some(SplitSeat {
+                    first: index == run.start,
+                    last: index + 1 == run.end,
+                    open,
+                }),
+            ));
+        }
+        cells.push(pinned_split::split_frame(
+            c,
+            glass_group,
+            &split,
+            &members,
+            open,
+            pinned_split::split_card_width(width, gap, run.len()),
+            joined,
+        ));
+        at = run.end;
+    }
+    if !cells.is_empty() {
+        rows.push(grid_row(cells));
+    }
+    rows
+}
+
 fn gap_tile(width: f32) -> AnyElement {
     div()
         .flex_none()
@@ -749,6 +950,7 @@ fn folder_tile(
         .w(px(width))
         .h(px(sidebar::pinned_tile_height()))
         .rounded(px(radius))
+        .continuous_corners()
         .when(glass, |this| {
             this.child(grouped_control_glass(
                 c.look,
@@ -832,9 +1034,10 @@ fn cell_element(
     cell: &TileCell,
     width: f32,
     drops: &DropContext,
+    seat: Option<SplitSeat>,
 ) -> AnyElement {
     match cell {
-        TileCell::Tab(tab) => tile(c, glass_group, tab, width, drops, None, None),
+        TileCell::Tab(tab) => tile(c, glass_group, tab, width, drops, None, None, seat),
         TileCell::Folder { folder, members } => match folders::shown_folder_tab(c, members) {
             Some(tab) => div()
                 .relative()
@@ -847,6 +1050,7 @@ fn cell_element(
                     drops,
                     Some((folder, members)),
                     Some(std::rc::Rc::new(folders::folder_press(c, folder))),
+                    None,
                 ))
                 .child(folders::folder_badge(c))
                 .into_any_element(),
@@ -908,6 +1112,7 @@ fn folder_drop_ring(c: &Chrome, head: &TabId, shown: f32) -> AnyElement {
         .right(px(-FOLDER_RING_OUTSET))
         .bottom(px(-FOLDER_RING_OUTSET))
         .rounded(px(sidebar::PINNED_TILE_RADIUS + FOLDER_RING_OUTSET))
+        .continuous_corners()
         .border(px(FOLDER_RING_WIDTH))
         .border_color(tokens.drop_mark)
         .bg(tokens.folder_drop_fill)
@@ -1001,7 +1206,9 @@ pub fn pinned_grid(
         .or_else(|| home.filter(|_| dragging.spot.is_none()))
         .map(|i| i.min(cells.len()));
     let total = cells.len() + usize::from(gap_at.is_some());
-    let (_, width) = pin_grid(total, inner_width, balanced);
+    let scale = DeviceScale::of(c);
+    let fit = fitted_grid(total, inner_width, balanced, scale);
+    let (columns, width, gap) = (fit.columns, fit.width, fit.gap);
     let drops = DropContext::new(c);
     let heads: Vec<(TabId, bool)> = cells
         .iter()
@@ -1024,11 +1231,12 @@ pub fn pinned_grid(
     let target = GridTarget {
         window: c.window.id.as_str().to_owned(),
         emit: c.emit.clone(),
-        sidebar: c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w)),
+        sidebar: c.layout.shown_sidebar().map(|r| (r.x, r.w)),
         cells: cells.len(),
         home,
         inner: inner_width,
         balanced,
+        scale,
         heads: std::rc::Rc::new(heads),
         folders: c.state.settings.top_app_folders,
         can_folder,
@@ -1045,43 +1253,45 @@ pub fn pinned_grid(
             .child(drag::pin_slot_zone(c))
             .into_any_element();
     }
-    let mut children: Vec<AnyElement> = cells
-        .iter()
-        .map(|cell| {
-            let element = cell_element(c, glass_group, cell, width, &drops);
-            let ring = cell_head(cell).and_then(|head| {
-                rings
-                    .iter()
-                    .find(|(h, _)| h == head)
-                    .map(|(h, v)| (h.clone(), *v))
-            });
-            match ring {
-                Some((head, shown)) => div()
-                    .relative()
-                    .flex_none()
-                    .child(folder_drop_ring(c, &head, shown))
-                    .child(element)
-                    .into_any_element(),
-                None => element,
-            }
-        })
-        .collect();
+    let mut slots: Vec<GridSlot> = cells.iter().copied().map(GridSlot::Cell).collect();
     if let Some(at) = gap_at {
-        children.insert(at, gap_tile(width));
+        slots.insert(at, GridSlot::Gap);
     }
+    let rows = joined_rows(c, glass_group, &slots, columns, width, gap, |slot, seat| {
+        let GridSlot::Cell(cell) = slot else {
+            return gap_tile(width);
+        };
+        let element = cell_element(c, glass_group, cell, width, &drops, seat);
+        let ring = cell_head(cell).and_then(|head| {
+            rings
+                .iter()
+                .find(|(h, _)| h == head)
+                .map(|(h, v)| (h.clone(), *v))
+        });
+        match ring {
+            Some((head, shown)) => div()
+                .relative()
+                .flex_none()
+                .child(folder_drop_ring(c, &head, shown))
+                .child(element)
+                .into_any_element(),
+            None => element,
+        }
+    });
     let resting = target.clone().aim_resting();
     div()
         .id("pinned-grid")
+        .debug_selector(|| "pinned-grid".into())
         .relative()
         .flex()
-        .flex_wrap()
+        .flex_col()
         .gap(px(sidebar::PINNED_TILE_GAP))
         .w(px(inner_width))
         .on_drag_move::<TabDrag>(move |event, window, cx| target.moved(event, window, cx))
         .child(resting)
         .child(retired_backdrop_sweep(c))
         .on_drop(move |drag: &TabDrag, window, cx| drop_ctx.drop(drag, window, cx))
-        .children(children)
+        .children(rows)
         .when(rings_moving, |this| {
             this.child(crate::sidebar::tab_row::frame_pump())
         })
@@ -1171,6 +1381,86 @@ mod tests {
         assert_eq!(pin_grid(5, 400., true).0, 3);
         assert_eq!(pin_grid(8, 400., true).0, 4);
         assert_eq!(pin_grid(3, 178., false).1, 55.0);
+    }
+
+    fn gpui_pixels(points: f32, scale: DeviceScale) -> f32 {
+        let pixels = (points * scale.interface) * scale.backing;
+        (pixels.abs() - 0.5).ceil().copysign(pixels)
+    }
+
+    #[test]
+    fn a_grid_row_fits_its_width_once_every_length_is_rounded_to_device_pixels() {
+        let mut overflows = Vec::new();
+        for backing in [1.0_f32, 2.0, 3.0] {
+            for percent in (80..=150).step_by(5) {
+                let scale = DeviceScale {
+                    interface: percent as f32 / 100.0,
+                    backing,
+                };
+                for quarter in 400..=1600 {
+                    let inner = quarter as f32 / 4.0;
+                    for count in 1..=8 {
+                        for balanced in [false, true] {
+                            let (_, width) = pin_grid(count, inner, balanced);
+                            let fit = fitted_grid(count, inner, balanced, scale);
+                            let row = fit.columns as f32 * gpui_pixels(fit.width, scale)
+                                + (fit.columns - 1) as f32
+                                    * gpui_pixels(sidebar::PINNED_TILE_GAP, scale);
+                            let shrunk = gpui_pixels(width, scale) - gpui_pixels(fit.width, scale);
+                            if row > gpui_pixels(inner, scale) || shrunk > 2.0 {
+                                overflows.push((backing, percent, inner, count, balanced));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            overflows.is_empty(),
+            "{} grids overflow or shrink past two device pixels, first {:?}",
+            overflows.len(),
+            overflows.first()
+        );
+    }
+
+    #[test]
+    fn a_grid_follows_gpuis_interface_then_backing_rounding_on_a_3x_display() {
+        let scale = DeviceScale {
+            interface: 0.85,
+            backing: 3.0,
+        };
+        let fit = fitted_grid(2, 150.0, false, scale);
+        let row =
+            2.0 * gpui_pixels(fit.width, scale) + gpui_pixels(sidebar::PINNED_TILE_GAP, scale);
+        assert!(
+            row <= gpui_pixels(150.0, scale),
+            "{row} px in a {} px grid",
+            gpui_pixels(150.0, scale)
+        );
+    }
+
+    #[test]
+    fn a_grid_at_100_percent_keeps_its_half_point_tiles() {
+        let fit = fitted_grid(
+            3,
+            178.0,
+            false,
+            DeviceScale {
+                interface: 1.0,
+                backing: 2.0,
+            },
+        );
+        assert_eq!((fit.columns, fit.width, fit.gap), (3, 55.0, 6.0));
+        let unknown = fitted_grid(
+            3,
+            178.0,
+            false,
+            DeviceScale {
+                interface: 1.0,
+                backing: 0.0,
+            },
+        );
+        assert_eq!((unknown.columns, unknown.width), (3, 55.0));
     }
 
     #[test]

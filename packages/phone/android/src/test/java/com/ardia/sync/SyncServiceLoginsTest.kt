@@ -12,6 +12,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -62,6 +63,12 @@ class SyncServiceLoginsTest {
     }
 
     private fun service(rig: Rig, folders: SyncFolderAccess = LocalFolderAccess()) = SyncService(sync, FileKeyStore(keys), RuntimeEnvironment.getApplication().assets, folders, logins = rig.store)
+
+    private fun running(engines: FakeEngines, logins: LoginSink) =
+        SyncService(sync, FileKeyStore(keys), RuntimeEnvironment.getApplication().assets, LocalFolderAccess(), logins = logins, engines = engines).also {
+            it.start()
+            assertTrue(it.isRunning)
+        }
 
     @Test
     fun aFolderThatIsntThisSyncLeavesTheWorkingLoginsOffered() {
@@ -151,5 +158,55 @@ class SyncServiceLoginsTest {
         assertEquals(SyncService.FolderFollowUp.RESTORE, SyncService.afterFolderChange(ConnectResult.KeyStoreFailed, running = true))
         assertEquals(SyncService.FolderFollowUp.RESUME, SyncService.afterFolderChange(ConnectResult.Connected, running = true))
         assertEquals(SyncService.FolderFollowUp.NOTHING, SyncService.afterFolderChange(ConnectResult.FolderUnavailable, running = false))
+    }
+
+    @Test
+    fun aStopRequestedDuringACycleEndsTheRetryThatCycleAdmitted() {
+        val (rig, _) = activated()
+        val engines = FakeEngines()
+        val service = running(engines, rig.store)
+        service.source = NoBrowsing
+        engines.visitsDue = setOf("https://shop.example/cart")
+        engines.duringCycle = { service.requestStop() }
+        service.syncNow()
+        assertEquals(1, engines.opened.single().cycledOn.size)
+        service.stopSyncing()
+        assertTrue(engines.opened.single().stopped)
+        assertEquals(SyncPhase.Off, service.phase)
+    }
+
+    @Test
+    fun aFolderSwitchThatFailsPartWayLeavesTheEngineOnTheOldFolder() {
+        val (rig, _) = activated()
+        val engines = FakeEngines()
+        val service = running(engines, rig.store)
+        val engine = engines.opened.single()
+        val original = engine.storage
+        engines.refusesStorage = { it !== original }
+        assertEquals(ConnectResult.FolderUnavailable, service.changeFolder(SyncFolderPick.Folder(sameChain)))
+        assertSame(original, engine.storage)
+        service.syncNow()
+        assertSame(original, engine.cycledOn.single())
+        assertEquals(working.path, (SyncFiles(sync).loadMeta().folder as SyncFolderLocation.Path).path)
+    }
+
+    @Test
+    fun aChangeFolderThatFailsAfterItsRevokeOffersTheLoginsAgainOnTheNextCycle() {
+        val (rig, id) = activated()
+        val vanishing = folderWith(SyncKeys(entropy).chainTag)
+        val sink = object : LoginSink by rig.store {
+            override fun endConnection(after: Long?): Long? = rig.store.endConnection(after).also { File(vanishing, SyncKeys(entropy).chainTag).deleteRecursively() }
+        }
+        val engines = FakeEngines()
+        engines.view = SyncSnapshot(profiles = rig.profiles, logins = listOf(owner("p1", rig.replica.login("https://shop.example", "ada", "correct horse"), rig.replica.login("https://bank.example:8443", "luke", "hunter2"))))
+        engines.wrapper = rig.replica.wrapper
+        val service = running(engines, sink)
+        service.syncNow()
+        assertEquals(2, rig.store.count)
+        assertEquals(ConnectResult.NoSyncData, service.changeFolder(SyncFolderPick.Folder(vanishing)))
+        assertEquals(0, rig.store.count)
+        assertEquals(id, service.loginSession()?.id)
+        service.syncNow()
+        assertEquals(2, rig.store.count)
     }
 }

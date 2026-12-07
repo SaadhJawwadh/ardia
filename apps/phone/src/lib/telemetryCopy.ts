@@ -120,8 +120,12 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["perf_search_open", "open_ms", "perf_search_suggest", "local_ms", "remote_ms"],
       },
       {
-        text: "At most once a day, for the last day you used Ardia before today: how many tabs you opened, searches you made, pages you pinned to your Mac, tabs you sent to another device, pages whose page process ended, links from other apps Ardia gave up on because they took too long, and pages that reloaded by themselves when the phone came back online, how often the tab switcher opened before a page’s picture was ready, how often a tap on the tabs button had to copy the page right then because its picture wasn’t up to date, how often you opened a card while the tab switcher was still settling, how often you searched your tabs, how often you picked a space from its menu, how many tabs you moved to another space, how many pages you printed, how many you translated, how often a pinned site took you back to its tab after the page had moved on, how often + opened search on a new tab and how often you opened one of your space’s pinned sites from the tiles above it, how often you showed the tab switcher as a grid, how often you opened the tab switcher by swiping up on the bottom bar instead of tapping its tabs button, how often a back swipe closed a tab or a forward swipe reopened one, how often Back on a link another app had just opened closed its tab and put Ardia in the background, how often Archive or History took more than 0.4 seconds to show its list, how often Settings had to be built as it opened instead of waiting ready, on Android, how often you scrolled far enough in them to show older days, how often you swiped a long address in the search field to read the rest of it, how often you swiped up on the bottom bar and let go early so the page came back, how often you switched tabs by swiping the bottom bar sideways, whether the one-time hint about that swipe was shown on Android, how often the page stalled for more than a twentieth of a second while it shrank into the tab switcher, how often the bottom bar folded away as a page scrolled, and how often you opened a menu or a confirmation, counted apart for the phone’s own menus and the ones Ardia draws, never while browsing privately. Counts only, never which",
-        fields: ["usage_counts", "tabs_opened", "searches", "pins_to_mac", "tabs_sent", "page_processes_gone", "links_given_up", "pages_reloaded_online", "find_opened_system", "find_opened_bar", "find_closed_bar", "spaces_swiped", "tray_hidden_rows_opened", "deck_pictures_late", "deck_pictures_at_press", "deck_opens_while_landing", "bar_taps_unanswered", "tray_back_swiped", "search_tabs_opened", "spaces_picked", "tabs_moved_to_space", "pages_printed", "pages_translated", "pinned_tabs_refound", "site_permissions_revoked", "card_opens_waited", "native_menus_opened", "drawn_menus_opened", "library_opened", "deck_grid_shown", "landscape_shown", "duo_layout_shown", "list_sheets_late", "settings_opened_cold", "list_pages_added", "search_reveals_late", "address_field_scrolled", "deck_bar_swipes", "tabs_swiped_closed", "tabs_swiped_reopened", "tabs_returned_to_app", "page_menu_tapped_away", "new_tab_search_opened", "new_tab_pins_opened", "deck_incognito_switches", "deck_bar_swipes_returned", "tabs_bar_swiped", "tab_swipe_hints_shown", "deck_pulls_hitched", "bottom_bar_collapses"],
+        text: "At most once a day, for the last day you used Ardia before today: how many tabs you opened, searches you made, pages you pinned to your Mac, tabs you sent to another device, pages whose page process ended, links from other apps Ardia gave up on because they took too long, and pages that reloaded by themselves when the phone came back online, failure screens taken down over a page whose load was never reported, how often the tab switcher opened before a page’s picture was ready, how often a tap on the tabs button had to copy the page right then because its picture wasn’t up to date, how often you opened a card while the tab switcher was still settling, how often you searched your tabs, how often you picked a space from its menu, how many tabs you moved to another space, how many pages you printed, how many you translated, how often a pinned site took you back to its tab after the page had moved on, how often + opened search on a new tab and how often you opened one of your space’s pinned sites from the tiles above it, how often you showed the tab switcher as a grid, how often you opened the tab switcher by swiping up on the bottom bar instead of tapping its tabs button, how often a back swipe closed a tab or a forward swipe reopened one, how often Back on a link another app had just opened closed its tab and put Ardia in the background, how often Archive or History took more than 0.4 seconds to show its list, how often Settings had to be built as it opened instead of waiting ready, on Android, how often you scrolled far enough in them to show older days, how often you swiped a long address in the search field to read the rest of it, how often you swiped up on the bottom bar and let go early so the page came back, how often you switched tabs by swiping the bottom bar sideways, whether the one-time hint about that swipe was shown on Android, how often the page stalled for more than a twentieth of a second while it shrank into the tab switcher, how often the bottom bar folded away as a page scrolled, and how often you opened a menu or a confirmation, counted apart for the phone’s own menus and the ones Ardia draws, never while browsing privately. Counts only, never which",
+        fields: ["usage_counts", "tabs_opened", "searches", "pins_to_mac", "tabs_sent", "page_processes_gone", "links_given_up", "pages_reloaded_online", "failure_screens_unstuck", "find_opened_system", "find_opened_bar", "find_closed_bar", "spaces_swiped", "tray_hidden_rows_opened", "deck_pictures_late", "deck_pictures_at_press", "deck_opens_while_landing", "bar_taps_unanswered", "tray_back_swiped", "search_tabs_opened", "spaces_picked", "tabs_moved_to_space", "pages_printed", "pages_translated", "pinned_tabs_refound", "site_permissions_revoked", "card_opens_waited", "native_menus_opened", "drawn_menus_opened", "library_opened", "deck_grid_shown", "landscape_shown", "duo_layout_shown", "list_sheets_late", "settings_opened_cold", "list_pages_added", "search_reveals_late", "address_field_scrolled", "deck_bar_swipes", "tabs_swiped_closed", "tabs_swiped_reopened", "tabs_returned_to_app", "page_menu_tapped_away", "new_tab_search_opened", "new_tab_pins_opened", "deck_incognito_switches", "deck_bar_swipes_returned", "tabs_bar_swiped", "tab_swipe_hints_shown", "deck_pulls_hitched", "bottom_bar_collapses"],
+      },
+      {
+        text: "In the same daily counts, how often you connected Google Drive sync, how often Ardia lost access, and how many records exceeded the sync size limit",
+        fields: ["sync_drive_connected", "sync_drive_access_lost", "sync_drive_oversized_records"],
       },
       {
         text: "With the same daily counts: whether pages in Ardia are set up to use passkeys on this phone, which on Android means its Android System WebView lets Ardia hand a page’s passkey request on. It doesn’t say whether your password manager accepts it. Yes or no only, never which site or which passkey",
@@ -132,8 +136,8 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["browse_for_me_opened", "browse_answers_chatgpt", "browse_answers_on_device", "browse_answers_need_chatgpt", "browse_answers_failed", "browse_chatgpt_fallbacks", "browse_pages_refused"],
       },
       {
-        text: "In the same daily counts: how many Browse for Me answers Talk to Me read aloud and how many of those you started by holding the phone to your ear, how often its voice finished downloading or failed to, and how often it couldn’t speak. Counts only, never what it read",
-        fields: ["talk_to_me_answers_read", "talk_to_me_ear_listens", "talk_to_me_voice_downloads", "talk_to_me_download_failed", "talk_to_me_failed"],
+        text: "In the same daily counts: how many Browse for Me answers Talk to Me read aloud and how many of those you started by holding the phone to your ear, how often its voice finished downloading or failed to, how often it couldn’t speak, and on iPhone how often it couldn’t play through the speaker or earpiece. Counts only, never what it read",
+        fields: ["talk_to_me_answers_read", "talk_to_me_ear_listens", "talk_to_me_voice_downloads", "talk_to_me_download_failed", "talk_to_me_failed", "talk_to_me_route_failed"],
       },
       {
         text: "In the same daily counts: how often you turned Incognito on with the eyes in the search panel, and on Android how often Ardia couldn’t turn Incognito on because the phone’s Android System WebView is too old to keep Incognito pages separate. Counts only, never what you browsed",
@@ -141,6 +145,7 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       },
       {
         text: "In the same daily counts, on iPhone: how often you summarized a page by pinching in or from the page menu, how many summaries Apple Intelligence wrote on the phone or were the page’s own lines, how many it couldn’t write, and how often you shared a summary. Counts only, never which page or what the summary said",
+        os: "ios",
         fields: ["page_summaries_pinched", "page_summaries_from_menu", "page_summaries_on_device", "page_summaries_excerpts", "page_summaries_failed", "page_summaries_shared"],
       },
       {
@@ -164,6 +169,11 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["night_shade_verdicts_reused", "night_shade_verdicts_learned", "night_shade_verdicts_corrected"],
       },
       {
+        text: "In the same daily counts, on Android: how often a page color request was skipped while a menu, Reader, search, or another overlay covered the page, rejected after its layout changed, or produced no usable sample. Each request can add at most one count, even if Ardia retries it. Counts only, never the colors or page content, and never while browsing privately",
+        fields: ["page_tone_samples_discarded"],
+        os: "android",
+      },
+      {
         text: "In the same daily counts: how often a picture of a page for the tab switcher was thrown away because it came out as one flat color or the page was not on screen, and how often it had to come from the page engine instead of a copy of the screen; on Android, how often a page’s picture was taken again because you had scrolled the page while it was still loading, so switching back to the tab shows where you left it. Counts only, and never while browsing privately",
         fields: ["page_pictures_blank", "page_pictures_hidden", "page_pictures_webkit", "page_pictures_scrolled"],
       },
@@ -174,6 +184,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts: how often you deleted a past search from the search suggestions. A count only, never what you searched for, and never while browsing privately",
         fields: ["searches_forgotten"],
+      },
+      {
+        text: "In the same daily counts: how often Ardia read your history again to rebuild search suggestions, after a history change it couldn’t apply in place, such as deleting or clearing history, a visit arriving out of order, or a page title arriving late for an older visit. A count only, never what you visited",
+        fields: ["history_rereads"],
       },
       {
         text: "In the same daily counts, on Android with Material You: how often the tab switcher offered its Archive suggestion again when you came back from your Incognito tabs. Counts only",
@@ -208,8 +222,16 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["glass_doze_misses"],
       },
       {
+        text: "In the same daily counts, on Android: how many site icons in the search panel waiting out of sight weren’t saved on the phone, so they were left for when you open search instead of being fetched while it was closed. Counts only, never which site",
+        fields: ["standby_icons_uncached"],
+      },
+      {
         text: "In the same daily counts: how often Ardia filled a synced password into its own page, directly or from its list of logins, how often you cancelled the face, fingerprint or passcode check before a fill or it failed, and how often a synced password couldn’t be opened, or couldn’t be set up or removed on this phone. Counts only, never which site, username, password or how often each one",
         fields: ["autofill_fills_suggestion", "autofill_fills_list", "autofill_auth_cancelled", "autofill_auth_failed", "passwords_open_failed", "passwords_store_failed"],
+      },
+      {
+        text: "In the same daily counts: how often Ardia offered to save or update a password after you signed in, how often you saved a new one, updated one or chose Never for that site, and how often a save couldn’t be written to sync. Counts only, never which site, username or password",
+        fields: ["passwords_save_offered", "passwords_saved", "passwords_updated", "passwords_save_never", "passwords_save_failed"],
       },
       {
         text: "In the same daily counts, on iPhone: how often Ardia opened with a different space’s colors, or light or dark, than the space you were in when you left it, before your space showed. Counts only, never which space or colors",
@@ -218,6 +240,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts, on iPhone: how often a screenshot’s Full Page tab got the page as a PDF, never while browsing privately. Counts only, never which page",
         fields: ["full_page_pdf_provided"],
+      },
+      {
+        text: "In the same daily counts, on iPhone: how often a swipe back or forward on a page was ignored because the last swipe was still settling. Counts only, never which page",
+        fields: ["page_swipes_overlapped"],
       },
       {
         text: "In the same daily counts, on Android: how often a system screenshot’s Capture more scrolled a page for a longer picture, and whether that ended with every part drawn, was cut short, or couldn’t draw the page, never while browsing privately. Counts only, never which page or what it showed",
@@ -275,6 +301,11 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["tab_neighbours_warmed", "tab_switches_warm"],
       },
       {
+        text: "In the same daily counts, how many Android tab swipes kept the preview visible when the destination first drew a blank frame. Private tabs are excluded",
+        fields: ["page_blank_frames_held"],
+        os: "android",
+      },
+      {
         text: "In the same daily counts, on Android: how many glass buttons and bars found nothing under them to blur, so they drew a flat fill instead of glass. Counts only",
         fields: ["glass_unsourced"],
       },
@@ -309,6 +340,14 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts: how often you chose a new app icon in Settings › Appearance › App Icon, and how often the phone refused the change. Counts only, never which icon",
         fields: ["app_icons_changed", "app_icon_changes_failed"],
+      },
+      {
+        text: "In the same daily counts: how often you asked to add a page to your Home screen from the page menu or its Share sheet, counted when your Home screen took the request, never while browsing privately. A count only, never which page",
+        fields: ["pages_added_to_home_screen"],
+      },
+      {
+        text: "In the same daily counts: how often Clear Data on Exit ran its clear of your tabs, history and website data, as you left Ardia or when it opened after closing without clearing. On Android System WebViews that can’t confirm website data was deleted, each attempt is counted and the next launch tries again. A count only, never what was cleared",
+        fields: ["data_cleared_on_leaving", "data_cleared_at_launch"],
       },
       {
         text: "In the same daily counts: how often you moved the Glass Clarity slider in Appearance to a new setting, counted once when you let go. A count only",

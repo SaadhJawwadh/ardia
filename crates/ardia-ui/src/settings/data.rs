@@ -102,10 +102,9 @@ pub enum SettingsCall {
         profile: ProfileId,
         origin: String,
     },
-    SetZoom {
+    ResetZoom {
         profile: ProfileId,
         host: String,
-        level: f64,
     },
     SetExtensionEnabled {
         profile: ProfileId,
@@ -140,7 +139,16 @@ pub enum SettingsCall {
         profile: ProfileId,
         filters: Vec<String>,
     },
+    ReadUserFilters(ProfileId),
+    SaveUserFilters {
+        profile: ProfileId,
+        expected: String,
+        text: String,
+    },
 }
+
+pub const USER_FILTERS_CHANGED: &str = "user filters changed since they were read";
+pub const USER_FILTERS_LIMIT: usize = 1 << 18;
 
 impl SettingsCall {
     pub fn profile(&self) -> Option<&ProfileId> {
@@ -150,7 +158,8 @@ impl SettingsCall {
             | SettingsCall::ExportPasswords(p)
             | SettingsCall::ExportBookmarks(p)
             | SettingsCall::AddExtensionFromLink(p)
-            | SettingsCall::ChooseUnpackedExtension(p) => p,
+            | SettingsCall::ChooseUnpackedExtension(p)
+            | SettingsCall::ReadUserFilters(p) => p,
             SettingsCall::RevealPassword { profile, .. }
             | SettingsCall::UpdatePassword { profile, .. }
             | SettingsCall::RemovePassword { profile, .. }
@@ -162,13 +171,14 @@ impl SettingsCall {
             | SettingsCall::SetSiteSetting { profile, .. }
             | SettingsCall::ResetSite { profile, .. }
             | SettingsCall::ClearSiteData { profile, .. }
-            | SettingsCall::SetZoom { profile, .. }
+            | SettingsCall::ResetZoom { profile, .. }
             | SettingsCall::SetExtensionEnabled { profile, .. }
             | SettingsCall::ConfigureExtension { profile, .. }
             | SettingsCall::ReloadExtension { profile, .. }
             | SettingsCall::UninstallExtension { profile, .. }
             | SettingsCall::InstallUnpackedExtension { profile, .. }
-            | SettingsCall::RestoreHiddenElements { profile, .. } => profile,
+            | SettingsCall::RestoreHiddenElements { profile, .. }
+            | SettingsCall::SaveUserFilters { profile, .. } => profile,
             SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -208,13 +218,15 @@ impl SettingsCall {
                     SettingsQuery::SiteOrigins(p),
                 ]
             }
-            SettingsCall::SetZoom { .. } => vec![SettingsQuery::Zooms(p)],
+            SettingsCall::ResetZoom { .. } => vec![SettingsQuery::Zooms(p)],
             SettingsCall::SetExtensionEnabled { .. }
             | SettingsCall::ConfigureExtension { .. }
             | SettingsCall::ReloadExtension { .. }
             | SettingsCall::UninstallExtension { .. }
             | SettingsCall::InstallUnpackedExtension { .. } => vec![SettingsQuery::Extensions(p)],
-            SettingsCall::RestoreHiddenElements { .. } => vec![SettingsQuery::HiddenElements(p)],
+            SettingsCall::RestoreHiddenElements { .. } | SettingsCall::SaveUserFilters { .. } => {
+                vec![SettingsQuery::HiddenElements(p)]
+            }
             SettingsCall::RevealPassword { .. }
             | SettingsCall::ExportPasswords(_)
             | SettingsCall::CardNumber { .. }
@@ -222,6 +234,7 @@ impl SettingsCall {
             | SettingsCall::ExportBookmarks(_)
             | SettingsCall::AddExtensionFromLink(_)
             | SettingsCall::ChooseUnpackedExtension(_)
+            | SettingsCall::ReadUserFilters(_)
             | SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -533,7 +546,7 @@ pub fn card_input(id: Option<&str>, name: &str, month: Option<u32>, year: Option
     input
 }
 
-pub const SITE_SETTINGS: [(&str, &str); 17] = [
+pub const SITE_SETTINGS: [(&str, &str); 18] = [
     ("popups", "Pop-ups and redirects"),
     ("camera", "Camera"),
     ("microphone", "Microphone"),
@@ -541,6 +554,7 @@ pub const SITE_SETTINGS: [(&str, &str); 17] = [
     ("notifications", "Notifications"),
     ("sound", "Sound"),
     ("autoplay", "Autoplay"),
+    ("autoPictureInPicture", "Automatic Picture in Picture"),
     ("javascript", "JavaScript"),
     ("images", "Images"),
     ("clipboard", "Clipboard"),
@@ -1099,11 +1113,16 @@ mod tests {
         let shown = site_settings_of(&json!({
             "camera": {"value": "allow", "isDefault": false},
             "popups": {"value": "block", "isDefault": true},
-            "sensors": {"value": "allow", "isDefault": true}
+            "sensors": {"value": "allow", "isDefault": true},
+            "autoPictureInPicture": {"value": "block", "isDefault": false}
         }));
         assert_eq!(
             shown.iter().map(|s| s.label).collect::<Vec<_>>(),
-            vec!["Pop-ups and redirects", "Camera"]
+            vec![
+                "Pop-ups and redirects",
+                "Camera",
+                "Automatic Picture in Picture"
+            ]
         );
         assert_eq!(site_label("https://a.com"), "a.com");
         assert_eq!(effective_site_value("autoplay", "allow", true), "block");
@@ -1203,6 +1222,29 @@ mod tests {
         assert_eq!(exported_lines(1234), "Saved 1,234 lines to Downloads");
         assert_eq!(exported_lines(1), "Saved 1 line to Downloads");
         assert!(id_detail("0123456789abcdef").starts_with("ID 01234567…,"));
+    }
+
+    #[test]
+    fn whats_sent_lists_mouse_gesture_runs_by_action_and_never_the_page() {
+        let line = whats_sent_groups()
+            .into_iter()
+            .flat_map(|(_, items)| items.iter())
+            .find(|item| item.contains("mouse gesture ran"))
+            .expect("the mouse gesture line");
+        for action in [
+            "Back",
+            "Forward",
+            "Reload",
+            "Close Tab",
+            "Reopen Closed Tab",
+            "New Tab",
+            "Previous Tab",
+            "Next Tab",
+        ] {
+            assert!(line.contains(action), "{action}");
+        }
+        assert!(line.contains("once an hour"));
+        assert!(line.contains("Never which page"));
     }
 
     #[test]

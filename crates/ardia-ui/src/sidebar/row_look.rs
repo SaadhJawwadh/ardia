@@ -21,6 +21,7 @@ pub const TILE_STATUS_SPEAKER: f32 = 9.5;
 pub const TILE_STATUS_PIP: f32 = 8.0;
 pub const TILE_STATUS_BOX: (f32, f32) = (14.0, 12.0);
 pub const TILE_STATUS_INSET: (f32, f32) = (5.0, 4.0);
+pub const TILE_STATUS_RADIUS: f32 = 4.0;
 pub const TILE_SELECTION_STROKE: f32 = 3.0;
 pub const TILE_RIM: f32 = 1.0;
 pub const SELECTED_ROW_SHADOW_Y: f32 = 0.5;
@@ -187,6 +188,34 @@ impl RowMarks {
     pub fn icon_dimmed(self) -> bool {
         self.faded
     }
+
+    pub fn lifted(self, lifted: bool) -> RowMarks {
+        if lifted {
+            RowMarks {
+                faded: false,
+                dim_title: false,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    pub fn title_ink(self, ink: Hsla) -> Hsla {
+        if self.dim_title {
+            ink.opacity(SLEEPING_TITLE_OPACITY)
+        } else {
+            ink
+        }
+    }
+
+    pub fn icon_opacity(self) -> f32 {
+        if self.faded {
+            SLEEPING_ICON_OPACITY
+        } else {
+            1.0
+        }
+    }
 }
 
 pub fn closed_top_app(state: &BrowserState, tab: &Tab) -> bool {
@@ -199,12 +228,16 @@ pub fn row_marks(state: &BrowserState, tab: &Tab) -> RowMarks {
     let unloaded = ardia_state::pin_share::is_page_unloaded(state, &tab.id);
     let faded = (state.settings.fade_unloaded_tabs && unloaded) || closed_top_app(state, tab);
     let sleeping = tab.page.is_asleep();
-    let dim_title = state.settings.strike_sleeping_tabs && (sleeping || unloaded);
+    let dim_title = faded || (state.settings.strike_sleeping_tabs && (sleeping || unloaded));
     RowMarks {
         faded,
         sleeping,
         dim_title,
     }
+}
+
+pub fn shown_marks(state: &BrowserState, tab: &Tab, active: bool, hovered: bool) -> RowMarks {
+    row_marks(state, tab).lifted(active || hovered)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -614,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn dim_title_alone_dims_an_unloaded_tab_and_fade_alone_only_fades_it() {
+    fn dim_title_alone_dims_an_unloaded_tab_and_fade_dims_its_icon_and_title() {
         use ardia_state::{ProfileId, TabId, WindowId};
         let mut tab = Tab::new(
             TabId::new("a"),
@@ -636,9 +669,17 @@ mod tests {
         let dim_only = marks_with(&mut state, false, true);
         assert!(dim_only.dim_title && !dim_only.faded);
         let fade_only = marks_with(&mut state, true, false);
-        assert!(fade_only.faded && !fade_only.dim_title);
+        assert!(fade_only.faded && fade_only.dim_title);
         let both = marks_with(&mut state, true, true);
         assert!(both.faded && both.dim_title);
+        assert_eq!(fade_only, both);
+        let shown = fade_only.lifted(true);
+        assert!(!shown.faded && !shown.dim_title);
+        assert_eq!(shown.icon_opacity(), 1.0);
+        assert_eq!(fade_only.icon_opacity(), SLEEPING_ICON_OPACITY);
+        let ink = gpui::Hsla::black().opacity(0.8);
+        assert!((fade_only.title_ink(ink).a - 0.8 * SLEEPING_TITLE_OPACITY).abs() < 1e-6);
+        assert_eq!(shown.title_ink(ink), ink);
     }
 
     #[test]

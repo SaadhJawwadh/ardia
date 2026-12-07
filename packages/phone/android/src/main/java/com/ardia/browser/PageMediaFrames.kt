@@ -2,7 +2,7 @@ package com.ardia.browser
 
 import org.json.JSONObject
 
-class PageMediaFrames<R : Any> {
+class PageMediaFrames<R : Any>(private val isTop: (R) -> Boolean = { false }) {
     class Frame<R>(
         val report: PageMediaReport,
         val reply: R,
@@ -17,7 +17,7 @@ class PageMediaFrames<R : Any> {
 
     private class Held(val report: PageMediaReport, val at: Long, val wallMs: Double)
 
-    private class Continuing(val token: String, val startedAt: Long, val startedWallMs: Double, val until: Long)
+    private class Continuing(val token: String, val playback: Int, val startedAt: Long, val startedWallMs: Double, val until: Long)
 
     private val frames = LinkedHashMap<R, Frame<R>>()
     private val known = LinkedHashMap<R, String>()
@@ -33,7 +33,7 @@ class PageMediaFrames<R : Any> {
         transferUntil = maxOf(transferUntil, until)
         for ((owner, frame) in frames) {
             if (frame.report.state != PageMediaState.Playing) continue
-            continuing[owner] = Continuing(frame.report.token, frame.startedAt, frame.startedWallMs, transferUntil)
+            continuing[owner] = Continuing(frame.report.token, frame.report.playback, frame.startedAt, frame.startedWallMs, transferUntil)
         }
     }
 
@@ -46,7 +46,7 @@ class PageMediaFrames<R : Any> {
                 remember(owner, message.report.token)
                 take(owner, message.report, now, wallMs)
             }
-            is PageMediaMessage.Left, is PageMediaMessage.Undone, is PageMediaMessage.Answer -> Unit
+            is PageMediaMessage.Left, is PageMediaMessage.Undone, is PageMediaMessage.Answer, is PageMediaMessage.ControlAnswer, is PageMediaMessage.ControlGone -> Unit
         }
     }
 
@@ -69,6 +69,8 @@ class PageMediaFrames<R : Any> {
 
     fun holds(owner: R): Boolean = owner in frames
 
+    fun drop(owner: R) = forget(owner)
+
     private fun remember(owner: R, token: String) {
         if (known[owner] != token) {
             frames.remove(owner)
@@ -80,13 +82,13 @@ class PageMediaFrames<R : Any> {
     }
 
     private fun leastNeeded(keeping: R): R {
-        val others = known.keys.filter { it != keeping }
+        val others = known.keys.filter { it != keeping && !isTop(it) }
         return others.firstOrNull { it !in frames }
             ?: others.firstOrNull { frames[it]?.report?.state != PageMediaState.Playing }
             ?: others.first()
     }
 
-    private fun forget(owner: R) {
+    internal fun forget(owner: R) {
         continuing.remove(owner)
         known.remove(owner)
         frames.remove(owner)
@@ -110,8 +112,8 @@ class PageMediaFrames<R : Any> {
     private fun store(owner: R, report: PageMediaReport, now: Long, wallMs: Double) {
         val previous = frames[owner]
         held.remove(owner)
-        val carried = continuing[owner]?.takeIf { report.state == PageMediaState.Playing && now < it.until && it.token == report.token }
-        val started = report.state == PageMediaState.Playing && carried == null && (previous?.let { it.report.plays < report.plays } ?: true)
+        val carried = continuing[owner]?.takeIf { report.state == PageMediaState.Playing && now < it.until && it.token == report.token && it.playback == report.playback }
+        val started = report.state == PageMediaState.Playing && carried == null && (previous?.let { it.report.plays < report.plays || (report.playback > 0 && it.report.playback != report.playback) } ?: true)
         val pausedAt = if (report.state == PageMediaState.Playing) null else (previous?.takeIf { it.report.state == report.state }?.pausedAt ?: now)
         frames.remove(owner)
         frames[owner] = Frame(
@@ -124,14 +126,23 @@ class PageMediaFrames<R : Any> {
             pausedAt = pausedAt,
         )
         while (frames.size > REPORTING_FRAMES) {
-            val idle = frames.entries.firstOrNull { it.key != owner && it.value.report.state != PageMediaState.Playing } ?: frames.entries.first { it.key != owner }
+            val others = frames.entries.filter { it.key != owner && !isTop(it.key) }
+            val idle = others.firstOrNull { it.value.report.state != PageMediaState.Playing } ?: others.first()
             frames.remove(idle.key)
+            held.remove(idle.key)
         }
+    }
+
+    fun frame(token: String): Frame<R>? = frames.values.firstOrNull { it.report.token == token }
+
+    fun receipt(frame: Frame<R>) {
+        if (owns(frame.reply, frame.report.token)) store(frame.reply, frame.report, frame.updatedAt, frame.updatedWallMs)
     }
 
     fun best(): Frame<R>? = frames.values.maxWithOrNull(
         compareBy<Frame<R>> { it.report.state == PageMediaState.Playing }
-            .thenBy { if (it.report.state == PageMediaState.Playing) it.startedAt else it.updatedAt },
+            .thenBy { if (it.report.state == PageMediaState.Playing) it.startedAt else it.updatedAt }
+            .thenBy { isTop(it.reply) },
     )
 
     fun order(command: String, seconds: Double?, playback: Int? = null, token: String? = null): Order<R>? {

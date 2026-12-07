@@ -277,6 +277,20 @@ pub fn surface_rim(dark: bool, radius: f32, rim: [f32; 2]) -> Vec<gpui::AnyEleme
     }
 }
 
+pub fn widget_glass(fill: RgbaColor, dark: bool, radius: f32, available: bool) -> Div {
+    if !available {
+        return surface_glass(fill, dark, radius);
+    }
+    div().absolute().inset_0().rounded(px(radius)).child(
+        liquid_glass()
+            .absolute()
+            .inset_0()
+            .corner_radius(px(radius))
+            .style(LiquidGlassStyle::Regular)
+            .tint(glass_rgba(fill)),
+    )
+}
+
 pub fn panel_glass(look: &Look, radius: f32, fill: RgbaColor) -> Div {
     let tint = GlassLook::of_look(look).tint;
     div()
@@ -487,43 +501,24 @@ mod tests {
         window.update(cx, |row, _, _| assert!(!row.lead)).unwrap();
     }
 
-    const OLD_GLASS: &str = include_str!("../../../../apps/browser/src/components/ui/Glass.tsx");
     const OLD_TREATMENT: &str = include_str!("../../tests/fixtures/WindowTreatmentView.swift");
-
-    fn old_constant(name: &str) -> f32 {
-        let line = OLD_GLASS
-            .lines()
-            .find(|line| line.starts_with(&format!("const {name} = ")))
-            .unwrap_or_else(|| panic!("Glass.tsx defines {name}"));
-        line.trim_start_matches(&format!("const {name} = "))
-            .trim_end_matches(';')
-            .parse()
-            .unwrap_or_else(|_| panic!("{name} is a number: {line}"))
-    }
 
     #[test]
     fn every_glass_parameter_matches_the_old_app() {
-        for (name, ours) in [
-            ("PROFILE_SHARE", PROFILE_SHARE),
-            ("TINT_LIFT_PER_SHARE", TINT_LIFT_PER_SHARE),
-            ("CONTROL_FILL_SHARE", CONTROL_FILL_SHARE),
-            ("CONTROL_GLASS_STRENGTH", CONTROL_GLASS_STRENGTH),
-            ("PANEL_TINT_SHARE", PANEL_TINT_SHARE),
-            ("PANEL_GLASS_STRENGTH", PANEL_GLASS_STRENGTH),
+        for (name, expected, ours) in [
+            ("PROFILE_SHARE", 0.15, PROFILE_SHARE),
+            ("TINT_LIFT_PER_SHARE", 0.25, TINT_LIFT_PER_SHARE),
+            ("CONTROL_FILL_SHARE", 0.15, CONTROL_FILL_SHARE),
+            ("CONTROL_GLASS_STRENGTH", 0.5, CONTROL_GLASS_STRENGTH),
+            ("PANEL_TINT_SHARE", 0.85, PANEL_TINT_SHARE),
+            ("PANEL_GLASS_STRENGTH", 0.5, PANEL_GLASS_STRENGTH),
         ] {
-            assert!(close(old_constant(name), ours), "{name}");
+            assert!(close(expected, ours), "{name}");
         }
-        assert!(
-            OLD_GLASS.contains(r#"const GLASS_STYLE = { control: "clear", panel: "regular" }"#)
-        );
-        assert!(OLD_GLASS.contains(&format!(
-            "const STATE_GAIN = {{ rest: {}, lit: {}, pressed: {}, active: {} }}",
-            GlassState::Rest.gain(),
-            GlassState::Lit.gain(),
-            GlassState::Pressed.gain(),
-            GlassState::Active.gain()
-        )));
-        assert!(OLD_GLASS.contains("<NativeGlassGroup strength={CONTROL_GLASS_STRENGTH}"));
+        assert!(close(GlassState::Rest.gain(), 1.0));
+        assert!(close(GlassState::Lit.gain(), 2.0));
+        assert!(close(GlassState::Pressed.gain(), 3.0));
+        assert!(close(GlassState::Active.gain(), 6.0));
         assert!(OLD_TREATMENT.contains(&format!(
             "Material(rawValue: dark ? {} : {})",
             crate::sidebar::peek_backdrop::DARK_BACKDROP_MATERIAL,

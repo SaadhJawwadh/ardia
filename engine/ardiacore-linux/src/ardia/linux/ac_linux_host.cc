@@ -94,6 +94,7 @@
 #include "ardia/linux/ac_linux_profile_service.h"
 #include "ardia/linux/ac_linux_profiles.h"
 #include "ardia/core/ac_host_visibility.h"
+#include "chrome/browser/ardia/ac_load_signals.h"
 #include "ardia/core/ac_launch_switches.h"
 #include "ardia/linux/ac_linux_session.h"
 #include "ardia/linux/ac_linux_startup_tab.h"
@@ -1255,6 +1256,7 @@ class TabBinding : public content::WebContentsObserver {
   ViewportView* viewport() const { return viewport_; }
   base::DictValue Navigation() const;
   void ReportNavigation();
+  void ReportLoadingChange();
   ardiacore::LinuxPageState* page() const { return page_.get(); }
   uint64_t contents_generation() const { return contents_generation_; }
   void AttachPage(std::unique_ptr<ardiacore::LinuxPageState> page);
@@ -1348,6 +1350,7 @@ class TabBinding : public content::WebContentsObserver {
   bool host_focusing_ = false;
   uint64_t contents_generation_ = 1;
   ardiacore::LinuxPageCommits commits_;
+  mutable ardia::LoadSignals reported_;
   std::unique_ptr<ardiacore::LinuxPageState> page_;
   base::WeakPtrFactory<TabBinding> weak_factory_{this};
 };
@@ -2533,9 +2536,9 @@ class HostMessageHandler : public content::WebUIMessageHandler,
         auto* binding = host_->BindingForKey(String(input, "tabId"));
         if (!binding || !binding->contents()) return Fail(id, "ERR_ENGINE", "The tab is not owned by this window");
         if (name == "tabs.devFocusPage") binding->contents()->Focus();
-        base::Value value = name == "tabs.devFocusPage" ? base::Value(true) :
+        base::Value answer = name == "tabs.devFocusPage" ? base::Value(true) :
             base::Value(name == "tabs.devBrowserId" ? TabId(binding->contents()) : host_->id());
-        return Resolve(id, std::move(value));
+        return Resolve(id, std::move(answer));
       }
       if (name == "autofill.showSuggestions") {
         auto* binding = host_->BindingForKey(String(input, "tabId"));
@@ -6231,7 +6234,7 @@ void ShellHostView::CreateTabIn(
   std::string text = String(args, "url");
   if (text.starts_with("ardia://")) text.replace(0, 8, "chrome://");
   const GURL url(text.empty() ? "about:blank" : text);
-  if (!url.is_valid() || url.SchemeIs("javascript") ||
+  if (!url.is_valid() || url.SchemeIs("javascript") || desktop_policy::IsJavaScriptUrl(text) ||
       (url.SchemeIs("chrome") && url.host() == "ardia")) {
     return std::move(done).Run(false, base::Value("Invalid or reserved tab URL"));
   }
@@ -6471,7 +6474,7 @@ void ShellHostView::TabCommand(
     std::string text = ArgumentString(values, 0);
     if (text.starts_with("ardia://")) text.replace(0, 8, "chrome://");
     const GURL url(text);
-    if (!url.is_valid() || url.SchemeIs("javascript") ||
+    if (!url.is_valid() || url.SchemeIs("javascript") || desktop_policy::IsJavaScriptUrl(text) ||
         (url.SchemeIs("chrome") && url.host() == "ardia")) {
       return std::move(done).Run(false, base::Value("Invalid or reserved tab URL"));
     }
@@ -8509,6 +8512,11 @@ void TabBinding::WasDiscarded() {
 }
 
 void TabBinding::DidStartNavigation(content::NavigationHandle* handle) {
+  if (contents_ && handle->IsInPrimaryMainFrame()) {
+    const auto weak = GetWeakPtr();
+    ReportLoadingChange();
+    if (!weak) return;
+  }
   if (!contents_ || !discard_reported || !handle->IsInPrimaryMainFrame() || contents_->WasDiscarded()) return;
   discard_reported = false;
   wake_ready_pending = !PresentNow("ready", base::DictValue());
@@ -8520,6 +8528,7 @@ void TabBinding::Rebind(content::WebContents* contents) {
   if (contents_ != contents) ardiacore::ForgetDeferredLinuxHangs(contents_);
   ++contents_generation_;
   commits_.Reset();
+  reported_ = ardia::LoadSignals();
   ResetPageCommands();
   devtools_watch.reset();
   devtools_had_focus = false;
@@ -8632,12 +8641,15 @@ void TabBinding::MatchLinkTab(base::WeakPtr<content::WebContents> opened, std::s
 base::DictValue TabBinding::Navigation() const {
   if (!contents_) return {};
   auto& controller = contents_->GetController();
+  const bool shows_loading_ui = contents_->ShouldShowLoadingUI();
+  reported_.NoteLoadingUi(shows_loading_ui);
+  reported_.NoteHistory(controller.CanGoBack(), controller.CanGoForward());
   auto state = base::DictValue()
       .Set("url", contents_->GetVisibleURL().spec())
       .Set("title", contents_->GetTitle())
       .Set("canGoBack", controller.CanGoBack())
       .Set("canGoForward", controller.CanGoForward())
-      .Set("isLoading", contents_->IsLoading());
+      .Set("isLoading", shows_loading_ui);
   const GURL& committed = contents_->GetLastCommittedURL();
   if (committed.is_valid()) state.Set("committedUrl", committed.spec());
   if (owner_ && owner_->ReportsCommits()) commits_.Report(state);
@@ -8648,8 +8660,19 @@ void TabBinding::ReportNavigation() {
   if (page_) page_->EmitNavigation();
 }
 
+void TabBinding::ReportLoadingChange() {
+  if (!contents_) return;
+  auto& controller = contents_->GetController();
+  const bool loading_changed = reported_.NoteLoadingUi(contents_->ShouldShowLoadingUI());
+  const bool history_changed = reported_.NoteHistory(controller.CanGoBack(), controller.CanGoForward());
+  if (loading_changed || history_changed) ReportNavigation();
+}
+
 void TabBinding::DidFinishNavigation(content::NavigationHandle* handle) {
-  if (!handle->IsInPrimaryMainFrame()) return;
+  if (!handle->IsInPrimaryMainFrame()) {
+    if (handle->HasCommitted()) ReportLoadingChange();
+    return;
+  }
   if (handle->HasCommitted() && !handle->IsSameDocument()) {
     const net::HttpResponseHeaders* headers = handle->GetResponseHeaders();
     commits_.Note(static_cast<double>(base::Time::Now().InMillisecondsSinceUnixEpoch()),
@@ -8661,7 +8684,7 @@ void TabBinding::DidFinishNavigation(content::NavigationHandle* handle) {
   }
   ReportNavigation();
 }
-void TabBinding::DidStartLoading() { ReportNavigation(); }
+void TabBinding::DidStartLoading() { ReportLoadingChange(); }
 
 void TabBinding::FocusFromHost() {
   base::AutoReset<bool> focusing(&host_focusing_, true);
@@ -8673,10 +8696,19 @@ void TabBinding::OnWebContentsFocused(content::RenderWidgetHost*) {
   if (host_focusing_ || !contents_ || !presented || !viewport_ || !viewport_->GetVisible()) return;
   ReportPresentation("focus", base::DictValue());
 }
-void TabBinding::DidStopLoading() { ReportNavigation(); }
+void TabBinding::DidStopLoading() { ReportLoadingChange(); }
 void TabBinding::LoadProgressChanged(double progress) {
-  ReportPresentation("progress", base::DictValue()
-      .Set("progress", std::clamp(progress, 0.0, 1.0)));
+  if (!contents_) return;
+  const auto weak = GetWeakPtr();
+  const ardia::LoadSignals::ProgressStep step =
+      reported_.NoteProgressTick(progress, contents_->ShouldShowLoadingUI());
+  if (step.progress && step.progress_before_loading) {
+    ReportPresentation("progress", base::DictValue().Set("progress", *step.progress));
+  }
+  if (!weak) return;
+  if (step.loading_changed) ReportNavigation();
+  if (!weak || !step.progress || step.progress_before_loading) return;
+  ReportPresentation("progress", base::DictValue().Set("progress", *step.progress));
 }
 void TabBinding::TitleWasSet(content::NavigationEntry*) { ReportNavigation(); }
 void TabBinding::DidFailLoad(content::RenderFrameHost* frame, const GURL& url,

@@ -132,6 +132,15 @@ class QuitRouteTests(unittest.TestCase):
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
 
+    def test_a_committed_quit_lets_go_of_the_engine_only_after_the_app_call_returns(self):
+        commit = extract(APP_HOST, '  void CommitQuit()')
+        self.assertNotIn('keep_alive_.reset();\n    ChromeDevToolsManagerDelegate', commit)
+        posted = commit[commit.index('if (!ui_task_runner_) {'):]
+        self.assertIn('keep_alive_.reset();\n      return;', posted)
+        self.assertLess(posted.index('&LinuxAppHost::ReleaseKeepAliveForQuit'), posted.index('&chrome::CloseAllBrowsersAndQuit'))
+        self.assertLess(commit.index('Emit("bridge", std::move(will_shut_down));'), commit.index('ReleaseKeepAliveForQuit'))
+        self.assertIn('  void ReleaseKeepAliveForQuit() { keep_alive_.reset(); }', APP_HOST)
+
 
 if __name__ == '__main__':
     unittest.main()

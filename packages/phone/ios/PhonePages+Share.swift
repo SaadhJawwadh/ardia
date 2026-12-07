@@ -7,12 +7,13 @@ extension PhonePages {
   func share(_ pageID: String, address: String, title: String) async -> String? {
     guard BrowserURL.isSyncable(address), let target = URL(string: address) else { return nil }
     var items: [Any] = [SharedPageLink(url: target, title: title)]
-    if let webView = page(pageID)?.webView {
+    if let page = page(pageID), let webView = page.webView {
       let info = UIPrintInfo.printInfo()
       info.outputType = .general
       info.jobName = title.isEmpty ? (BrowserURL.host(of: address) ?? address) : title
       items.append(info)
       items.append(webView.viewPrintFormatter())
+      if !page.isPrivate { items.append(webView) }
     }
     let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
     return await withCheckedContinuation { continuation in

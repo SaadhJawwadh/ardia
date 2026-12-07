@@ -12,6 +12,10 @@
 
 class GURL;
 
+namespace base {
+class UnguessableToken;
+}
+
 namespace content {
 class BrowserContext;
 class DevToolsAgentHost;
@@ -31,6 +35,11 @@ bool ArdiaIsVisiblyCapturedByOthers(WebContents* contents);
 bool ArdiaMainFrameHandlesEnterPictureInPicture(WebContents* contents);
 
 DevToolsAgentHost* ArdiaDevToolsAgentHostForId(const std::string& id);
+
+void ArdiaUpdateSubresourceLoaderFactories(WebContents* contents);
+
+bool ArdiaIsCurrentDocument(RenderFrameHost* frame,
+                            const base::UnguessableToken& document);
 }
 
 namespace gfx {

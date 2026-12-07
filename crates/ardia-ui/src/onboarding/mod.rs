@@ -162,11 +162,16 @@ impl OnboardingWindowView {
         );
         let plugins_link = crate::host_data::HostLink::new(
             host.host_signal(),
-            crate::host_data::HostTopics::PLUGINS | crate::host_data::HostTopics::FILE_ICONS,
+            crate::host_data::HostTopics::PLUGINS
+                | crate::host_data::HostTopics::FILE_ICONS
+                | crate::host_data::HostTopics::IMPORT,
             window,
             cx,
-            |_, _, _, cx| cx.notify(),
+            Self::on_host_change,
         );
+        if !cfg!(target_os = "macos") {
+            host.refresh_import_browsers();
+        }
         let target = state.main_window_for(None).cloned();
         let record = host.onboarding_record();
         let flow = match &record {
@@ -197,7 +202,7 @@ impl OnboardingWindowView {
             flow,
             target,
             system,
-            tiles: source::source_tiles(|path| std::path::Path::new(path).exists()),
+            tiles: Vec::new(),
             source_motion: source::SourceMotion::default(),
             mock_focus: mock::MockFocus::default(),
             mock: mock::MockWindow::new(),
@@ -235,6 +240,7 @@ impl OnboardingWindowView {
             _store: store,
             _plugins: plugins_link,
         };
+        view.refresh_tiles();
         if view.flow.step != Step::Intro {
             let flow_cx = view.context();
             view.flow.settle(&flow_cx);
@@ -555,6 +561,7 @@ impl OnboardingWindowView {
         let ink = self.ink();
         let editor = crate::theme_editor::ThemeEditor {
             id: "onboarding-theme".into(),
+            subject: SharedString::from(self.profile().as_str().to_owned()),
             theme: editing,
             start: Some(original),
             selected: self.theme_stop,
@@ -756,6 +763,36 @@ impl OnboardingWindowView {
         crate::settings::request_pane(crate::settings::rows::Pane::General, cx);
         self.host.open_utility_window(UtilityWindowKind::Settings);
         window.remove_window();
+    }
+
+    fn refresh_tiles(&mut self) {
+        let detected: Vec<String> = self
+            .host
+            .import_browsers()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|browser| browser.id)
+            .collect();
+        let before = std::mem::replace(
+            &mut self.tiles,
+            source::source_tiles(|path| std::path::Path::new(path).exists(), &detected),
+        );
+        let reconciled = source::reconciled_source(self.flow.source, &before, &self.tiles);
+        if reconciled != self.flow.source {
+            self.flow.follow_tile(reconciled);
+        }
+    }
+
+    fn on_host_change(
+        &mut self,
+        topics: crate::host_data::HostTopics,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(target_os = "macos") && topics.contains(crate::host_data::HostTopics::IMPORT) {
+            self.refresh_tiles();
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_import(&mut self, source: Source, cx: &mut Context<Self>) {
@@ -1420,6 +1457,7 @@ impl OnboardingWindowView {
         let root = div()
             .when_some(fade, |this, fade| this.opacity(fade))
             .id("onboarding-window")
+            .children(self.backdrop.fallback(window))
             .key_context("ArdiaWindow OnboardingWindow")
             .track_focus(&self.focus)
             .size_full()

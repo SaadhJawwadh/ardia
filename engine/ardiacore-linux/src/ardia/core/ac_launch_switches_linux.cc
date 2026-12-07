@@ -9,6 +9,7 @@
 
 #include "ardia/linux/ac_linux_app_launch_policy.h"
 #include "ardia/linux/ac_linux_cast_core.h"
+#include "ardia/linux/ac_linux_hand_off_launch.h"
 #include "ardia/linux/ac_linux_launch_config.h"
 #include "base/base_paths.h"
 #include "base/command_line.h"
@@ -57,6 +58,11 @@ LinuxAppLibraryState& AppLibraryStorage() {
 }
 
 std::vector<std::string>& OriginalLaunchArgs() {
+  static base::NoDestructor<std::vector<std::string>> args;
+  return *args;
+}
+
+std::vector<std::string>& AppLaunchArgs() {
   static base::NoDestructor<std::vector<std::string>> args;
   return *args;
 }
@@ -148,6 +154,7 @@ void ReadDesktopEnvironment(base::Environment& environment) {
     desktop.application_directories.push_back(Below(directory, "applications"));
   }
   desktop.search_path = AbsoluteDirectories(environment.GetVar("PATH").value_or(""));
+  desktop.current_desktop = environment.GetVar("XDG_CURRENT_DESKTOP").value_or("");
 }
 
 const base::CommandLine& CommandLine() {
@@ -277,6 +284,10 @@ bool LinuxAppLibraryMode() {
   return AppLibraryStorage().active;
 }
 
+const std::vector<std::string>& LinuxLaunchArgs() {
+  return AppLaunchArgs();
+}
+
 base::FilePath LinuxAppLibraryPath() {
   return AppLibraryStorage().path;
 }
@@ -300,8 +311,12 @@ void InitializeLinuxLaunchConfig() {
     return;
   }
   auto* command = base::CommandLine::ForCurrentProcess();
+  AppLaunchArgs() =
+      linux_app::LaunchArgsFromProgram(original_args, command->argv().front());
+  const std::vector<std::string> launch_argv =
+      AppLaunchArgs().empty() ? command->argv() : AppLaunchArgs();
   const std::string cli_data_dir = linux_app::DataDirSwitchValue(
-      original_args.empty() ? command->argv() : original_args,
+      launch_argv,
       command->GetSwitchValueNative(
           std::string(linux_app::kDataDirSwitchName)));
   const auto environment = base::Environment::Create();
@@ -345,6 +360,7 @@ void InitializeLinuxLaunchConfig() {
               switches::kUserDataDir,
               linux_app::ChromiumUserDataDirFor(*data_dir));
         }
+        SetLinuxHandOffLaunch(*data_dir, launch_argv);
       }
       if (command->HasSwitch(kBackgroundSwitch)) {
         command->AppendSwitch("mute-audio");

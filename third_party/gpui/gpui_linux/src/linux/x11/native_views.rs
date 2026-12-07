@@ -9,8 +9,11 @@ use std::{
 use gpui::{Bounds, NativeViewId, PaintNativeView, Pixels, Point, ScaledPixels, Scene};
 use gpui_util::ResultExt as _;
 use x11rb::{
-    connection::Connection as _,
-    protocol::xproto::{self, ConnectionExt as _},
+    connection::{Connection as _, RequestConnection as _},
+    protocol::{
+        shape::{self, ConnectionExt as _},
+        xproto::{self, ConnectionExt as _},
+    },
     xcb_ffi::XCBConnection,
 };
 
@@ -63,6 +66,10 @@ fn clamp_position(value: i32) -> i32 {
     value.clamp(i32::from(i16::MIN), i32::from(i16::MAX))
 }
 
+fn clamp_offset(value: i32) -> i16 {
+    clamp_position(value) as i16
+}
+
 struct AttachedView {
     id: NativeViewId,
     view: xproto::Window,
@@ -70,11 +77,14 @@ struct AttachedView {
     original_parent: xproto::Window,
     view_alive: bool,
     placement: Option<NativeViewPlacement>,
+    view_shaped: bool,
+    container_shaped: bool,
 }
 
 pub(crate) struct X11NativeViews {
     xcb: Rc<XCBConnection>,
     window: xproto::Window,
+    shapes: bool,
     views: RefCell<Vec<AttachedView>>,
     stacked: RefCell<Vec<NativeViewId>>,
     focused: Cell<Option<NativeViewId>>,
@@ -97,9 +107,15 @@ impl Drop for X11NativeViewAttachment {
 
 impl X11NativeViews {
     pub(crate) fn new(xcb: Rc<XCBConnection>, window: xproto::Window) -> Rc<Self> {
+        let shapes = xcb
+            .extension_information(shape::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some();
         Rc::new(Self {
             xcb,
             window,
+            shapes,
             views: RefCell::default(),
             stacked: RefCell::default(),
             focused: Cell::new(None),
@@ -209,6 +225,7 @@ impl X11NativeViews {
             self.xcb.flush().log_err();
             return None;
         }
+        let view_shaped = self.watch_shape(view);
         self.views.borrow_mut().push(AttachedView {
             id,
             view,
@@ -216,11 +233,68 @@ impl X11NativeViews {
             original_parent,
             view_alive: true,
             placement: None,
+            view_shaped,
+            container_shaped: false,
         });
         Some(Box::new(X11NativeViewAttachment {
             views: Rc::downgrade(self),
             id,
         }))
+    }
+
+    fn watch_shape(&self, view: xproto::Window) -> bool {
+        if !self.shapes {
+            return false;
+        }
+        self.xcb.shape_select_input(view, true).log_err();
+        self.xcb
+            .shape_query_extents(view)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|extents| extents.bounding_shaped)
+    }
+
+    pub(crate) fn view_reshaped(&self, view: xproto::Window, shaped: bool) {
+        let mut views = self.views.borrow_mut();
+        let Some(attached) = views.iter_mut().find(|attached| attached.view == view) else {
+            return;
+        };
+        attached.view_shaped = shaped;
+        self.mirror_view_shape(attached);
+        self.xcb.flush().log_err();
+    }
+
+    fn mirror_view_shape(&self, attached: &mut AttachedView) {
+        let Some(placement) = attached.placement.filter(|_| self.shapes) else {
+            return;
+        };
+        if attached.view_shaped {
+            let [x, y, _, _] = placement.view;
+            self.xcb
+                .shape_combine(
+                    shape::SO::SET,
+                    shape::SK::BOUNDING,
+                    shape::SK::BOUNDING,
+                    attached.container,
+                    clamp_offset(x),
+                    clamp_offset(y),
+                    attached.view,
+                )
+                .log_err();
+            attached.container_shaped = true;
+        } else if attached.container_shaped {
+            self.xcb
+                .shape_mask(
+                    shape::SO::SET,
+                    shape::SK::BOUNDING,
+                    attached.container,
+                    0,
+                    0,
+                    x11rb::NONE,
+                )
+                .log_err();
+            attached.container_shaped = false;
+        }
     }
 
     fn create_container(&self) -> anyhow::Result<xproto::Window> {
@@ -279,6 +353,9 @@ impl X11NativeViews {
     }
 
     fn return_view(&self, attached: &AttachedView) -> bool {
+        if self.shapes {
+            self.xcb.shape_select_input(attached.view, false).log_err();
+        }
         if self.parent_of(attached.view) != Some(attached.container) {
             self.xcb
                 .change_save_set(xproto::SetMode::DELETE, attached.view)
@@ -430,7 +507,7 @@ impl X11NativeViews {
         }
     }
 
-    fn apply_placement(&self, attached: &AttachedView) {
+    fn apply_placement(&self, attached: &mut AttachedView) {
         match attached.placement {
             Some(placement) => {
                 let [x, y, width, height] = placement.view;
@@ -455,6 +532,7 @@ impl X11NativeViews {
                             .height(clamp_size(height)),
                     )
                     .log_err();
+                self.mirror_view_shape(attached);
                 self.xcb.map_window(attached.container).log_err();
             }
             None => {

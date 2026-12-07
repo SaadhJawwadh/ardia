@@ -376,4 +376,21 @@ import Testing
     driver.stop()
     await service.stopSyncing()
   }
+
+  @Test func aMalformedVaultRevokesAndImmediatelyReactivatesInOneRefresh() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.remove() }
+    let entropy = RecoveryPhrase.generateEntropy()
+    _ = try await seeded(sandbox, entropy: entropy)
+    let service = try await joined(sandbox, entropy: entropy)
+    let kit = LoginsKit()
+    var orphan = Data(repeating: 9, count: 32)
+    try kit.store.addKey(&orphan, tag: KeyTag(activation: UUID().uuidString, connection: "stale"))
+    let driver = LoginsDriver(service: service, publisher: kit.publisher, provider: { _ in .on })
+    driver.start()
+    await settle(driver)
+    #expect(await kit.filled().count == 4)
+    driver.stop()
+    await service.stopSyncing()
+  }
 }

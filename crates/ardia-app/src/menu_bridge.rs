@@ -12,6 +12,7 @@ use ardia_ui::{PageCommand, UiHost, UtilityWindowKind};
 use serde_json::Value;
 
 use crate::coordinator::{AppCoordinator, ShellEffect};
+use crate::webkit::page_file::InspectorPanel;
 
 pub const IDC_VIEW_SOURCE: i32 = 35002;
 pub const IDC_PRINT: i32 = 35003;
@@ -50,27 +51,21 @@ pub(crate) fn newest_closed_window_in<'a>(
         .windows
         .iter()
         .rev()
-        .find(|closed| listed(closed.window.profile_id.as_ref()))
+        .find(|closed| listed(closed.window.profile_id.as_ref(), None))
         .map(|closed| &closed.id)
 }
 
 fn closed_profile_filter<'a>(
     state: &'a BrowserState,
     window: Option<&WindowId>,
-) -> impl Fn(Option<&ProfileId>) -> bool + 'a {
+) -> impl Fn(Option<&ProfileId>, Option<&WindowId>) -> bool + 'a {
     let target = window.and_then(|id| state.window(id.as_str()));
     let every_profile =
         target.is_none_or(|w| w.kind == WindowKind::Incognito || w.profile_id.is_incognito());
-    move |profile| {
+    move |profile, closed_in| {
         !profile.is_some_and(ProfileId::is_incognito)
             && (every_profile
-                || target.is_some_and(|w| {
-                    let owner = profile
-                        .filter(|profile| state.profile(profile.as_str()).is_some())
-                        .map(ProfileId::as_str)
-                        .unwrap_or(&state.settings.default_profile_id);
-                    w.profile_id.as_str() == owner
-                }))
+                || target.is_some_and(|w| state.lists_closed_in(w, profile, closed_in)))
     }
 }
 
@@ -82,7 +77,7 @@ pub fn recently_closed_in(
     let mut entries: Vec<(ardia_state::Millis, EntryId, String)> = Vec::new();
     for closed in state.closed.tabs.iter() {
         let profile = &closed.tab.profile_id;
-        if !listed(Some(profile)) {
+        if !listed(Some(profile), Some(&closed.window_id)) {
             continue;
         }
         let title = if closed.tab.title.is_empty() {
@@ -102,7 +97,7 @@ pub fn recently_closed_in(
     }
     for closed in state.closed.windows.iter() {
         let profile = closed.window.profile_id.as_ref();
-        if !listed(profile) {
+        if !listed(profile, None) {
             continue;
         }
         entries.push((
@@ -140,13 +135,7 @@ pub fn recently_closed_groups_in(
         .groups
         .iter()
         .filter(|closed| {
-            every_profile
-                || target.is_some_and(|w| {
-                    closed
-                        .tabs
-                        .first()
-                        .is_some_and(|tab| tab.profile_id == w.profile_id)
-                })
+            every_profile || target.is_some_and(|w| state.lists_closed_group_in(w, closed))
         })
         .collect();
     groups.sort_by_key(|closed| std::cmp::Reverse(closed.closed_at));
@@ -341,21 +330,22 @@ impl AppCoordinator {
         let ran = Ok(CommandOutcome::Ran);
         let state = self.store().snapshot();
         let window = target_window.or_else(|| focused_window(&state));
-        let aimed_elsewhere = target_tab
-            .as_ref()
-            .filter(|aimed| {
-                window
-                    .as_ref()
-                    .and_then(|w| state.active_tab(w.as_str()))
-                    .is_none_or(|active| active.id != **aimed)
-            })
-            .cloned();
         let untargeted = target_tab.is_none();
         let peek_page = window
             .as_ref()
             .filter(|_| Command::from_key(command).is_some_and(|c| c.acts_on_peek()))
             .and_then(|w| state.shown_peek(w.as_str()))
             .map(|card| card.tab_id.clone());
+        let front_page = peek_page.clone().or_else(|| {
+            window
+                .as_ref()
+                .and_then(|w| state.active_tab(w.as_str()))
+                .map(|t| t.id.clone())
+        });
+        let aimed_elsewhere = target_tab
+            .as_ref()
+            .filter(|aimed| front_page.as_ref() != Some(*aimed))
+            .cloned();
         *on_peek = untargeted && peek_page.is_some();
         let tab = target_tab.or(peek_page).or_else(|| {
             window
@@ -387,6 +377,10 @@ impl AppCoordinator {
             "videoTour" => self.open_video_tour(run_window),
             "undo" => {
                 self.undo_or_reopen_closed_tab();
+                ran
+            }
+            "redo" => {
+                self.redo_or_close_reopened_tab();
                 ran
             }
             "openSettings" => {
@@ -757,7 +751,10 @@ impl AppCoordinator {
                 _ => Err("which layout?".into()),
             },
             "toggleTabLayout" => {
-                let layout = match state.settings.tab_layout {
+                let current = window.as_ref().map_or(state.settings.tab_layout, |id| {
+                    state.tab_layout(id.as_str())
+                });
+                let layout = match current {
                     TabLayout::Sidebar => TabLayout::Top,
                     TabLayout::Top => TabLayout::Sidebar,
                 };
@@ -802,6 +799,10 @@ impl AppCoordinator {
             }
             "toggleReader" => {
                 self.toggle_reader_in(&need_tab()?);
+                ran
+            }
+            "captureVisiblePage" => {
+                self.capture_visible_page_in(&need_tab()?)?;
                 ran
             }
             "captureFullPage" => {
@@ -861,6 +862,10 @@ impl AppCoordinator {
             }
             "devTools" => {
                 let tab = need_tab()?;
+                if self.runs_in_webkit(&tab) {
+                    return crate::app_commands::show_web_inspector(&tab, InspectorPanel::Show)
+                        .map(|()| CommandOutcome::Ran);
+                }
                 let (Some(engine), Some(engine_tab)) = (self.engine(), self.engine_tab(&tab))
                 else {
                     return Err("the page isn't open in the engine".into());
@@ -1063,7 +1068,7 @@ pub mod native {
         MenuBar, MenuBookmark, MenuBookmarks, MenuContext, MenuEntry, Shortcut, dia_menu_bar,
     };
     use ardia_state::BrowserState;
-    use ardia_state::shortcuts::{self, ShortcutMap};
+    use ardia_state::shortcuts::{self, ShiftLayer, ShortcutMap};
 
     use super::focused_window;
 
@@ -1077,19 +1082,15 @@ pub mod native {
             .iter()
             .filter_map(|id| tree.get(id.as_str()))
             .map(|node| match node {
-                BookmarkNode::Url { id, title, url, .. } => MenuBookmark {
+                BookmarkNode::Url { id, url, .. } => MenuBookmark {
                     id: id.to_string(),
-                    title: if title.is_empty() {
-                        url.clone()
-                    } else {
-                        title.clone()
-                    },
+                    title: node.label().to_owned(),
                     url: Some(url.clone()),
                     children: None,
                 },
-                BookmarkNode::Folder { id, title, .. } => MenuBookmark {
+                BookmarkNode::Folder { id, .. } => MenuBookmark {
                     id: id.to_string(),
-                    title: title.clone(),
+                    title: node.label().to_owned(),
                     url: None,
                     children: Some(if depth < ardia_state::bookmarks::MAX_BOOKMARK_DEPTH {
                         menu_bookmark_rows(tree, id.as_str(), depth + 1)
@@ -1115,11 +1116,7 @@ pub mod native {
             .nodes()
             .filter_map(|node| match node {
                 BookmarkNode::Url {
-                    id,
-                    title,
-                    url,
-                    added_at,
-                    ..
+                    id, url, added_at, ..
                 } if tree
                     .ancestors(id.as_str())
                     .iter()
@@ -1129,11 +1126,7 @@ pub mod native {
                         *added_at,
                         MenuBookmark {
                             id: id.to_string(),
-                            title: if title.is_empty() {
-                                url.clone()
-                            } else {
-                                title.clone()
-                            },
+                            title: node.label().to_owned(),
                             url: Some(url.clone()),
                             children: None,
                         },
@@ -1344,13 +1337,18 @@ pub mod native {
 
     pub fn route_undo(bar: &mut MenuBar) {
         use ardia_engine::macos::menu::{CommandItem, MenuItem};
-        fn walk(items: &mut [MenuItem]) -> bool {
+        fn walk(items: &mut [MenuItem]) {
             for item in items {
                 match item {
-                    MenuItem::Standard(standard) if standard.action == "undo:" => {
+                    MenuItem::Standard(standard) => {
+                        let command = match standard.action.as_str() {
+                            "undo:" => "undo",
+                            "redo:" => "redo",
+                            _ => continue,
+                        };
                         *item = MenuItem::Command(CommandItem {
                             title: standard.title.clone(),
-                            command: "undo".to_owned(),
+                            command: command.to_owned(),
                             arg: None,
                             shortcut: standard.shortcut.clone(),
                             hidden: standard.hidden,
@@ -1358,22 +1356,14 @@ pub mod native {
                             enabled: true,
                             checked: false,
                         });
-                        return true;
                     }
-                    MenuItem::Submenu(menu) => {
-                        if walk(&mut menu.items) {
-                            return true;
-                        }
-                    }
+                    MenuItem::Submenu(menu) => walk(&mut menu.items),
                     _ => {}
                 }
             }
-            false
         }
         for menu in &mut bar.menus {
-            if walk(&mut menu.items) {
-                return;
-            }
+            walk(&mut menu.items);
         }
     }
 
@@ -1420,6 +1410,10 @@ pub mod native {
     }
 
     pub fn apply_shortcuts(bar: &mut MenuBar, map: &ShortcutMap) {
+        apply_shortcuts_on(bar, map, &ShiftLayer::us());
+    }
+
+    fn apply_resolved_shortcuts(bar: &mut MenuBar, map: &ShortcutMap) {
         use ardia_engine::macos::menu::MenuItem;
 
         fn walk(
@@ -1528,6 +1522,149 @@ pub mod native {
         }
     }
 
+    pub fn apply_shortcuts_on(bar: &mut MenuBar, map: &ShortcutMap, layer: &ShiftLayer) {
+        apply_resolved_shortcuts(bar, map);
+        add_shift_aliases(bar, layer);
+    }
+
+    fn single_char(key: &str) -> Option<char> {
+        let mut chars = key.chars();
+        let c = chars.next()?;
+        chars.next().is_none().then_some(c)
+    }
+
+    pub fn pressed_with_shift(layer: &ShiftLayer, shortcut: &Shortcut) -> Option<Shortcut> {
+        let modifiers = Modifiers(shortcut.modifiers);
+        let key = single_char(&shortcut.key)?;
+        match layer.base_of(key) {
+            Some(base) => Some(Shortcut::new(
+                &base.to_string(),
+                modifiers | Modifiers::SHIFT,
+            )),
+            None => modifiers
+                .contains(Modifiers::SHIFT)
+                .then(|| shortcut.clone()),
+        }
+    }
+
+    pub fn shift_alias(layer: &ShiftLayer, shortcut: &Shortcut) -> Option<Shortcut> {
+        let modifiers = Modifiers(shortcut.modifiers);
+        let key = single_char(&shortcut.key)?;
+        let typed = if layer.base_of(key).is_some() {
+            key
+        } else if modifiers.contains(Modifiers::SHIFT) {
+            layer.typed_with_shift(key)?
+        } else {
+            return None;
+        };
+        let alias = Shortcut::new(&typed.to_string(), modifiers | Modifiers::SHIFT);
+        (alias != *shortcut).then_some(alias)
+    }
+
+    fn add_shift_aliases(bar: &mut MenuBar, layer: &ShiftLayer) {
+        use ardia_engine::macos::menu::MenuItem;
+
+        fn owner(item: &MenuItem) -> Option<(String, Option<&Shortcut>)> {
+            match item {
+                MenuItem::Command(command) => Some((
+                    match &command.arg {
+                        Some(arg) => format!("{}:{arg}", command.command),
+                        None => command.command.clone(),
+                    },
+                    command.shortcut.as_ref(),
+                )),
+                MenuItem::Standard(standard) => Some((
+                    format!("std:{}", standard.action),
+                    standard.shortcut.as_ref(),
+                )),
+                MenuItem::Submenu(_) | MenuItem::Separator => None,
+            }
+        }
+
+        fn held(items: &[MenuItem], layer: &ShiftLayer, out: &mut Vec<(Shortcut, String)>) {
+            for item in items {
+                if let MenuItem::Submenu(menu) = item {
+                    held(&menu.items, layer, out);
+                    continue;
+                }
+                let Some((id, Some(shortcut))) = owner(item) else {
+                    continue;
+                };
+                if Modifiers(shortcut.modifiers).contains(Modifiers::SHIFT)
+                    && let Some(press) = pressed_with_shift(layer, shortcut)
+                {
+                    out.push((press, id));
+                }
+            }
+        }
+
+        fn walk(
+            items: &mut Vec<MenuItem>,
+            layer: &ShiftLayer,
+            shortcuts: &mut Vec<Shortcut>,
+            presses: &mut Vec<(Shortcut, String)>,
+        ) {
+            let mut aliases = Vec::new();
+            for item in items.iter_mut() {
+                if let MenuItem::Submenu(menu) = item {
+                    walk(&mut menu.items, layer, shortcuts, presses);
+                    continue;
+                }
+                let Some((id, Some(shortcut))) = owner(item) else {
+                    continue;
+                };
+                let Some(alias) = shift_alias(layer, shortcut) else {
+                    continue;
+                };
+                let Some(press) = pressed_with_shift(layer, &alias) else {
+                    continue;
+                };
+                let held_elsewhere = presses
+                    .iter()
+                    .any(|(known, holder)| *known == press && *holder != id);
+                if held_elsewhere || shortcuts.contains(&alias) {
+                    continue;
+                }
+                shortcuts.push(alias.clone());
+                presses.push((press, id));
+                let mut copy = item.clone();
+                match &mut copy {
+                    MenuItem::Command(command) => {
+                        command.shortcut = Some(alias);
+                        command.hidden = true;
+                        command.alternate = false;
+                    }
+                    MenuItem::Standard(standard) => {
+                        standard.shortcut = Some(alias);
+                        standard.hidden = true;
+                        standard.alternate = false;
+                    }
+                    MenuItem::Submenu(_) | MenuItem::Separator => continue,
+                }
+                aliases.push(copy);
+            }
+            items.extend(aliases);
+        }
+
+        let mut shortcuts: Vec<Shortcut> = bar
+            .commands()
+            .into_iter()
+            .filter_map(|item| item.shortcut.clone())
+            .chain(
+                standard_items(bar)
+                    .into_iter()
+                    .filter_map(|item| item.shortcut.clone()),
+            )
+            .collect();
+        let mut presses = Vec::new();
+        for menu in &bar.menus {
+            held(&menu.items, layer, &mut presses);
+        }
+        for menu in &mut bar.menus {
+            walk(&mut menu.items, layer, &mut shortcuts, &mut presses);
+        }
+    }
+
     pub fn keystroke(shortcut: &Shortcut) -> Option<String> {
         let key = match shortcut.key.as_str() {
             "\u{F700}" => "up".to_owned(),
@@ -1625,6 +1762,46 @@ pub mod native {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn untitled_bookmarks_and_folders_keep_a_name_in_the_bookmarks_menu() {
+        let store = ardia_state::BrowserStore::in_memory(
+            BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("menu-untitled"),
+        );
+        let profile = ardia_state::ProfileId::new(&store.snapshot().settings.default_profile_id);
+        store
+            .dispatch(ardia_state::Action::AddBookmarkAt {
+                profile: profile.clone(),
+                parent: None,
+                index: None,
+                title: "  ".to_owned(),
+                url: "https://solo.example/".to_owned(),
+            })
+            .unwrap();
+        store
+            .dispatch(ardia_state::Action::AddBookmarkFolder {
+                profile,
+                parent: None,
+                title: String::new(),
+                index: None,
+            })
+            .unwrap();
+        let menu = native::menu_bookmarks(&store.snapshot());
+        assert_eq!(menu.recent[0].title, "https://solo.example/");
+        let titles: Vec<&str> = menu.bar.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "https://solo.example/",
+                ardia_state::bookmarks::UNTITLED_FOLDER
+            ]
+        );
+    }
+
     #[test]
     fn check_for_updates_from_the_menu_reaches_the_updater() {
         let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
@@ -1717,6 +1894,137 @@ mod tests {
         assert_eq!(profile_neighbor(&state, &first, 1), Some(second.clone()));
         assert_eq!(profile_neighbor(&state, &first, -1), Some(second.clone()));
         assert_eq!(profile_neighbor(&state, &second, 1), Some(first));
+    }
+
+    #[test]
+    fn history_lists_the_tab_whose_close_switched_the_window_to_another_profile() {
+        let mut state = BrowserState::from_session(
+            ardia_state::persistence::session::SessionData::fresh(Default::default()),
+            1,
+        );
+        let ids = ardia_state::ids::IdGen::with_launch("menu-switch");
+        let mut now = 1;
+        let mut act = |state: &mut BrowserState, action: Action| {
+            now += 1_000;
+            state.apply(action, now, &ids).expect("the action applies")
+        };
+        let window = act(
+            &mut state,
+            Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: None,
+                frame: None,
+            },
+        )
+        .window
+        .expect("a window");
+        let personal = state.windows[&window].profile_id.clone();
+        act(
+            &mut state,
+            Action::NewTab {
+                window: window.clone(),
+                tab: ardia_state::NewTab {
+                    url: Some("https://personal.example/".into()),
+                    ..ardia_state::NewTab::default()
+                },
+            },
+        );
+        let work = act(
+            &mut state,
+            Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            },
+        )
+        .profile
+        .expect("a profile");
+        act(
+            &mut state,
+            Action::SwitchProfile {
+                window: window.clone(),
+                profile: work,
+            },
+        );
+        act(
+            &mut state,
+            Action::NewTab {
+                window: window.clone(),
+                tab: ardia_state::NewTab {
+                    url: Some("https://video.example/".into()),
+                    ..ardia_state::NewTab::default()
+                },
+            },
+        );
+        let grouped: Vec<TabId> = ["https://one.example/", "https://two.example/"]
+            .into_iter()
+            .filter_map(|url| {
+                act(
+                    &mut state,
+                    Action::NewTab {
+                        window: window.clone(),
+                        tab: ardia_state::NewTab {
+                            url: Some(url.into()),
+                            ..ardia_state::NewTab::default()
+                        },
+                    },
+                )
+                .tab
+            })
+            .collect();
+        act(
+            &mut state,
+            Action::CreateGroup {
+                tabs: grouped,
+                name: "Trip".into(),
+            },
+        );
+        let group = state
+            .groups
+            .values()
+            .find(|g| g.window_id == window)
+            .map(|g| g.id.clone())
+            .expect("a group");
+        act(&mut state, Action::CloseGroup { group });
+        let work_tabs: Vec<TabId> = state
+            .view_tabs(window.as_str(), None)
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        act(
+            &mut state,
+            Action::CloseTabs {
+                tabs: work_tabs,
+                last_closes_window: true,
+            },
+        );
+        assert_eq!(state.windows[&window].profile_id, personal);
+        let video = state
+            .closed
+            .tabs
+            .iter()
+            .find(|c| c.tab.url == "https://video.example/")
+            .map(|c| c.id.clone())
+            .expect("the closed video");
+        assert!(
+            recently_closed_in(&state, Some(&window))
+                .iter()
+                .any(|(id, _)| *id == video)
+        );
+        let trip = state
+            .closed
+            .groups
+            .iter()
+            .find(|g| g.group.name == "Trip")
+            .map(|g| g.id.clone())
+            .expect("the closed group");
+        assert!(
+            recently_closed_groups_in(&state, Some(&window))
+                .iter()
+                .any(|(id, _)| *id == trip),
+            "History's closed groups offer what ⇧⌘T and Clear see"
+        );
     }
 
     fn routed_app() -> std::sync::Arc<crate::AppCoordinator> {
@@ -1998,7 +2306,33 @@ mod tests {
             let commands = bar.commands();
             let items: Vec<_> = commands.iter().filter(|item| item.command == id).collect();
             assert!(items.len() > 1, "{id}");
-            assert_eq!(items.len(), map.bindings(id).len(), "{id}");
+            let resolved = map.bindings(id).len();
+            assert!(items.len() >= resolved, "{id}");
+            let generated: Vec<Option<String>> = items[resolved..]
+                .iter()
+                .map(|item| {
+                    assert!(item.hidden && !item.alternate, "{id}: {item:?}");
+                    item.shortcut.as_ref().and_then(native::keystroke)
+                })
+                .collect();
+            let expected: &[&str] = match id {
+                "zoomIn" => &["shift-cmd-+"],
+                "nextTab" => &["shift-cmd-}"],
+                "previousTab" => &["shift-cmd-{"],
+                "openSplitPane" => &["ctrl-shift-+"],
+                "openSplitPaneBelow" => &["ctrl-shift-_"],
+                "focusNextPane" => &["ctrl-shift-}"],
+                "focusPreviousPane" => &["ctrl-shift-{"],
+                _ => &[],
+            };
+            assert_eq!(
+                generated,
+                expected
+                    .iter()
+                    .map(|keys| Some((*keys).to_owned()))
+                    .collect::<Vec<_>>(),
+                "{id}"
+            );
             assert!(!items[0].hidden, "{id}");
             for (index, (item, key)) in items.iter().zip(map.bindings(id)).enumerate() {
                 let shortcut = item.shortcut.as_ref().unwrap();
@@ -2026,6 +2360,256 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn page_menu(
+        layer: &ardia_state::shortcuts::ShiftLayer,
+        keys: &[(&str, Option<&str>)],
+    ) -> ardia_engine::macos::menu::MenuBar {
+        use ardia_engine::macos::menu::MenuContext;
+        use ardia_state::shortcuts::{
+            Platform, Shortcut, ShortcutMap, default_sources, set_override,
+        };
+
+        let mut overrides = Default::default();
+        for (id, glyphs) in keys {
+            set_override(
+                &mut overrides,
+                id,
+                glyphs.and_then(Shortcut::parse_glyphs).as_ref(),
+            );
+        }
+        let map = ShortcutMap::resolve_on(&default_sources(Platform::Mac, &[]), &overrides, layer);
+        let mut bar = native::menu_bar(&MenuContext::default());
+        native::apply_shortcuts_on(&mut bar, &map, layer);
+        assert!(
+            bar.shortcut_conflicts().is_empty(),
+            "{:?}",
+            bar.shortcut_conflicts()
+        );
+        bar
+    }
+
+    #[cfg(target_os = "macos")]
+    fn page_scan(
+        bar: &ardia_engine::macos::menu::MenuBar,
+        chars: &str,
+        modifiers: ardia_engine::Modifiers,
+    ) -> Vec<String> {
+        use ardia_engine::{KeyChord, KeyEvent, Modifiers};
+
+        let pressed = KeyEvent {
+            characters: chars.to_owned(),
+            characters_ignoring_modifiers: chars.to_owned(),
+            modifiers,
+            ..KeyEvent::default()
+        }
+        .chord();
+        let mut found: Vec<String> = bar
+            .commands()
+            .into_iter()
+            .filter(|item| item.enabled)
+            .filter(|item| {
+                item.shortcut.as_ref().is_some_and(|shortcut| {
+                    KeyChord::new(shortcut.key.clone(), Modifiers(shortcut.modifiers)).normalized()
+                        == pressed
+                })
+            })
+            .map(|item| match &item.arg {
+                Some(arg) => format!("{}:{arg}", item.command),
+                None => item.command.clone(),
+            })
+            .collect();
+        found.dedup();
+        found
+    }
+
+    #[cfg(target_os = "macos")]
+    fn norwegian() -> ardia_state::shortcuts::ShiftLayer {
+        ardia_state::shortcuts::ShiftLayer::from_keys([
+            ('1', '!'),
+            ('7', '/'),
+            ('0', '='),
+            ('+', '?'),
+            ('-', '_'),
+        ])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_focused_page_finds_every_shortcut_typed_with_shift() {
+        use ardia_engine::Modifiers;
+        use ardia_state::shortcuts::ShiftLayer;
+
+        let us = ShiftLayer::us();
+        let cmd = Modifiers::COMMAND;
+        let shift_cmd = Modifiers::SHIFT | cmd;
+        let numpad_cmd = Modifiers::NUMERIC_PAD | cmd;
+        let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
+        let defaults = page_menu(&us, &[]);
+        for (chars, modifiers, expected, how) in [
+            ("+", shift_cmd, "zoomIn", "⌘⇧= on a US layout"),
+            ("+", cmd, "zoomIn", "⌘+ on a layout with its own + key"),
+            ("+", numpad_cmd, "zoomIn", "⌘ and the keypad +"),
+            ("=", cmd, "zoomIn", "⌘="),
+            ("-", cmd, "zoomOut", "⌘-"),
+            ("-", numpad_cmd, "zoomOut", "⌘ and the keypad -"),
+            ("0", cmd, "zoomReset", "⌘0"),
+            ("0", numpad_cmd, "zoomReset", "⌘ and the keypad 0"),
+            ("{", shift_cmd, "previousTab", "⇧⌘[ on a US layout"),
+            ("}", shift_cmd, "nextTab", "⇧⌘] on a US layout"),
+            ("_", ctrl_shift, "openSplitPaneBelow", "⌃⇧- on a US layout"),
+            ("@", shift_cmd, "capture", "⇧⌘2 on a US layout"),
+            ("!", shift_cmd, "captureVisiblePage", "⇧⌘1 on a US layout"),
+            (
+                "t",
+                shift_cmd,
+                "reopenClosedTab",
+                "letters keep their own Shift rule",
+            ),
+            ("1", cmd, "selectTab:1", "⌘1"),
+            ("7", cmd, "selectTab:7", "⌘7"),
+        ] {
+            assert_eq!(page_scan(&defaults, chars, modifiers), [expected], "{how}");
+        }
+        assert!(
+            page_scan(&defaults, "7", shift_cmd).is_empty(),
+            "a US layout types ⌘7 without Shift, so ⇧⌘7 stays the page's"
+        );
+
+        let rebound = page_menu(&us, &[("zoomOut", Some("⌘_"))]);
+        assert_eq!(page_scan(&rebound, "_", shift_cmd), ["zoomOut"]);
+
+        let taken = page_menu(&us, &[("downloads", Some("⇧⌘["))]);
+        assert_eq!(
+            page_scan(&taken, "{", shift_cmd),
+            ["downloads"],
+            "an explicit ⇧⌘[ keeps that press from Previous Tab's ⌘{{"
+        );
+        assert!(page_scan(&taken, "[", shift_cmd).contains(&"downloads".to_owned()));
+
+        let exact = page_menu(
+            &us,
+            &[("downloads", Some("⇧⌘[")), ("searchTabs", Some("⇧⌘{"))],
+        );
+        assert_eq!(
+            page_scan(&exact, "{", shift_cmd),
+            ["searchTabs"],
+            "Search Tabs' own ⇧⌘{{ keeps that press over Downloads' ⇧⌘["
+        );
+
+        let plus_taken = page_menu(&us, &[("bookmarkPage", Some("⇧⌘="))]);
+        assert_eq!(page_scan(&plus_taken, "+", shift_cmd), ["bookmarkPage"]);
+        assert_eq!(page_scan(&plus_taken, "=", cmd), ["zoomIn"]);
+
+        let unbound = page_menu(&us, &[("zoomIn", None)]);
+        assert!(page_scan(&unbound, "+", shift_cmd).is_empty());
+        assert!(page_scan(&unbound, "+", cmd).is_empty());
+        assert!(page_scan(&unbound, "=", cmd).is_empty());
+
+        let norwegian = norwegian();
+        let slash = page_menu(&norwegian, &[("downloads", Some("⌘/"))]);
+        assert_eq!(
+            page_scan(&slash, "/", shift_cmd),
+            ["downloads"],
+            "a Norwegian layout types / with Shift"
+        );
+        assert_eq!(page_scan(&slash, "/", cmd), ["downloads"]);
+        assert!(
+            page_scan(
+                &page_menu(&us, &[("downloads", Some("⌘/"))]),
+                "/",
+                shift_cmd
+            )
+            .is_empty(),
+            "a US layout types / without Shift"
+        );
+        assert!(
+            page_scan(&page_menu(&norwegian, &[]), "+", shift_cmd).is_empty(),
+            "a Norwegian layout has its own + key, so ⌘+ gets no Shift alias"
+        );
+
+        let azerty =
+            ShiftLayer::from_keys([('&', '1'), ('é', '2'), ('è', '7'), ('-', '_'), ('=', '+')]);
+        let azerty_menu = page_menu(&azerty, &[]);
+        assert_eq!(
+            page_scan(&azerty_menu, "1", shift_cmd),
+            ["captureVisiblePage"],
+            "Capture Visible Page's own ⇧⌘1 keeps the press ⌘1 shares with it on AZERTY"
+        );
+        assert_eq!(
+            page_scan(&azerty_menu, "7", shift_cmd),
+            ["selectTab:7"],
+            "AZERTY types 7 with Shift on è"
+        );
+        assert_eq!(
+            page_scan(&azerty_menu, "2", shift_cmd),
+            ["capture"],
+            "Capture's own ⇧⌘2 keeps the press ⌘2 shares with it on AZERTY"
+        );
+
+        let both = page_menu(
+            &norwegian,
+            &[("downloads", Some("⇧⌘7")), ("bookmarkPage", Some("⌘/"))],
+        );
+        assert_eq!(
+            page_scan(&both, "/", shift_cmd),
+            ["downloads"],
+            "the explicit ⇧⌘7 keeps its press from ⌘/"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keys_moved_in_settings_move_in_the_menu_a_focused_page_uses() {
+        use ardia_engine::macos::menu::MenuContext;
+        use ardia_state::shortcuts::{Platform, Shortcut, set_override};
+
+        let mut state = ardia_state::BrowserState::default();
+        let shortcuts = &mut std::sync::Arc::make_mut(&mut state.settings).shortcuts;
+        set_override(shortcuts, "bookmarkPage", None);
+        for (id, glyphs) in [("duplicateTab", "⌘D"), ("searchTabs", "⇧⌘E")] {
+            set_override(shortcuts, id, Shortcut::parse_glyphs(glyphs).as_ref());
+        }
+        let mut bar = native::menu_bar(&MenuContext::default());
+        native::apply_shortcuts(&mut bar, &state.shortcut_map(Platform::Mac));
+        let keyed = native::commands_with_keys(&bar);
+        let holders = |keys: &str| -> Vec<&str> {
+            keyed
+                .iter()
+                .filter(|(_, _, held)| held == keys)
+                .map(|(command, _, _)| command.as_str())
+                .collect()
+        };
+        assert_eq!(holders("cmd-d"), ["duplicateTab"]);
+        assert_eq!(holders("shift-cmd-e"), ["searchTabs"]);
+        assert!(
+            holders("shift-cmd-a").is_empty(),
+            "{:?}",
+            holders("shift-cmd-a")
+        );
+        let bookmark_rows: Vec<_> = bar
+            .commands()
+            .into_iter()
+            .filter(|item| item.command == "bookmarkPage")
+            .collect();
+        assert!(!bookmark_rows.is_empty());
+        assert!(bookmark_rows.iter().all(|item| item.shortcut.is_none()));
+        let reserved = crate::policy::reserved_chords(&bar);
+        let chord = |key: &str| {
+            ardia_engine::KeyChord::new(
+                key,
+                ardia_engine::Modifiers::SHIFT | ardia_engine::Modifiers::COMMAND,
+            )
+        };
+        assert!(reserved.contains(&chord("e")));
+        assert!(!reserved.contains(&chord("a")));
+        assert!(
+            bar.shortcut_conflicts().is_empty(),
+            "{:?}",
+            bar.shortcut_conflicts()
+        );
     }
 
     #[cfg(target_os = "macos")]

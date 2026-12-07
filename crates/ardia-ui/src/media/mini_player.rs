@@ -16,6 +16,7 @@ use crate::host::UiHost;
 use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::media::marquee::marquee;
 use crate::media::session::{MediaAction, Session, format_time, transport_icons};
+use crate::primitives::a11y::Accessible;
 use crate::primitives::controls::tooltip;
 use crate::primitives::favicon::render_favicon;
 use crate::primitives::theme_bridge::hsla;
@@ -456,8 +457,10 @@ fn transport(
 ) -> AnyElement {
     let side = width.max(size + 4.0);
     let selector = id.clone();
+    let optical_x = if name == "play.fill" { 1.0 } else { 0.0 };
     div()
         .id(gpui::SharedString::from(id))
+        .a11y_button(tip)
         .debug_selector(move || selector)
         .absolute()
         .left(px(left - (side - width) / 2.0))
@@ -479,14 +482,14 @@ fn transport(
             cx.stop_propagation();
             run(window, cx);
         })
-        .child(symbol(
+        .child(div().relative().left(px(optical_x)).child(symbol(
             c.host.as_ref(),
             name,
             size,
             side,
             SymbolWeight::Regular,
             tokens.label,
-        ))
+        )))
         .into_any_element()
 }
 

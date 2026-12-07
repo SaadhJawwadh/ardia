@@ -47,6 +47,7 @@ TabBridge::TabBridge(content::WebContents* contents)
   tab_ = [[ArdiaCoreTab alloc] initWithContents:contents];
   PageChannel::GetOrCreate(contents);
   WatchTabDiagnostics(contents);
+  load_signals_.NoteLoadingUi(contents->ShouldShowLoadingUI());
 }
 
 TabBridge::~TabBridge() = default;

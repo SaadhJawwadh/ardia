@@ -2,6 +2,8 @@ use crate::host::ProfileFlagKind as Flag;
 use crate::host::UtilityWindowKind;
 use crate::primitives::icons::Icon;
 use ardia_state::settings::Settings;
+#[cfg(test)]
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pane {
@@ -153,6 +155,7 @@ pub enum Custom {
     SyncSection,
     SyncSectionPart,
     InterfaceSize,
+    DefaultPageZoom,
     ProfileBar,
     ProfileColour,
     SearchEngine,
@@ -229,6 +232,7 @@ pub enum When {
     MemorySaver,
     Calendar,
     AppIcons,
+    WindowButtons,
     SyncOn,
     ExtensionSearch,
     WebKitOffered,
@@ -324,6 +328,9 @@ impl Row {
             When::LoginItems => system.login_items,
             When::SharedDownloads => !settings.separate_download_folders,
             When::AppIcons => system.app_icons,
+            When::WindowButtons => crate::window::caption_buttons::style_choosable(
+                crate::window::caption_buttons::platform(),
+            ),
             When::KeptSites => settings.memory_saver || settings.busy_tab_warnings,
             When::MemorySaver => settings.memory_saver,
             When::ExtensionSearch => settings
@@ -423,9 +430,8 @@ pub const WINDOWS_AND_TABS: Options =
 pub const SIDEBAR_SIDES: Options = &[("left", "Left"), ("right", "Right")];
 pub const SLEEPING_LOOKS: Options = &[
     ("normal", "Look normal"),
-    ("fade", "Fade icon"),
     ("strike", "Dim title"),
-    ("both", "Both"),
+    ("fade", "Fade icon and title"),
 ];
 pub const NEW_TAB_OPENS: Options = &[("page", "New Tab page"), ("commandBar", "Command bar")];
 pub const NEW_TABS_DOWN: Options = &[
@@ -474,6 +480,11 @@ const MODES: Cards = &[
 ];
 const STYLES: Cards = &[("glass", "Glass", ""), ("classic", "Classic", "")];
 const GLOWS: Options = &[("full", "Full"), ("soft", "Soft"), ("off", "Off")];
+const WINDOW_BUTTONS: Options = &[
+    ("native", "Native"),
+    ("trafficLights", "Traffic lights"),
+    ("hidden", "Hidden"),
+];
 const SELECTED_TOP_APP: Options = &[
     ("ring", "Ring"),
     ("fill", "Fill only"),
@@ -716,8 +727,11 @@ pub const ROWS: &[Row] = &[
     row("profiles.searchEngine", Profiles, "Search", "Search engine", Control::Custom(C::SearchEngine))
         .says("Used by the command bar and the New Tab page.")
         .keys("google duckduckgo bing kagi ecosia default search engine"),
+    row("profiles.siteSearch", Profiles, "Search", "Site search", Link(Act::Command(crate::settings::subpages::OPEN_SITE_SEARCH)))
+        .says("Type a site or shortcut and press Tab to search it directly.")
+        .keys("site search tab to search shortcut custom site keyword host brand color"),
     row("profiles.otherEngines", Profiles, "Search", "Other search engines", Link(Act::Command(crate::settings::subpages::OPEN_OTHER_ENGINES)))
-        .says("Type a shortcut and press Tab to search a site directly.")
+        .says("Additional search engines you can set as default or search with a shortcut.")
         .keys("custom search site search keyword"),
     row("profiles.suggestWhileTyping", Profiles, "Search", "Suggest while typing", Checklist(SUGGEST))
         .explains("Searches and pages from your history.")
@@ -798,7 +812,7 @@ pub const ROWS: &[Row] = &[
         .keys("unread badge badges bubble count notification notifications dot red gmail inbox messages arc show unread counts on tabs pinned tiles favorites indicators speaker audio muted playing tab status"),
     row("tabs.sleepingTabs", Tabs, "Tabs and Top Apps", "Sleeping and unloaded tabs", Control::Custom(C::SleepingTabs))
         .says("How tabs whose page isn't loaded look.")
-        .keys("unloaded asleep sleeping discarded dim grey gray inactive fade icons of unloaded tabs strikethrough strike line through crossed out memory saver strike through sleeping tabs fade"),
+        .keys("unloaded asleep sleeping discarded dim grey gray inactive fade icons of unloaded tabs strikethrough strike line through crossed out memory saver strike through sleeping tabs fade faded title fade titles"),
     row("tabs.pinnedTabsReopenAtPinnedUrl", Tabs, "Tabs and Top Apps", "Reopen closed pinned tabs at their pinned URL", Toggle("pinnedTabsReopenAtPinnedUrl"))
         .explains("Off, a pinned tab you close comes back on the last page it showed. A pinned tab's Customize menu changes it for that tab.")
         .keys("pinned pinned url home reset reopen closed close cmd w last page last visited remember restore original url top apps arc dia"),
@@ -922,6 +936,9 @@ pub const ROWS: &[Row] = &[
     row("appearance.interfaceScale", Appearance, "Size and text", "Interface size", Control::Custom(C::InterfaceSize))
         .explains("Resizes Ardia, not web pages.")
         .keys("scale scaling ui scale ui size interface scale zoom zoom interface fractional scaling 1440p 4k high resolution retina bigger smaller larger display monitor density accessibility low vision"),
+    row("appearance.defaultPageZoom", Appearance, "Size and text", "Default page zoom", Control::Custom(C::DefaultPageZoom))
+        .explains("Sites you zoom yourself keep their own zoom.")
+        .keys("page zoom default zoom zoom level web page size page size text size bigger smaller larger accessibility low vision"),
     row("appearance.sidebarTextSize", Appearance, "Size and text", "Sidebar text size", Popup("sidebarTextSize", SIDEBAR_TEXT_SIZES))
         .says("Titles and icons in the sidebar.")
         .keys("bigger text larger text large text text size small text readability readable low vision accessibility a11y tab titles arc")
@@ -976,6 +993,10 @@ pub const ROWS: &[Row] = &[
     row("appearance.tabCornerRadius", Appearance, "Page frame", "Tab corners", Control::Custom(C::TabCorners))
         .says("How round tab corners are. 10 pt is Dia's.")
         .keys("corner corners radius rounded round square tab shape tab corners rounded tabs pill"),
+    row("appearance.windowButtons", Appearance, "Window buttons", "Window buttons", Popup("windowButtons", WINDOW_BUTTONS))
+        .says("Minimize, maximize and close at the top right, traffic lights at the top left, or none for tiling window managers.")
+        .keys("window controls title bar titlebar close button minimize maximize traffic lights gnome kde native decorations linux hidden none tiling i3 sway hyprland button layout desktop")
+        .when(When::WindowButtons, ""),
     row("automations.calendarAccess", Automations, "Calendar", "Calendar access", Note)
         .keys("connect calendar google calendar outlook icloud"),
     row("automations.meetingAlert", Automations, "Calendar", "Meeting alert", Note)
@@ -1047,7 +1068,7 @@ pub const ROWS: &[Row] = &[
     row("shortcuts.ctrlTab", Shortcuts, "Keyboard", "⌃Tab goes to", Control::Custom(C::CtrlTab))
         .keys("ctrl tab control tab tab switcher"),
     row("shortcuts.undoReopensClosedTab", Shortcuts, "Keyboard", "⌘Z reopens closed tabs", Toggle("undoReopensClosedTab"))
-        .explains("Outside text fields. In a text field, ⌘Z still undoes typing.")
+        .explains("Outside text fields, ⌘Z also undoes moving, pinning and filing tabs, and ⇧⌘Z redoes. In a text field, ⌘Z still undoes typing.")
         .keys("undo undo close tab reopen restore tab arc cmd z"),
     row("shortcuts.menuCommands", Shortcuts, "Keyboard", "Keyboard shortcuts", Control::Custom(C::ShortcutList))
         .keys("shortcuts keyboard shortcuts hotkeys keybindings remap menu shortcuts customize keyboard shortcuts"),
@@ -1066,6 +1087,9 @@ pub const ROWS: &[Row] = &[
     row("shortcuts.optShiftClickOpensInGroup", Shortcuts, "Clicks", "⌥⇧-click opens tab in group", Toggle("optShiftClickOpensInGroup"))
         .explains("Opens the tab in a group with the current tab.")
         .keys("option shift click split"),
+    row("shortcuts.mouseGestures", Shortcuts, "Clicks", "Mouse gestures", Toggle("mouseGestures"))
+        .explains("Hold the right button and draw on a page: ← Back, → Forward, ↑↓ Reload, ↓→ Close Tab, ←↑ Reopen Closed Tab, →↑ New Tab, ↑← and ↑→ switch tabs. A right-click without drawing still opens the menu.")
+        .keys("mouse gesture gestures right click drag right drag draw edge vivaldi opera"),
     row("advanced.showFullUrl", Advanced, "Browsing", "Show full URL in the address bar", Toggle("showFullUrl"))
         .says("Instead of the site alone.")
         .keys("address url https"),
@@ -1073,8 +1097,8 @@ pub const ROWS: &[Row] = &[
         .explains("Sites that use ⌘-scroll themselves, like maps, still get it.")
         .keys("scroll wheel mouse wheel command scroll cmd scroll ctrl scroll mouse zoom wheel zoom accidental zoom page zoom pinch bettermouse"),
     row("advanced.chromeSettings", Advanced, "Browsing", "Chromium settings", Button("Open Chromium Settings", Act::Url("chrome://settings")))
-        .explains("Chrome's own settings, for zoom, fonts, languages and more.")
-        .keys("chrome://settings zoom page zoom font font size fonts accessibility languages default zoom chrome settings"),
+        .explains("Chrome's own settings, for fonts, languages and more.")
+        .keys("chrome://settings font font size fonts accessibility languages chrome settings"),
     row("advanced.memorySaver", Advanced, "Performance", "Memory Saver", Control::Custom(C::MemorySaver))
         .explains("How hard Ardia works to free memory.")
         .keys("sleep sleeping tabs tab sleeping discard hibernate memory ram inactive tabs unload suspend performance moderate balanced maximum memory savings profiles launch extensions lazy defer load profiles when opened idle inactive timeout unload inactive profiles"),
@@ -1097,7 +1121,7 @@ pub const ROWS: &[Row] = &[
         .when(When::AutomaticEngine, NEEDS_AUTOMATIC),
     row("advanced.websiteEngines", Advanced, "Web engine", "Engine per site", Control::Custom(C::WebsiteEngines))
         .says("Sites that always open in a chosen engine.")
-        .keys("opens in site engine rule webkit chromium website rules drm netflix disney hbo max prime video hulu spotify apple tv apple music fairplay widevine streaming tencent video v.qq.com audible audiobooks canal+ canalplus mycanal youtube tv tv.youtube.com osn+ osnplus anghami open streaming sites in webkit")
+        .keys("opens in site engine rule webkit chromium website rules drm netflix disney hbo max prime video hulu spotify apple tv apple music fairplay widevine streaming tencent video v.qq.com audible audiobooks canal+ canalplus mycanal youtube tv tv.youtube.com osn+ osnplus anghami u-next unext open streaming sites in webkit")
         .when(When::AutomaticEngine, NEEDS_AUTOMATIC),
     row("advanced.offerWebKitForProtectedVideo", Advanced, "Web engine", "Offer WebKit when a video won't play", Toggle("offerWebKitForProtectedVideo"))
         .explains("When a Chromium page can't play protected video, Ardia offers to open it in WebKit.")
@@ -1386,23 +1410,35 @@ pub fn search_in(query: &str, settings: &Settings, system: &System) -> Vec<&'sta
 mod tests {
     use super::*;
 
+    fn has_hit(query: &str, settings: &Settings, id: &str) -> bool {
+        search(query, settings).iter().any(|row| row.id == id)
+    }
+
+    fn top_hit(query: &str, settings: &Settings) -> Option<&'static str> {
+        search(query, settings).first().map(|row| row.id)
+    }
+
+    fn row(id: &str) -> &'static Row {
+        find(id).expect(id)
+    }
+
     #[test]
-    fn kept_sites_read_like_the_old_memory_saver() {
+    fn inputs_matching_and_keyword_notes() {
         assert_eq!(keep_active_site_of("  YouTube.com/ "), "youtube.com");
         assert_eq!(
             keep_active_site_of("HTTPS://Mail.Google.com/a"),
             "https://mail.google.com/a"
         );
-        assert!(keep_active_site_valid("youtube.com"));
-        assert!(keep_active_site_valid("[*.]example.com"));
-        assert!(keep_active_site_valid("localhost"));
-        assert!(!keep_active_site_valid("not a site"));
-        assert!(!keep_active_site_valid(""));
-        assert!(!keep_active_site_valid("nodots"));
-    }
-
-    #[test]
-    fn custom_new_tab_addresses_must_open_as_a_tab() {
+        assert!(
+            keep_active_site_valid("youtube.com")
+                && keep_active_site_valid("[*.]example.com")
+                && keep_active_site_valid("localhost")
+        );
+        assert!(
+            !keep_active_site_valid("not a site")
+                && !keep_active_site_valid("")
+                && !keep_active_site_valid("nodots")
+        );
         assert_eq!(
             custom_new_tab_url("example.com").as_deref(),
             Some("https://example.com")
@@ -1411,32 +1447,27 @@ mod tests {
             custom_new_tab_url("about:blank").as_deref(),
             Some("about:blank")
         );
-        assert!(custom_new_tab_url("javascript:alert(1)").is_none());
-        assert!(custom_new_tab_url("").is_none());
-    }
-
-    #[test]
-    fn matched_word_starts_are_marked() {
+        assert!(
+            custom_new_tab_url("javascript:alert(1)").is_none() && custom_new_tab_url("").is_none()
+        );
         assert_eq!(
             match_ranges("Frame around the page", "fra pa"),
             vec![0..3, 17..19]
         );
         assert!(match_ranges("Frame", "zz").is_empty());
-    }
-
-    #[test]
-    fn keyword_hits_name_the_old_phrase() {
-        let row = find("tabs.littleArdiaShortcutFromAnyApp").expect("row");
-        let (note, ranges) = keyword_note(row, "new little").expect("a note");
+        let (note, ranges) =
+            keyword_note(row("tabs.littleArdiaShortcutFromAnyApp"), "new little").expect("a note");
         assert_eq!(note, "Also called \u{201c}new little ardia window\u{201d}");
-        let marked: Vec<&str> = ranges.iter().map(|range| &note[range.clone()]).collect();
-        assert_eq!(marked, ["new", "little"]);
-        assert!(keyword_note(find("appearance.pageFrame").expect("row"), "frame").is_none());
+        assert_eq!(
+            ranges.iter().map(|r| &note[r.clone()]).collect::<Vec<_>>(),
+            ["new", "little"]
+        );
+        assert!(keyword_note(row("appearance.pageFrame"), "frame").is_none());
     }
 
     #[test]
-    fn panes_follow_the_old_sidebar() {
-        let titles: Vec<&str> = Pane::ALL.iter().map(|pane| pane.title()).collect();
+    fn panes_sections_and_keys_are_consistent() {
+        let titles: Vec<&str> = Pane::ALL.iter().map(|p| p.title()).collect();
         assert_eq!(
             titles,
             [
@@ -1450,15 +1481,18 @@ mod tests {
                 "Advanced"
             ]
         );
-    }
-
-    #[test]
-    fn every_pane_has_rows_and_every_key_is_a_real_setting() {
         let settings = Settings::default();
         for pane in Pane::ALL {
             assert!(rows_for(pane).next().is_some(), "{pane:?}");
+            let mut seen: Vec<&str> = Vec::new();
+            for row in rows_for(pane) {
+                if seen.last() != Some(&row.section) {
+                    assert!(!seen.contains(&row.section), "{} split", row.section);
+                    seen.push(row.section);
+                }
+            }
         }
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         for row in ROWS {
             assert!(ids.insert(row.id), "{} twice", row.id);
             assert!(
@@ -1467,11 +1501,11 @@ mod tests {
                 row.id
             );
             let keys: Vec<&str> = match row.control {
-                Control::Toggle(key)
-                | Control::Popup(key, _)
-                | Control::Segmented(key, _)
-                | Control::Cards(key, _) => vec![key],
-                Control::Checklist(items) => items.iter().map(|(key, _)| *key).collect(),
+                Control::Toggle(k)
+                | Control::Popup(k, _)
+                | Control::Segmented(k, _)
+                | Control::Cards(k, _) => vec![k],
+                Control::Checklist(items) => items.iter().map(|(k, _)| *k).collect(),
                 _ => vec![],
             };
             for key in keys {
@@ -1481,140 +1515,118 @@ mod tests {
     }
 
     #[test]
-    fn mains_pinned_reopen_and_sleep_unused_rows_sit_where_main_puts_them() {
-        let tabs: Vec<&str> = rows_for(Pane::Tabs).map(|row| row.id).collect();
-        let at = |id: &str| tabs.iter().position(|t| *t == id).expect(id);
+    fn row_ordering_visibility_and_search_ranking() {
+        let settings = Settings::default();
+        let pos = |pane, id| rows_for(pane).position(|r| r.id == id).expect(id);
         assert_eq!(
-            at("tabs.pinnedTabsReopenAtPinnedUrl") + 1,
-            at("tabs.keepTopAppsRunning")
+            pos(Pane::Tabs, "tabs.sleepingTabs") + 1,
+            pos(Pane::Tabs, "tabs.pinnedTabsReopenAtPinnedUrl")
         );
         assert_eq!(
-            at("tabs.sleepingTabs") + 1,
-            at("tabs.pinnedTabsReopenAtPinnedUrl")
+            pos(Pane::Tabs, "tabs.pinnedTabsReopenAtPinnedUrl") + 1,
+            pos(Pane::Tabs, "tabs.keepTopAppsRunning")
         );
-        let advanced: Vec<&str> = rows_for(Pane::Advanced).map(|row| row.id).collect();
-        let after = advanced
-            .iter()
-            .position(|t| *t == "advanced.memorySaver")
-            .expect("memory saver");
-        assert_eq!(advanced[after + 1], "advanced.sleepUnusedTabsAfter");
-        let sleep = find("advanced.sleepUnusedTabsAfter").expect("row");
-        assert!(sleep.shown(&Settings::default()));
-        let off = Settings {
+        assert_eq!(
+            pos(Pane::Advanced, "advanced.memorySaver") + 1,
+            pos(Pane::Advanced, "advanced.sleepUnusedTabsAfter")
+        );
+
+        let sleep = row("advanced.sleepUnusedTabsAfter");
+        assert!(sleep.shown(&settings));
+        assert!(!sleep.shown(&Settings {
             memory_saver: false,
             ..Settings::default()
-        };
-        assert!(!sleep.shown(&off));
+        }));
         assert_eq!(sleep.needs, "Turn on Memory Saver to use this");
-        let settings = Settings::default();
-        for query in ["pinned url closed", "reopen pinned"] {
-            assert!(
-                search(query, &settings)
-                    .iter()
-                    .any(|row| row.id == "tabs.pinnedTabsReopenAtPinnedUrl"),
-                "{query}"
-            );
-        }
-        assert!(
-            search("pinned", &settings)
-                .iter()
-                .any(|row| row.id == "tabs.pinnedTabsReopenAtPinnedUrl")
-        );
-        assert!(
-            search("unused tabs", &settings)
-                .iter()
-                .any(|row| row.id == "advanced.sleepUnusedTabsAfter")
-        );
-    }
 
-    #[test]
-    fn rows_of_a_section_stay_together() {
-        for pane in Pane::ALL {
-            let mut seen: Vec<&str> = Vec::new();
-            for row in rows_for(pane) {
-                if seen.last() != Some(&row.section) {
-                    assert!(!seen.contains(&row.section), "{} split", row.section);
-                    seen.push(row.section);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn search_ranks_titles_first_and_hides_unavailable_rows() {
-        let settings = Settings::default();
-        let hits = search("frame", &settings);
-        assert_eq!(hits.first().map(|row| row.id), Some("appearance.pageFrame"));
-        assert!(search("zzzz-nothing", &settings).is_empty());
-        assert!(search("", &settings).is_empty());
+        let g = row("shortcuts.mouseGestures");
         assert_eq!(
-            search("ublock", &settings).first().map(|row| row.id),
-            Some("general.blockAds")
+            (g.pane, g.section, g.title),
+            (Pane::Shortcuts, "Clicks", "Mouse gestures")
         );
-        assert!(
-            search("dark", &settings)
-                .iter()
-                .any(|row| row.id == "appearance.theme")
+        assert_eq!(
+            (g.control, g.explained),
+            (Control::Toggle("mouseGestures"), true)
         );
-        assert!(
-            search("borderless", &settings)
-                .iter()
-                .any(|row| row.id == "appearance.pageFrame")
+        assert_eq!(
+            g.description,
+            "Hold the right button and draw on a page: ← Back, → Forward, ↑↓ Reload, ↓→ Close Tab, ←↑ Reopen Closed Tab, →↑ New Tab, ↑← and ↑→ switch tabs. A right-click without drawing still opens the menu."
         );
+        assert!(g.shown(&settings));
+
+        for (query, id) in [
+            ("pinned url closed", "tabs.pinnedTabsReopenAtPinnedUrl"),
+            ("reopen pinned", "tabs.pinnedTabsReopenAtPinnedUrl"),
+            ("pinned", "tabs.pinnedTabsReopenAtPinnedUrl"),
+            ("unused tabs", "advanced.sleepUnusedTabsAfter"),
+            ("mouse gestures", "shortcuts.mouseGestures"),
+            ("mouse gesture", "shortcuts.mouseGestures"),
+            ("right drag", "shortcuts.mouseGestures"),
+            ("edge", "shortcuts.mouseGestures"),
+            ("dark", "appearance.theme"),
+            ("borderless", "appearance.pageFrame"),
+        ] {
+            assert!(has_hit(query, &settings, id), "{query}");
+        }
+        assert_eq!(
+            top_hit("mouse gestures", &settings),
+            Some("shortcuts.mouseGestures")
+        );
+        assert_eq!(top_hit("frame", &settings), Some("appearance.pageFrame"));
+        assert_eq!(top_hit("ublock", &settings), Some("general.blockAds"));
+        assert!(search("zzzz-nothing", &settings).is_empty() && search("", &settings).is_empty());
+
+        let no_min = Settings {
+            minimalism_mode: false,
+            ..Settings::default()
+        };
+        let tiles = row("appearance.minimalismPinnedIcons");
+        assert!(!tiles.shown(&no_min) && has_hit("minimalism tiles", &no_min, tiles.id));
+        let top = Settings {
+            tab_layout: ardia_state::model::TabLayout::Top,
+            ..Settings::default()
+        };
+        assert!(!row("tabs.sidebarSide").shown(&top));
     }
 
     #[test]
-    fn settings_rows_name_keys_the_way_linux_and_windows_do() {
-        use ardia_state::shortcuts::Platform;
+    fn platform_key_labels_and_sync_section_search() {
+        use ardia_state::shortcuts::Platform::{Linux, Mac, Windows};
         let quit = ASK_BEFORE
             .iter()
-            .find(|(key, _)| *key == "warnBeforeQuitting")
-            .map(|(_, label)| *label)
-            .expect("the quit row");
-        assert_eq!(keys_for(quit, Platform::Mac), "Quitting with ⌘Q");
+            .find(|(k, _)| *k == "warnBeforeQuitting")
+            .expect("quit")
+            .1;
+        assert_eq!(keys_for(quit, Mac), "Quitting with ⌘Q");
+        assert_eq!(keys_for(quit, Windows), "Quitting with Ctrl+Shift+Q");
+        assert_eq!(keys_for(quit, Linux), "Quitting with Ctrl+Shift+Q");
         assert_eq!(
-            keys_for(quit, Platform::Windows),
-            "Quitting with Ctrl+Shift+Q"
-        );
-        assert_eq!(
-            keys_for(quit, Platform::Linux),
-            "Quitting with Ctrl+Shift+Q"
-        );
-        assert_eq!(
-            keys_for(
-                find("appearance.ctrlTab").expect("row").title,
-                Platform::Linux
-            ),
+            keys_for(row("appearance.ctrlTab").title, Linux),
             "Ctrl+Tab goes to"
         );
         assert_eq!(
-            keys_for(
-                find("profiles.profiles").expect("row").description,
-                Platform::Windows
-            ),
+            keys_for(row("profiles.profiles").description, Windows),
             "Pick one to edit it; drag to reorder. Win+1–Win+9 switch."
         );
-        let peek: Vec<String> = PEEK_WITH
-            .iter()
-            .map(|(_, label)| keys_for(label, Platform::Linux))
-            .collect();
-        assert_eq!(peek, ["Shift-click", "Alt-click", "Off"]);
-        let split: Vec<String> = SPLIT_WITH
-            .iter()
-            .map(|(_, label)| keys_for(label, Platform::Windows))
-            .collect();
-        assert_eq!(split, ["Alt+Shift-click", "Alt-click"]);
         assert_eq!(
-            keys_for(
-                find("advanced.commandScrollZoom").expect("row").title,
-                Platform::Linux
-            ),
+            keys_for(row("advanced.commandScrollZoom").title, Linux),
             "Zoom pages with Ctrl-scroll"
         );
-    }
+        let labels = |items: &[(&str, &str)], p| {
+            items
+                .iter()
+                .map(|(_, l)| keys_for(l, p))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(PEEK_WITH, Linux),
+            ["Shift-click", "Alt-click", "Off"]
+        );
+        assert_eq!(
+            labels(SPLIT_WITH, Windows),
+            ["Alt+Shift-click", "Alt-click"]
+        );
 
-    #[test]
-    fn search_finds_each_part_of_the_sync_section_by_its_own_title() {
         let settings = Settings::default();
         let on = System {
             sync_on: true,
@@ -1625,45 +1637,23 @@ mod tests {
             ("what syncs", "general.whatSyncs"),
             ("devices", "general.syncDevices"),
         ] {
-            let hits = search_in(query, &settings, &on);
-            assert_eq!(hits.first().map(|row| row.id), Some(id), "{query}");
-            let row = find(id).expect("row");
-            assert_eq!(row.needs, "Turn on Sync to use this");
-            assert!(!row.shown_in(&settings, &System::default()));
+            assert_eq!(
+                search_in(query, &settings, &on).first().map(|r| r.id),
+                Some(id),
+                "{query}"
+            );
+            let r = row(id);
+            assert_eq!(r.needs, "Turn on Sync to use this");
+            assert!(!r.shown_in(&settings, &System::default()));
             assert_eq!(
                 crate::settings::panes::block_index(&settings, &on, Pane::General, id),
                 crate::settings::panes::block_index(&settings, &on, Pane::General, "general.sync"),
-                "{id} reveals the Sync section"
             );
         }
         assert!(
             crate::settings::panes::plan(&settings, &on, Pane::General)
                 .iter()
-                .all(|planned| !matches!(
-                    planned,
-                    crate::settings::panes::Planned::Alone(row, _) if row.inside_sync_section()
-                )),
-            "the Sync section draws its own parts"
+                .all(|p| !matches!(p, crate::settings::panes::Planned::Alone(r, _) if r.inside_sync_section()))
         );
-    }
-
-    #[test]
-    fn hidden_rows_still_turn_up_in_search_with_what_they_need() {
-        let settings = Settings {
-            minimalism_mode: false,
-            ..Settings::default()
-        };
-        let tiles = find("appearance.minimalismPinnedIcons").expect("row");
-        assert!(!tiles.shown(&settings));
-        assert!(
-            search("minimalism tiles", &settings)
-                .iter()
-                .any(|row| row.id == tiles.id)
-        );
-        let top = Settings {
-            tab_layout: ardia_state::model::TabLayout::Top,
-            ..Settings::default()
-        };
-        assert!(!find("tabs.sidebarSide").expect("row").shown(&top));
     }
 }

@@ -1,6 +1,34 @@
 import Foundation
 
 @MainActor
+final class TalkAudioSession {
+  private let release: () -> Void
+  private var isActive = false
+
+  init(release: @escaping () -> Void) {
+    self.release = release
+  }
+
+  func route(activate: () throws -> Void, onFailure: (Error) -> Void) -> Bool {
+    do {
+      try activate()
+      isActive = true
+      return true
+    } catch {
+      onFailure(error)
+      deactivate()
+      return false
+    }
+  }
+
+  func deactivate() {
+    guard isActive else { return }
+    isActive = false
+    release()
+  }
+}
+
+@MainActor
 final class TalkReadings {
   private var newest = 0
 

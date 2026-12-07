@@ -18,6 +18,7 @@ pub const FOLLOW_FOR: Duration = Duration::from_secs(120);
 pub const FOLLOW_UPDATE_EVERY: Duration = Duration::from_millis(2_000);
 pub const FOLLOW_UPDATE_FOR: Duration = Duration::from_secs(75 * 60);
 const CHECK_SPINNER: f32 = 14.0;
+pub const EXPLAINS_NOT_SET_UP: bool = cfg!(target_os = "macos");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckNow {
@@ -25,6 +26,23 @@ pub struct CheckNow {
     pub checking: bool,
     pub disabled: bool,
     pub pressable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelChoice {
+    pub selected: usize,
+    pub disabled: bool,
+}
+
+pub fn channel_choice(state: Option<&UpdaterState>) -> ChannelChoice {
+    let channel = state.map_or(UpdateChannel::Stable, |state| state.channel);
+    ChannelChoice {
+        selected: match channel {
+            UpdateChannel::Stable => 0,
+            UpdateChannel::Nightly => 1,
+        },
+        disabled: !state.is_some_and(|state| state.configured),
+    }
 }
 
 pub fn channel_title(channel: UpdateChannel) -> &'static str {
@@ -68,7 +86,14 @@ pub fn check_now(state: Option<&UpdaterState>) -> CheckNow {
         pressable: true,
     };
     let Some(state) = state.filter(|state| state.configured) else {
-        return idle;
+        return match state {
+            Some(_) if !EXPLAINS_NOT_SET_UP => CheckNow {
+                disabled: true,
+                pressable: false,
+                ..idle
+            },
+            _ => idle,
+        };
     };
     match state.switch_check.as_ref().map(|check| check.phase) {
         Some(SwitchPhase::Ready) => CheckNow {
@@ -205,21 +230,15 @@ pub fn auto_update(view: &SettingsWindowView) -> AnyElement {
 }
 
 pub fn channel_picker(view: &SettingsWindowView) -> AnyElement {
-    let channel = view
-        .host
-        .updater()
-        .map_or(UpdateChannel::Stable, |state| state.channel);
-    let selected = match channel {
-        UpdateChannel::Stable => 0,
-        UpdateChannel::Nightly => 1,
-    };
+    let choice = channel_choice(view.host.updater().as_ref());
     let emit = view.emit.clone();
     div()
         .debug_selector(|| "choice:updateChannel".into())
         .child(
-            Segmented::new("choice:updateChannel", selected, &view.look.p)
+            Segmented::new("choice:updateChannel", choice.selected, &view.look.p)
                 .option("Stable", None)
                 .option("Nightly", None)
+                .disabled(choice.disabled)
                 .on_select(move |index, window, cx| {
                     let name = if index == 1 { "nightly" } else { "stable" };
                     emit.send(command(&format!("channel:{name}")), window, cx);
@@ -392,7 +411,19 @@ mod tests {
             configured: false,
             ..state()
         };
-        assert_eq!(check_now(Some(&unset)), check_now(None));
+        let unset_check = check_now(Some(&unset));
+        if EXPLAINS_NOT_SET_UP {
+            assert_eq!(unset_check, check_now(None));
+        } else {
+            assert_eq!(
+                (
+                    unset_check.title,
+                    unset_check.disabled,
+                    unset_check.pressable
+                ),
+                ("Check Now", true, false)
+            );
+        }
         assert_eq!(
             check_now(Some(&with_phase(SwitchPhase::Ready, None))).title,
             "Restart to Update"
@@ -452,6 +483,30 @@ mod tests {
             Some("Ardia 0.4.0 is ready. Restart to finish updating.")
         );
         assert_eq!(switch_check_line(Some(&state()), APP), None);
+    }
+
+    #[test]
+    fn the_channel_picker_shows_the_build_channel_and_waits_for_updates_to_be_set_up() {
+        let unset_nightly = UpdaterState {
+            configured: false,
+            channel: UpdateChannel::Nightly,
+            ..state()
+        };
+        assert_eq!(
+            channel_choice(Some(&unset_nightly)),
+            ChannelChoice {
+                selected: 1,
+                disabled: true
+            }
+        );
+        assert_eq!(
+            channel_choice(Some(&state())),
+            ChannelChoice {
+                selected: 0,
+                disabled: false
+            }
+        );
+        assert!(channel_choice(None).disabled);
     }
 
     #[test]

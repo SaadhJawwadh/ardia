@@ -25,6 +25,7 @@ pub(crate) struct TestWindowState {
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
+    icon: Option<Arc<RgbaImage>>,
     pub(crate) edited: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
     platform: Weak<TestPlatform>,
@@ -36,6 +37,9 @@ pub(crate) struct TestWindowState {
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
+    woken_native_views: Vec<(NativeViewId, NativeViewId)>,
+    refuses_native_view_wakes: bool,
+    native_view_placements_shown: bool,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
@@ -50,6 +54,9 @@ pub(crate) struct TestWindowState {
     insets: WindowInsets,
     insets_callback: Option<Box<dyn FnMut(WindowInsets)>>,
     virtual_keyboard_requests: usize,
+    titlebar_double_clicks: usize,
+    minimizes: usize,
+    maximized: bool,
     virtual_keyboard_dismissals: usize,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
@@ -83,6 +90,7 @@ pub(crate) struct TestWindowState {
     composites_visual_effects: bool,
     composites_opacity_groups: bool,
     visual_effects: Vec<VisualEffectRegion>,
+    pub(crate) fast_popup_host: crate::fast::beyond_window::test_host::TestPopupHost,
 }
 
 #[derive(Clone)]
@@ -131,6 +139,7 @@ impl TestWindow {
             sprite_atlas,
             renderer,
             title: Default::default(),
+            icon: params.icon.clone(),
             edited: false,
             document_path: None,
             should_close_handler: None,
@@ -147,12 +156,18 @@ impl TestWindow {
             insets: WindowInsets::default(),
             insets_callback: None,
             virtual_keyboard_requests: 0,
+            titlebar_double_clicks: 0,
+            minimizes: 0,
+            maximized: false,
             virtual_keyboard_dismissals: 0,
             moved_callback: None,
             display_changed_callback: None,
             appearance_change_callback: None,
             attached_native_views: Rc::new(Cell::new(0)),
             focused_native_view: None,
+            woken_native_views: Vec::new(),
+            refuses_native_view_wakes: false,
+            native_view_placements_shown: true,
             hit_test_native_view_callback: None,
             native_view_focused_callback: None,
             key_down_before_native_view_callback: None,
@@ -186,6 +201,7 @@ impl TestWindow {
             composites_visual_effects: false,
             composites_opacity_groups: true,
             visual_effects: Vec::new(),
+            fast_popup_host: Default::default(),
         })))
     }
     pub fn simulate_close(&self) {
@@ -214,8 +230,28 @@ impl TestWindow {
         true
     }
 
+    #[allow(missing_docs)]
+    pub fn icon(&self) -> Option<Arc<RgbaImage>> {
+        self.0.lock().icon.clone()
+    }
+
     pub fn take_commit_draw_requests(&self) -> usize {
         std::mem::take(&mut self.0.lock().commit_draw_requests)
+    }
+
+    #[allow(missing_docs)]
+    pub fn take_woken_native_views(&self) -> Vec<(NativeViewId, NativeViewId)> {
+        std::mem::take(&mut self.0.lock().woken_native_views)
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_refuses_native_view_wakes(&self, refuses: bool) {
+        self.0.lock().refuses_native_view_wakes = refuses;
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_native_view_placements_shown(&self, shown: bool) {
+        self.0.lock().native_view_placements_shown = shown;
     }
 
     pub fn take_presents(&self) -> usize {
@@ -277,6 +313,14 @@ impl TestWindow {
 
     pub fn virtual_keyboard_requests(&self) -> usize {
         self.0.lock().virtual_keyboard_requests
+    }
+
+    pub fn titlebar_double_clicks(&self) -> usize {
+        self.0.lock().titlebar_double_clicks
+    }
+
+    pub fn minimizes(&self) -> usize {
+        self.0.lock().minimizes
     }
 
     pub fn virtual_keyboard_dismissals(&self) -> usize {
@@ -519,6 +563,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().insets_callback = Some(callback);
     }
 
+    fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {
+        self.0.lock().titlebar_double_clicks += 1;
+    }
+
     fn show_soft_keyboard(&self) {
         self.0.lock().virtual_keyboard_requests += 1;
     }
@@ -536,7 +584,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        false
+        self.0.lock().maximized
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -640,6 +688,11 @@ impl PlatformWindow for TestWindow {
 
     fn set_app_id(&mut self, _app_id: &str) {}
 
+    fn set_icon(&mut self, icon: Option<Arc<RgbaImage>>) -> bool {
+        self.0.lock().icon = icon;
+        true
+    }
+
     fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
         self.0.lock().background_appearance = background;
     }
@@ -668,6 +721,19 @@ impl PlatformWindow for TestWindow {
         self.0.lock().native_view_corner_radii.push((id, radii));
     }
 
+    fn native_view_placements_shown(&self) -> bool {
+        self.0.lock().native_view_placements_shown
+    }
+
+    fn wake_native_view_behind(&self, id: NativeViewId, behind: NativeViewId) -> bool {
+        let mut state = self.0.lock();
+        if state.refuses_native_view_wakes {
+            return false;
+        }
+        state.woken_native_views.push((id, behind));
+        true
+    }
+
     fn set_edited(&mut self, edited: bool) {
         self.0.lock().edited = edited;
     }
@@ -681,11 +747,12 @@ impl PlatformWindow for TestWindow {
     }
 
     fn minimize(&self) {
-        unimplemented!()
+        self.0.lock().minimizes += 1;
     }
 
     fn zoom(&self) {
-        unimplemented!()
+        let mut lock = self.0.lock();
+        lock.maximized = !lock.maximized;
     }
 
     fn toggle_fullscreen(&self) {
@@ -813,6 +880,23 @@ impl PlatformWindow for TestWindow {
         self.0.lock().key_down_before_native_view_callback = Some(callback);
     }
 
+    fn set_deep_color(&self, deep_color: bool) {
+        let deep_color = cfg!(target_os = "macos") && deep_color;
+        let mut state = self.0.lock();
+        if state.deep_color == deep_color {
+            return;
+        }
+        if let Some(renderer) = &mut state.renderer
+            && let Err(error) = renderer.set_deep_color(deep_color)
+        {
+            log::error!(
+                "failed to switch the test renderer's deep color to {deep_color}: {error:#}"
+            );
+            return;
+        }
+        state.deep_color = deep_color;
+    }
+
     fn on_hit_test_native_view(
         &self,
         callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
@@ -912,6 +996,10 @@ impl PlatformWindow for TestWindow {
 
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         Some(self)
+    }
+
+    fn popup_host(&self) -> Option<&dyn crate::fast::beyond_window::PlatformPopupHost> {
+        crate::fast::beyond_window::test_host::host(self)
     }
 
     #[cfg(target_os = "windows")]

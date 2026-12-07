@@ -16,6 +16,7 @@ pub mod notification_workers;
 pub mod notifications;
 pub mod page;
 pub mod page_events;
+pub mod page_file;
 pub mod page_text;
 pub mod passkeys;
 pub mod permissions;
@@ -35,7 +36,23 @@ use std::sync::Arc;
 use ardia_state::TabId;
 
 pub const ZOOM_LEVELS: [f64; 17] = [
-    0.25, 0.333, 0.5, 0.667, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    2.0 / 3.0,
+    0.75,
+    0.8,
+    0.9,
+    1.0,
+    1.1,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    5.0,
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -114,6 +114,12 @@ impl Motion {
     pub fn snap(&mut self, value: f32) {
         *self = Motion::rest(value);
     }
+
+    pub fn hold(&mut self, now: Instant) {
+        if self.running(now) {
+            self.start = Some(now);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +152,21 @@ mod tests {
         peek.snap(1.0);
         assert_eq!(peek.target(), 1.0);
         assert!(!peek.running(start));
+    }
+
+    #[test]
+    fn a_held_motion_waits_where_it_started_and_then_runs_its_whole_course() {
+        let start = Instant::now();
+        let mut peek = Motion::rest(0.0);
+        peek.go(1.0, Duration::from_millis(150), Curve::EaseOut, start);
+        let held_until = start + Duration::from_millis(90);
+        peek.hold(held_until);
+        assert_eq!(peek.value(held_until), 0.0);
+        assert!(peek.running(held_until + Duration::from_millis(149)));
+        assert_eq!(peek.value(held_until + Duration::from_millis(150)), 1.0);
+        let mut resting = Motion::rest(1.0);
+        resting.hold(held_until);
+        assert_eq!(resting, Motion::rest(1.0));
     }
 
     #[test]

@@ -31,6 +31,8 @@ chromium chromium-global-trace-id-64bit.patch
 chromium chromium-drag-start-event-id.patch
 chromium chromium-devtools-control-token.patch
 chromium chromium-drag-always-ends.patch
+chromium chromium-widget-presentation-callback.patch
+chromium chromium-copy-popup-output-scale.patch
 chromium chromium-capture-wake-lock-awake-only.patch
 chromium chromium-fullscreen-ignores-own-capture.patch
 chromium chromium-device-emulation-size-reset.patch
@@ -43,6 +45,9 @@ chromium chromium-linux-extension-keybindings.patch linux
 chromium chromium-webstore-direct.patch
 chromium chromium-extension-updates.patch
 chromium chromium-component-updater-security-only.patch
+chromium chromium-linux-widevine-component.patch linux
+chromium chromium-no-clear-data-on-exit-flag.patch
+chromium chromium-captive-portal.patch
 chromium chromium-extension-omaha-attributes.patch
 chromium chromium-extension-management-policy-hook.patch
 chromium chromium-extension-sync-installer-hook.patch
@@ -151,6 +156,7 @@ chromium chromium-linux-geolocation.patch linux
 chromium chromium-linux-ime-password-copies.patch linux
 chromium chromium-linux-floating-windows.patch linux
 chromium chromium-linux-hosted-browser-windows.patch linux
+chromium chromium-linux-wayland-hosted-pages.patch linux
 
 chromium chromium-page-window-drag-listeners.patch mac
 

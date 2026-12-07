@@ -8,6 +8,7 @@ export type ViewLogins = { owners: ViewLoginOwner[]; truncated: boolean };
 export const LONGEST_SEALED = 8192;
 export const LONGEST_USERNAME = 512;
 export const LONGEST_PROFILE_ESCAPED_BYTES = 384;
+export const LONGEST_OWNER_ESCAPED_BYTES = 128;
 export const MOST_LOGINS = 5000;
 export const MOST_LOGIN_BYTES = 4 * 1024 * 1024;
 export const ROW_OVERHEAD = 640;
@@ -33,7 +34,7 @@ export function escapedBytes(text: string): number {
   return bytes;
 }
 
-const isSeal = (s: string) => s.length >= 4 && s.length <= LONGEST_SEALED && s.length % 4 === 0 && BASE64.test(s);
+export const isSeal = (s: string) => s.length >= 4 && s.length <= LONGEST_SEALED && s.length % 4 === 0 && BASE64.test(s);
 
 const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 const DOTTED_QUAD = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
@@ -63,12 +64,16 @@ function ownerLogins(scope: ScopeState | undefined): ViewLogin[] {
   return sealed.sort(byKey);
 }
 
+export const MOST_PENDING_LOGINS = 64;
+export const LOGIN_SAVE_LIFETIME_MS = 10 * 60_000;
+
 export function viewLogins(owners: string[], scopes: Record<string, ScopeState>): ViewLogins {
   let count = 0;
   let bytes = 0;
   let truncated = false;
   const listed = [...new Set(owners)].sort().map((owner) => {
     const logins: ViewLogin[] = [];
+    if (escapedBytes(owner) > LONGEST_OWNER_ESCAPED_BYTES) return { owner, logins };
     for (const login of ownerLogins(scopes[`p:${owner}`])) {
       const charge = escapedBytes(login.origin) + escapedBytes(login.username) + escapedBytes(login.sealed);
       if (count >= MOST_LOGINS || bytes + charge > MOST_LOGIN_BYTES) {

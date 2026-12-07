@@ -94,6 +94,7 @@ pub(crate) struct NativeViewState {
     focus_handle: FocusHandle,
     background: Cell<Hsla>,
     scales_by_layer: Cell<bool>,
+    round_visible_clip: Cell<bool>,
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
@@ -137,6 +138,7 @@ impl NativeView {
             focus_handle: cx.focus_handle(),
             background: Cell::new(Hsla::transparent_black()),
             scales_by_layer: Cell::new(false),
+            round_visible_clip: Cell::new(false),
             shown_hitbox: Cell::new(None),
             corner_radii: Cell::new(Corners::default()),
             hole_radii: Cell::new(Corners::default()),
@@ -177,6 +179,11 @@ impl NativeView {
     #[allow(missing_docs)]
     pub fn set_scales_by_layer(&self, on: bool) {
         self.0.scales_by_layer.set(on);
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_round_visible_clip(&self, on: bool) {
+        self.0.round_visible_clip.set(on);
     }
 
     /// Makes key bindings for `A` apply before the view sees the key.
@@ -285,6 +292,7 @@ impl Element for NativeViewElement {
             }
         }
         if shows_view {
+            crate::fast::composition::note_native_view_placement(window);
             state.shown_hitbox.set(Some(hitbox.id));
             state.holder_hitbox.set(holder);
         }
@@ -330,17 +338,23 @@ impl Element for NativeViewElement {
                     (bounds, bounds.size, 1., unscaled)
                 }
             };
+        let round_visible_clip =
+            self.0.0.round_visible_clip.get() && scale == 1. && axis_scale == unscaled;
         let content_mask = ContentMask {
-            bounds: window.cover_bounds(hitbox.content_mask.bounds),
+            bounds: if round_visible_clip {
+                window.snap_bounds(hitbox.content_mask.bounds)
+            } else {
+                window.cover_bounds(hitbox.content_mask.bounds)
+            },
         };
         let opacity = window.element_opacity();
         let hole_scale = window.scale_factor() * scale * axis_scale.x.min(axis_scale.y);
-        let hole_corner_radii = self
-            .0
-            .0
-            .hole_radii
-            .get()
-            .map(|radius| ScaledPixels((radius.0 * hole_scale).max(0.)));
+        let radii = if round_visible_clip {
+            self.0.0.corner_radii.get()
+        } else {
+            self.0.0.hole_radii.get()
+        };
+        let hole_corner_radii = radii.map(|radius| ScaledPixels((radius.0 * hole_scale).max(0.)));
         window.next_frame.scene.insert_primitive(PaintNativeView {
             order: 0,
             id,
@@ -358,6 +372,7 @@ impl Element for NativeViewElement {
                 opacity.clamp(0., 1.)
             },
             hole_corner_radii,
+            round_visible_clip,
         });
     }
 }
@@ -412,7 +427,11 @@ impl Window {
     /// and the element that holds it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let mut see_through: Option<HitboxId> = None;
-        for hitbox in self.rendered_frame.hitboxes.iter().rev() {
+        let drag_previews = self.rendered_frame.drag_preview_hitboxes.clone();
+        for (index, hitbox) in self.rendered_frame.hitboxes.iter().enumerate().rev() {
+            if drag_previews.contains(&index) {
+                continue;
+            }
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if !bounds.contains(&position) {
                 continue;
@@ -437,13 +456,30 @@ impl Window {
                 .as_ref()
                 .map(|state| state.corner_radii.get())
                 .unwrap_or_default();
-            let contains = if native_view.is_transformed() {
+            let contains = if native_view.round_visible_clip {
+                rounded_bounds_contain(
+                    to_logical(
+                        native_view
+                            .bounds
+                            .intersect(&native_view.content_mask.bounds),
+                        self.scale_factor(),
+                    ),
+                    radii,
+                    position,
+                )
+            } else if native_view.is_transformed() {
                 let (frame, position) = untransformed(native_view, self.scale_factor(), position);
                 rounded_bounds_contain(frame, radii, position)
             } else {
                 rounded_bounds_contain(hitbox.bounds, radii, position)
             };
-            if contains {
+            if contains
+                && crate::fast::rounded_clip::within_rounded_clips(
+                    &self.rendered_frame.scene,
+                    hitbox.id,
+                    position.scale(self.scale_factor()),
+                )
+            {
                 return Some(native_view.id);
             }
             see_through = state.and_then(|state| state.holder_hitbox.get());
@@ -2144,5 +2180,266 @@ mod tests {
         // SAFETY: The test platform never reads the view it is given.
         unsafe { NativeView::new(NonNull::dangling(), window, cx) }
             .expect("the test platform attaches native views")
+    }
+
+    struct DragOverNativeView {
+        native_view: NativeView,
+        payload: crate::ExternalDragPayload,
+        resolved: Rc<Cell<usize>>,
+        ready: Rc<Cell<bool>>,
+        ghost_occludes: Rc<Cell<bool>>,
+    }
+
+    struct DragGhost(bool);
+
+    impl Render for DragGhost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(100.)).when(self.0, |ghost| ghost.occlude())
+        }
+    }
+
+    impl Render for DragOverNativeView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let payload = self.payload.clone();
+            let resolved = self.resolved.clone();
+            let ready = self.ready.clone();
+            let ghost_occludes = self.ghost_occludes.clone();
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("drag source")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(50.))
+                        .on_drag((), move |_, _, _, cx| {
+                            let occludes = ghost_occludes.get();
+                            cx.new(|_| DragGhost(occludes))
+                        })
+                        .map(move |source| match payload {
+                            crate::ExternalDragPayload::Files(files) => source
+                                .external_file_drag_payload(move |_: &(), _, _| {
+                                    resolved.set(resolved.get() + 1);
+                                    ready.get().then(|| files.clone())
+                                }),
+                            text => source.external_drag_payload(move |_: &(), _, _| {
+                                resolved.set(resolved.get() + 1);
+                                Some(text.clone())
+                            }),
+                        }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(100.))
+                        .size(px(100.))
+                        .child(self.native_view.clone()),
+                )
+        }
+    }
+
+    fn drag_toward_native_view(
+        cx: &mut TestAppContext,
+        payload: crate::ExternalDragPayload,
+    ) -> (
+        WindowHandle<DragOverNativeView>,
+        crate::platform::TestWindow,
+        Rc<Cell<usize>>,
+    ) {
+        use crate::{InputEvent as _, MouseDownEvent, MouseMoveEvent};
+        let resolved = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let resolved = resolved.clone();
+            move |window, cx| DragOverNativeView {
+                native_view: new_native_view(window, cx),
+                payload,
+                resolved,
+                ready: Rc::new(Cell::new(true)),
+                ghost_occludes: Rc::new(Cell::new(false)),
+            }
+        });
+        let platform_window = cx.test_window(window.into());
+        platform_window.set_start_external_drag_result(true);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(70.), px(30.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag(), "the drag starts inside the window");
+            })
+            .unwrap();
+        (window, platform_window, resolved)
+    }
+
+    fn drag_to(
+        cx: &mut TestAppContext,
+        window: WindowHandle<DragOverNativeView>,
+        position: Point<Pixels>,
+    ) {
+        use crate::{InputEvent as _, MouseMoveEvent};
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_file_drag_hands_off_to_the_platform_over_a_native_view(cx: &mut TestAppContext) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, resolved) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path.clone(), false)])),
+        );
+        assert_eq!(resolved.get(), 0);
+        assert!(
+            platform_window.external_drag_files().is_empty(),
+            "over GPUI content the drag stays inside"
+        );
+        drag_to(cx, window, point(px(150.), px(50.)));
+        assert_eq!(platform_window.external_drag_files(), vec![(path, false)]);
+        window
+            .update(cx, |_, _, cx| {
+                assert!(!cx.has_active_drag(), "the platform owns the drag")
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_file_drag_whose_files_come_late_still_hands_off_over_the_native_view(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let (window, platform_window, resolved) = drag_toward_native_view(
+            cx,
+            crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(path.clone(), false)])),
+        );
+        let ready = window.update(cx, |view, _, _| view.ready.clone()).unwrap();
+        ready.set(false);
+        drag_to(cx, window, point(px(150.), px(50.)));
+        drag_to(cx, window, point(px(160.), px(50.)));
+        assert_eq!(
+            resolved.get(),
+            2,
+            "the files are asked for again on each move"
+        );
+        assert!(platform_window.external_drag_files().is_empty());
+        ready.set(true);
+        window
+            .update(cx, |_, window, cx| window.offer_active_drag_to_platform(cx))
+            .unwrap();
+        assert_eq!(
+            platform_window.external_drag_files(),
+            vec![(path, false)],
+            "files that come ready while the pointer rests over the page still hand off"
+        );
+        window
+            .update(cx, |_, _, cx| assert!(!cx.has_active_drag()))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_drag_preview_with_a_hitbox_never_hides_the_native_view_beneath(cx: &mut TestAppContext) {
+        use crate::{InputEvent as _, MouseDownEvent, MouseMoveEvent};
+        let path = std::path::PathBuf::from("/tmp/report.pdf");
+        let window = cx.add_window(|window, cx| DragOverNativeView {
+            native_view: new_native_view(window, cx),
+            payload: crate::ExternalDragPayload::Files(crate::FileDragPaths::new([(
+                path.clone(),
+                false,
+            )])),
+            resolved: Rc::new(Cell::new(0)),
+            ready: Rc::new(Cell::new(true)),
+            ghost_occludes: Rc::new(Cell::new(true)),
+        });
+        let platform_window = cx.test_window(window.into());
+        platform_window.set_start_external_drag_result(true);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(20.), px(20.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag());
+            })
+            .unwrap();
+        drag_to(cx, window, point(px(90.), px(50.)));
+        cx.run_until_parked();
+        assert!(platform_window.external_drag_files().is_empty());
+        drag_to(cx, window, point(px(150.), px(50.)));
+        assert_eq!(
+            platform_window.external_drag_files(),
+            vec![(path, false)],
+            "the preview drawn under the pointer doesn't count as covering the page"
+        );
+    }
+
+    #[gpui::test]
+    fn a_text_drag_over_a_native_view_waits_for_the_window_edge(cx: &mut TestAppContext) {
+        let (window, platform_window, resolved) =
+            drag_toward_native_view(cx, crate::ExternalDragPayload::Text("hello".into()));
+        drag_to(cx, window, point(px(150.), px(50.)));
+        assert!(platform_window.external_drag_texts().is_empty());
+        assert_eq!(
+            resolved.get(),
+            0,
+            "a text drag is never asked for its payload over a native view"
+        );
+        window
+            .update(cx, |_, _, cx| {
+                assert!(cx.has_active_drag(), "the drag is still GPUI's")
+            })
+            .unwrap();
+        drag_to(cx, window, point(px(-10.), px(-10.)));
+        assert_eq!(
+            platform_window.external_drag_texts(),
+            vec!["hello".to_owned()]
+        );
+        assert_eq!(resolved.get(), 1);
     }
 }

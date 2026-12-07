@@ -67,6 +67,7 @@ struct PageModel {
   int focus = -1;
   int modal = -1;
   bool frames_truncated = false;
+  bool documents_changed = false;
   bool items_truncated = false;
 
   bool IsAncestor(int ancestor, int item) const;
@@ -98,6 +99,8 @@ struct DocRead {
   std::set<int> sensitive;
 };
 
+std::optional<size_t> RetainedBytesWithin(const base::ListValue& list,
+                                          size_t limit);
 bool SensitiveAutocomplete(std::string_view value);
 
 std::optional<PageModel> BuildPageModel(const std::vector<FrameRead>& frames,

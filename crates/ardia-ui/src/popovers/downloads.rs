@@ -295,6 +295,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
             crate::primitives::file_drag::drags_file(
                 this,
                 &download.path,
+                download.file,
                 c.host
                     .file_icon(&download.path, crate::primitives::file_drag::FILE_DRAG_ICON),
             )
@@ -370,6 +371,7 @@ fn row(c: &Chrome, download: &Download) -> AnyElement {
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .line_height(px(crate::primitives::tokens::line_height::caption()))
+                        .font_features(crate::primitives::fade_label::tabular_digits())
                         .text_color(if blocked {
                             p.destructive
                         } else {
@@ -561,7 +563,7 @@ pub(crate) fn button_rect_in(
             size,
         ));
     }
-    let sidebar = layout.sidebar.or(layout.peek)?;
+    let sidebar = layout.shown_sidebar()?;
     if footer {
         let inset = footer_downloads_inset();
         return Some(Rect::new(
@@ -886,7 +888,7 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
     let clearance = arrow_clearance(button_rect(c).is_some());
     let shift = if upward { SHIFT } else { -SHIFT } * (1.0 - appear);
     let shown = crate::pages::downloads::shown_downloads(c.state, &c.window.id);
-    let (items, keys) = (shown.items, shown.keys);
+    let (items, keys, revision) = (shown.items, shown.keys, shown.revision);
     let clearable = items.iter().any(|d| d.state != DownloadState::Downloading);
     let chrome_height =
         PAD_TOP + HEADER + 0.5 + panel::SEPARATOR_GAP * 2.0 + panel::ROW_HEIGHT + PAD_BOTTOM;
@@ -979,7 +981,9 @@ pub fn downloads(c: &Chrome, appear: f32, closes_on_outside_press: bool) -> AnyE
             let key = list_key(&c.window.id);
             let handle = virtual_list::scroll_handle(key.clone());
             let rows = virtual_list(key, &handle)
-                .items(keys.iter().map(|key| VirtualItem::new(key.clone(), ROW)))
+                .items_with(revision, keys.len(), |ix| {
+                    VirtualItem::new(keys[ix].clone(), ROW)
+                })
                 .render(|ix, _| row(c, &items[ix]));
             this.child(
                 div()
@@ -1345,6 +1349,8 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             field_hidden: false,
+            window_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
+            window_edge_radius: crate::window::layout::WINDOW_CORNER_RADIUS,
         })
     }
 

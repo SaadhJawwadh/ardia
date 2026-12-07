@@ -31,10 +31,6 @@ impl AsyncApp {
             .upgrade()
             .expect("app was released before async operation completed")
     }
-
-    pub(crate) fn app_is_borrowed(&self) -> bool {
-        self.app.upgrade().is_some_and(|app| app.is_borrowed())
-    }
 }
 
 impl AppContext for AsyncApp {

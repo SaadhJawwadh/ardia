@@ -25,6 +25,7 @@ bool ReadOwner(const ArgsCall& call, TabOpArgs* args, std::string* error) {
     *error = "bad owner";
     return false;
   }
+  args->allow_file_pages = call.Bool("allowFilePages", true);
   return true;
 }
 

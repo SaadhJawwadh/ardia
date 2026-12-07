@@ -45,6 +45,7 @@ impl Render for EmptyDrag {
 pub const NATIVE_TOOLTIP_DELAY: Duration = Duration::from_millis(1530);
 pub const NATIVE_TOOLTIP_WARM_DELAY: Duration = Duration::from_millis(270);
 pub const GPUI_TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+pub const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(1000);
 pub const NATIVE_TOOLTIP_HEIGHT: f32 = 20.;
 pub const NATIVE_TOOLTIP_PAD_X: f32 = 6.;
 pub const NATIVE_TOOLTIP_RADIUS: f32 = 5.;
@@ -61,7 +62,8 @@ thread_local! {
 }
 
 pub fn tooltip_reveal_after(last_shown: Option<Instant>, now: Instant) -> Duration {
-    let warm = last_shown.is_some_and(|at| now.saturating_duration_since(at) <= GPUI_TOOLTIP_DELAY);
+    let warm =
+        last_shown.is_some_and(|at| now.saturating_duration_since(at) <= TOOLTIP_WARM_WINDOW);
     let wanted = if warm {
         NATIVE_TOOLTIP_WARM_DELAY
     } else {
@@ -91,6 +93,7 @@ pub struct TooltipView {
     reveal_at: Instant,
     waiting: bool,
     beating: bool,
+    was_shown: bool,
 }
 
 pub const TOOLTIP_HEARTBEAT: Duration = Duration::from_millis(200);
@@ -107,6 +110,15 @@ impl TooltipView {
             reveal_at: now + wait,
             waiting: false,
             beating: false,
+            was_shown: false,
+        }
+    }
+}
+
+impl Drop for TooltipView {
+    fn drop(&mut self) {
+        if self.was_shown {
+            let _ = LAST_TOOLTIP_SHOWN.try_with(|last| last.set(Some(Instant::now())));
         }
     }
 }
@@ -116,6 +128,7 @@ impl Render for TooltipView {
         let now = Instant::now();
         let shown = now >= self.reveal_at;
         if shown {
+            self.was_shown = true;
             LAST_TOOLTIP_SHOWN.with(|last| last.set(Some(now)));
             if !self.beating {
                 self.beating = true;
@@ -149,6 +162,9 @@ impl Render for TooltipView {
                     .flex()
                     .items_center()
                     .rounded(px(NATIVE_TOOLTIP_RADIUS))
+                    .when(shown, |this| {
+                        this.child(crate::content::web_slot::page_hole(NATIVE_TOOLTIP_RADIUS))
+                    })
                     .bg(self.fill)
                     .text_size(px(NATIVE_TOOLTIP_TEXT))
                     .text_color(self.color)
@@ -242,7 +258,8 @@ pub fn glass_panel(
         .occlude()
         .rounded(px(radius))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(crate::content::web_slot::page_hole(radius));
     if glass {
         shell
             .shadow(crate::primitives::glass::glass_shadow(
@@ -369,13 +386,47 @@ mod tests {
         let now = Instant::now();
         assert_eq!(tooltip_reveal_after(None, now), Duration::from_millis(1030));
         assert_eq!(
-            tooltip_reveal_after(Some(now - Duration::from_millis(600)), now),
+            tooltip_reveal_after(Some(now - Duration::from_millis(1200)), now),
             Duration::from_millis(1030)
+        );
+        assert_eq!(
+            tooltip_reveal_after(Some(now - Duration::from_millis(600)), now),
+            Duration::ZERO
         );
         assert_eq!(
             tooltip_reveal_after(Some(now - Duration::from_millis(16)), now),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn tooltip_drop_stamps_warm_window_only_when_previously_shown() {
+        LAST_TOOLTIP_SHOWN.with(|last| last.set(None));
+        {
+            let _unshown = TooltipView {
+                text: "One".into(),
+                fill: gpui::black(),
+                color: gpui::white(),
+                reveal_at: Instant::now() + Duration::from_secs(1),
+                waiting: false,
+                beating: false,
+                was_shown: false,
+            };
+        }
+        assert!(LAST_TOOLTIP_SHOWN.with(Cell::get).is_none());
+        {
+            let _shown = TooltipView {
+                text: "Two".into(),
+                fill: gpui::black(),
+                color: gpui::white(),
+                reveal_at: Instant::now(),
+                waiting: false,
+                beating: false,
+                was_shown: true,
+            };
+        }
+        assert!(LAST_TOOLTIP_SHOWN.with(Cell::get).is_some());
+        LAST_TOOLTIP_SHOWN.with(|last| last.set(None));
     }
 
     #[test]

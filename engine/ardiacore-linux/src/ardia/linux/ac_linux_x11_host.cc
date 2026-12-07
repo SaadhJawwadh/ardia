@@ -5,6 +5,7 @@
 #include <set>
 #include <string_view>
 
+#include "ardia/linux/ac_linux_wayland_host.h"
 #include "base/environment.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "ui/aura/window.h"
@@ -19,6 +20,7 @@
 
 #if BUILDFLAG(SUPPORTS_OZONE_X11)
 #include "ui/gfx/x/connection.h"
+#include "ui/gfx/x/shape.h"
 #include "ui/gfx/x/xproto.h"
 #endif
 
@@ -81,6 +83,7 @@ void LinuxDisplayInfo::EnsureInitialized() {
     display_.kind = ARDIA_ENGINE_SURFACE_WAYLAND;
     name_ = env->GetVar("WAYLAND_DISPLAY").value_or("");
     display_.name = name_.c_str();
+    display_.nativeDisplay = EngineWaylandDisplay();
     return;
   }
 }
@@ -121,7 +124,7 @@ double DeviceScaleForBrowser(BrowserWindowInterface* browser) {
   }
   ui::BaseWindow* window = browser->GetWindow();
   gfx::NativeWindow native = window ? window->GetNativeWindow() : nullptr;
-  display::Screen* screen = display::Screen::GetScreen();
+  display::Screen* screen = display::Screen::Get();
   if (!native || !screen) {
     return 1.0;
   }
@@ -268,6 +271,25 @@ void HideX11PageWindow(uint32_t page_xid, bool reparent_to_root) {
 #endif
 }
 
+void ClearX11WindowShape(uint32_t window_xid) {
+  if (window_xid == 0) {
+    return;
+  }
+#if BUILDFLAG(SUPPORTS_OZONE_X11)
+  x11::Connection* connection = ActiveX11Connection();
+  if (!connection) {
+    return;
+  }
+  connection->shape().Mask(x11::Shape::MaskRequest{
+      .operation = x11::Shape::So::Set,
+      .destination_kind = x11::Shape::Sk::Bounding,
+      .destination_window = static_cast<x11::Window>(window_xid),
+      .source_bitmap = x11::Pixmap::None,
+  });
+  connection->Flush();
+#endif
+}
+
 void ReparentX11WindowToRoot(uint32_t page_xid) {
   HideX11PageWindow(page_xid, true);
 }
@@ -360,7 +382,7 @@ std::optional<WindowGeometry> X11WindowGeometry(uint32_t window_xid) {
     return std::nullopt;
   }
   const auto window = static_cast<x11::Window>(window_xid);
-  auto geom = connection->GetGeometry({window}).Sync();
+  auto geom = connection->GetGeometry(window).Sync();
   if (!geom) {
     return std::nullopt;
   }

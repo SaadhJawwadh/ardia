@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ComponentCallbacks2
 import android.content.Context
-import android.content.MutableContextWrapper
 import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -15,7 +14,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewDatabase
 import androidx.webkit.ProfileStore
@@ -24,7 +22,6 @@ import androidx.webkit.WebViewFeature
 import androidx.webkit.WebViewStartUpConfig
 import androidx.webkit.WebViewStartUpResult
 import androidx.webkit.WebStorageCompat
-import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
@@ -45,17 +42,18 @@ class DevelopmentWebViewEngine(
     private val mediaKeeper = PageMediaKeeper()
     internal val roster = LivePageRoster<WebViewPage>(liveLimit) { mediaKeeper.kept(SystemClock.uptimeMillis()) }
     var onPageMedia: ((Map<String, Any?>) -> Unit)? = null
-    private val contextWrappers = WeakHashMap<MutableContextWrapper, Unit>()
     private var hostActivity: Context? = null
     private var pageContext: PageThemeContext? = null
+    private val spare: SpareWebView = SpareWebView(mainHandler) { pageNightBinding.forNewPage() }
     var onPageNightChange: ((Boolean) -> Unit)? = null
     private val pageNightBinding = PageNightBinding(
         resolve = ::currentPageContext,
         nightOf = { it.night },
-        rebind = { context -> for (wrapper in contextWrappers.keys) if (wrapper.baseContext !== context) wrapper.baseContext = context },
+        rebind = spare::rebind,
         redraw = { context ->
             val configuration = context.resources.configuration
             for (id in roster.liveIds) roster.page(id)?.webViewOrNull?.dispatchConfigurationChanged(configuration)
+            spare.dispatchConfigurationChanged(configuration)
         },
         report = { night -> onPageNightChange?.invoke(night) },
     )
@@ -152,7 +150,7 @@ class DevelopmentWebViewEngine(
         resumeView = WebView::onResume,
         pauseTimers = WebView::pauseTimers,
         resumeTimers = WebView::resumeTimers,
-        timersHeld = { WebViewTimerHolds.held || (mediaKeepsPlaying() && (soundIsPlaying || sound.state == SoundHold.State.Lingering)) },
+        timersHeld = { WebViewTimerHolds.held || mediaKeeper.controlsHeld(SystemClock.uptimeMillis()) || (mediaKeepsPlaying() && (soundIsPlaying || sound.state == SoundHold.State.Lingering)) },
         keepsRunning = { (it as? PageMediaWebView)?.holdsWindowVisible == true },
     )
 
@@ -178,6 +176,7 @@ class DevelopmentWebViewEngine(
     }
 
     fun hostStopped() {
+        spare.discard()
         mediaAway.left()
         holdPlayingVideo(SystemClock.uptimeMillis())
         webViewLifecycle.leaveFront()
@@ -268,14 +267,13 @@ class DevelopmentWebViewEngine(
     }
 
     internal fun mediaEvent(payload: Map<String, Any?>) {
+        if (payload["state"] == PageMediaState.Playing.wire) roster.allPages.filter { it.id != payload["pageId"] }.forEach { it.media.invalidateControls() }
         onPageMedia?.invoke(payload)
         mediaAway.took(payload)
     }
 
     internal val mediaSettings = PageMediaSettingsStore(appContext)
-
     internal fun mediaKeepsPlaying(): Boolean = mediaSettings.current.keepsPlaying
-
     internal fun mediaDocumentStarted(pageId: String) = mediaAway.forgot(pageId)
 
     private val mediaAwayCheck: Runnable = Runnable { mediaAway.fire() }
@@ -295,7 +293,9 @@ class DevelopmentWebViewEngine(
             PageMediaSessionHub.host = { id -> roster.page(id)?.state?.value?.url?.let(BrowserUrl::host) ?: "" }
             PageMediaSessionHub.pageTitle = { id -> roster.page(id)?.state?.value?.title ?: "" }
             PageMediaSessionHub.command = sessionCommands::command
+            PageMediaSessionHub.checked = sessionCommands::checked
             PageMediaSessionHub.pauseAll = { sound.pause() }
+            PageMediaSessionHub.foregroundAllowed = sound.state != SoundHold.State.Down
             PageMediaSessionHub.publish(item, skip)
         },
         sound = { sound.state },
@@ -352,9 +352,7 @@ class DevelopmentWebViewEngine(
         if (page.isPrivate && roster.allPages.none { it.isPrivate }) endPrivateBrowsing()
     }
 
-    override fun discardBackgroundPages() {
-        roster.discardAll(except = roster.mostRecent)
-    }
+    override fun discardBackgroundPages() { spare.discard(); roster.discardAll(except = roster.mostRecent) }
 
     fun refreshScriptlets() {
         for (page in roster.allPages) page.refreshScriptlets()
@@ -372,6 +370,7 @@ class DevelopmentWebViewEngine(
     override fun detach(activity: Context) {
         mediaParking.leave(activity)
         if (hostActivity !== activity) return
+        spare.discard()
         hostActivity = null
         applyPageNight()
     }
@@ -416,7 +415,7 @@ class DevelopmentWebViewEngine(
                 CookieManager.getInstance().removeAllCookies { continuation.resume(Unit) }
             }
             CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
+            SiteStorage.delete(withCache = WebsiteDataKind.Cache in kinds)
             GeolocationPermissions.getInstance().clearAll()
             @Suppress("DEPRECATION")
             WebViewDatabase.getInstance(appContext).clearHttpAuthUsernamePassword()
@@ -424,13 +423,13 @@ class DevelopmentWebViewEngine(
         }
     }
 
+    internal fun prepareNewWebView() { prepareProfiles(); spare.prepare() }
+
     @SuppressLint("RequiresFeature")
     internal fun createWebView(isPrivate: Boolean): WebView {
         if (isPrivate && !separatesPrivatePages) throw PrivatePagesUnavailableException()
         prepareProfiles()
-        val wrapper = MutableContextWrapper(pageNightBinding.forNewPage())
-        contextWrappers[wrapper] = Unit
-        val webView = PageMediaWebView(wrapper)
+        val webView = spare.acquire(isPrivate)
         if (isPrivate) WebViewCompat.setProfile(webView, privateProfile())
         val passkeys = PagePasskeys.allowForAnySite(webView.settings, passkeysSupported ?: passkeysFeature)
         if (passkeys != passkeysNoted) {
@@ -529,7 +528,7 @@ class DevelopmentWebViewEngine(
 
     internal fun hostActivity(): Activity? = hostActivity as? Activity
 
-    private var pageSize: Pair<Int, Int>? = null
+    internal var pageSize: Pair<Int, Int>? = null
     private var parking: android.widget.FrameLayout? = null
 
     internal fun notePageSize(view: android.view.View, width: Int, height: Int) {

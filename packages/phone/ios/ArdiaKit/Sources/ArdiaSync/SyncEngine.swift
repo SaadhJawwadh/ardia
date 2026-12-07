@@ -221,6 +221,13 @@ public actor SyncEngine {
     try mutate("companionSend", SendInput(profile: profileSyncId, key: key.uuidString.lowercased(), u: url, t: title, to: device, at: now().millisecondsSince1970))
   }
 
+  public func sendState(key: UUID) throws -> String? {
+    try checkLive()
+    try load()
+    let json = try script().call(.sync, "companionSendPublished", json: [String(decoding: Self.encoder.encode(SendStatusInput(key: key.uuidString.lowercased())), as: UTF8.self)])
+    return (try? JSONDecoder().decode(SendPublished.self, from: Data(json.utf8)))?.state
+  }
+
   public func acknowledge(_ tabs: [ReceivedTab]) throws {
     try checkLive()
     guard !tabs.isEmpty else { return }
@@ -244,6 +251,17 @@ public actor SyncEngine {
     let key = UUID().uuidString.lowercased()
     let saved = try mutate("companionAddBookmark", BookmarkInput(profile: profileSyncId, key: key, u: url, t: title, at: now().millisecondsSince1970))
     return saved.existing != true
+  }
+
+  public func sealPassword(_ password: String, origin: String, username: String) throws -> String {
+    try checkLive()
+    return try host.keys.sealPassword(password, origin: origin, username: username)
+  }
+
+  public func saveLogin(owner: String, origin: String, username: String, sealed: String, profileSyncId: String) throws {
+    try checkLive()
+    try load()
+    try mutate("companionSaveLogin", LoginInput(profile: profileSyncId, owner: owner, origin: origin, username: username, sealed: sealed, at: now().millisecondsSince1970))
   }
 
   @discardableResult
@@ -376,6 +394,15 @@ private struct Saved: Decodable {
   var existing: Bool?
 }
 
+private struct SendStatusInput: Encodable {
+  var key: String
+}
+
+private struct SendPublished: Decodable {
+  var published: Bool
+  var state: String
+}
+
 private struct CycleInput: Encodable {
   struct Tab: Encodable {
     var u: String
@@ -449,6 +476,15 @@ private struct BookmarkInput: Encodable {
   var key: String
   var u: String
   var t: String
+  var at: Double
+}
+
+private struct LoginInput: Encodable {
+  var profile: String
+  var owner: String
+  var origin: String
+  var username: String
+  var sealed: String
   var at: Double
 }
 

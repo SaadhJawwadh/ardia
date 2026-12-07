@@ -92,6 +92,39 @@ struct TalkToMeTests {
     }
   }
 
+  @Test func aFailedRerouteReleasesAudioWhileTheVoiceIsStillLoading() async {
+    let load = VoiceLoad()
+    var arrivals = load.arrivals.stream.makeAsyncIterator()
+    let readings = TalkReadings()
+    var listening = EarListening()
+    var releases = 0
+    let audio = TalkAudioSession { releases += 1 }
+
+    _ = listening.answerReady()
+    #expect(listening.toggleSpeaker() == .start(.speaker))
+    let reading = readings.start(
+      load: { try await load.value() },
+      setVoice: { _ in },
+      settled: {},
+      play: { _ in #expect(!listening.isPlaying) },
+      failed: { Issue.record("The voice should finish loading") }
+    )
+    await arrivals.next()
+
+    #expect(listening.proximity(isNear: true) == .reroute(.earpiece))
+    #expect(audio.route(activate: {}, onFailure: { _ in Issue.record("The earpiece should activate") }))
+    #expect(listening.toggleSpeaker() == .reroute(.speaker))
+    let routed = audio.route(activate: { throw URLError(.cannotLoadFromNetwork) }, onFailure: { _ in })
+    #expect(!routed)
+    if !routed { listening.routeFailed() }
+    #expect(releases == 1)
+
+    load.finish(failing: false)
+    await reading.value
+    audio.deactivate()
+    #expect(releases == 1)
+  }
+
   @Test func theFooterOmitsTheDownloadPromiseWhenTheVoiceIsInstalled() {
     let promise = "Turning it on downloads the voice"
     #expect(!TalkToMeCopy.footer(isOn: false, download: .ready(bytes: 120_000_000)).contains(promise))

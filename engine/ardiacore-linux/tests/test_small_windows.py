@@ -40,7 +40,10 @@ class SmallWindowTests(unittest.TestCase):
         self.assertIn('kSmallWindowWidth = 900;', core)
         self.assertIn('kSmallWindowHeight = 640;', core)
         self.assertIn('kSmallWindowLargestShare = 0.8;', core)
-        self.assertIn('size?: [number, number];', (REPO / 'packages/demo-shell/src/windows.ts').read_text())
+        layout = (REPO / 'crates/ardia-theme/src/layout.rs').read_text()
+        self.assertIn('pub const LITTLE_ARDIA_DEFAULT_SIZE: [f32; 2] = [900.0, 640.0];', layout)
+        self.assertIn('pub const LITTLE_ARDIA_MIN_SIZE: [f32; 2] = [420.0, 300.0];', layout)
+        self.assertIn('pub const LITTLE_ARDIA_MAX_SHARE: f32 = 0.8;', layout)
 
     def test_a_small_window_without_a_frame_opens_at_its_size_on_the_openers_display(self):
         frame = self.open.index('requested = linux_window::RequestedFrame(numbers, PrimaryScreenRect(), GlobalScreenCoordinates());')

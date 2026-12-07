@@ -13,21 +13,21 @@ pub(crate) fn owns_after(key: &str, prefix: &str, window: &str) -> bool {
         .is_some_and(|rest| owns(rest, window))
 }
 
-pub(crate) fn drop_window_keys<V>(map: &mut HashMap<String, V>, window: &str) {
+pub(crate) fn drop_window_keys<V, S>(map: &mut HashMap<String, V, S>, window: &str) {
     map.retain(|key, _| !owns(key, window));
 }
 
-pub(crate) fn drop_window_pairs<K, V>(map: &mut HashMap<(String, K), V>, window: &str) {
+pub(crate) fn drop_window_pairs<K, V, S>(map: &mut HashMap<(String, K), V, S>, window: &str) {
     map.retain(|(owner, _), _| owner != window);
 }
 
 #[cfg(test)]
-pub(crate) fn count_window_keys<V>(map: &HashMap<String, V>, window: &str) -> usize {
+pub(crate) fn count_window_keys<V, S>(map: &HashMap<String, V, S>, window: &str) -> usize {
     map.keys().filter(|key| owns(key, window)).count()
 }
 
 #[cfg(test)]
-pub(crate) fn count_window_pairs<K, V>(map: &HashMap<(String, K), V>, window: &str) -> usize {
+pub(crate) fn count_window_pairs<K, V, S>(map: &HashMap<(String, K), V, S>, window: &str) -> usize {
     map.keys().filter(|(owner, _)| owner == window).count()
 }
 
@@ -37,6 +37,8 @@ pub fn forget_window(window: &WindowId, cx: &mut App) {
         let gpui_window = gpui::AnyWindowHandle::from(handle).window_id();
         crate::sidebar::group_list::motion::forget_window(gpui_window, cx);
         crate::primitives::hover_fill::forget_window(gpui_window);
+        crate::content::pane_drag::forget_window(gpui_window, cx);
+        crate::popovers::context_menu::forget_focus_back(gpui_window);
     }
     crate::sidebar::tab_strip::forget_window(window);
     crate::sidebar::selected_pill::forget_window(key);

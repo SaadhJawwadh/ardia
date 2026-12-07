@@ -296,4 +296,15 @@ void ACWebContentsDelegate::CloseContents(content::WebContents* source) {
   DeleteTabClosedByHost(source);
 }
 
+void ACWebContentsDelegate::LoadingStateChanged(content::WebContents* source,
+                                                bool should_show_loading_ui) {
+  BrowserWebContentsDelegate::LoadingStateChanged(source, should_show_loading_ui);
+  TabBridge* bridge = source ? TabBridge::FromWebContents(source) : nullptr;
+  if (!bridge) {
+    return;
+  }
+  ScopedNotifying notifying(ScopedNotifying::Kind::kNavigation);
+  bridge->SyncLoadingUi();
+}
+
 }

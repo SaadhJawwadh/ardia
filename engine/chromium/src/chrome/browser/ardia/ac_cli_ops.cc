@@ -12,6 +12,7 @@
 #include "base/no_destructor.h"
 #include "components/policy/core/browser/url_list/url_list_policy_pref_names.h"
 #include "chrome/browser/ardia/ac_cli_devtools_sessions.h"
+#include "chrome/browser/ardia/ac_cli_tab_ops.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/devtools/devtools_availability_checker.h"
@@ -76,9 +77,17 @@ base::DictValue EngineCliTotals() {
       .Set("screenshots", Clamped(c.screenshots))
       .Set("screenshotsHidden", Clamped(c.screenshots_hidden))
       .Set("screenshotsFailed", Clamped(c.screenshots_failed))
+      .Set("screenshotsDownscaled", Clamped(c.screenshots_downscaled))
+      .Set("screenshotsInstant", Clamped(c.screenshots_instant))
+      .Set("screenshotsInstantFallbacks",
+           Clamped(c.screenshots_instant_fallbacks))
       .Set("cancelled", Clamped(c.cancelled))
       .Set("clicksUnverified", Clamped(c.clicks_unverified))
       .Set("refused", Clamped(c.refused))
+      .Set("probesReused", Clamped(c.probes_reused))
+      .Set("probesMissed", Clamped(c.probes_missed))
+      .Set("quickRechecks", Clamped(c.quick_rechecks))
+      .Set("quickRecheckFallbacks", Clamped(c.quick_recheck_fallbacks))
       .Set("liveSessions", static_cast<int>(LiveCliDevToolsSessions()));
 }
 
@@ -91,6 +100,7 @@ int CancelAllCliOps() {
   }
   const int sessions = static_cast<int>(LiveCliDevToolsSessions());
   CloseAllCliDevToolsSessions();
+  ReleaseAllPooledTabProbes();
   return static_cast<int>(ops.size()) + sessions;
 }
 
@@ -104,6 +114,51 @@ bool CliRemoteDebuggingAllowed() {
 bool CliRefusedUrl(const GURL& url) {
   return url.SchemeIs("chrome") || url.SchemeIs("chrome-untrusted") ||
          url.SchemeIs("devtools") || url.SchemeIs("chrome-search");
+}
+
+bool CliPluginRefusedUrl(const GURL& url) {
+  GURL current = url;
+  for (int depth = 0; depth < 8; ++depth) {
+    if (current.SchemeIs("blob") && current.spec().size() > 5) {
+      current = GURL(current.spec().substr(5));
+      if (current.SchemeIsFile()) {
+        return true;
+      }
+      continue;
+    }
+    if (current.SchemeIs("filesystem") && current.spec().size() > 11) {
+      current = GURL(current.spec().substr(11));
+      if (current.SchemeIsFile()) {
+        return true;
+      }
+      continue;
+    }
+    return CliRefusedUrl(current) || current.SchemeIs("ardia") ||
+           current.SchemeIs("chrome-native") ||
+           current.SchemeIs("chrome-extension") ||
+           current.SchemeIs("view-source");
+  }
+  return true;
+}
+
+bool CliShowsPluginRefusedUrl(content::WebContents* contents) {
+  if (!contents || contents->IsBeingDestroyed()) {
+    return false;
+  }
+  if (CliPluginRefusedUrl(contents->GetLastCommittedURL()) ||
+      CliPluginRefusedUrl(contents->GetVisibleURL())) {
+    return true;
+  }
+  bool refused = false;
+  contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
+      [&](content::RenderFrameHost* frame) {
+        if (CliPluginRefusedUrl(frame->GetLastCommittedURL())) {
+          refused = true;
+          return content::RenderFrameHost::FrameIterationAction::kStop;
+        }
+        return content::RenderFrameHost::FrameIterationAction::kContinue;
+      });
+  return refused;
 }
 
 bool CliFrameRefused(content::RenderFrameHost* frame) {
@@ -129,6 +184,26 @@ bool CliAnyFrameRefused(content::WebContents* contents) {
         return content::RenderFrameHost::FrameIterationAction::kContinue;
       });
   return refused;
+}
+
+bool CliShowsLocalFile(content::WebContents* contents) {
+  if (!contents || contents->IsBeingDestroyed()) {
+    return false;
+  }
+  if (contents->GetLastCommittedURL().SchemeIsFile() ||
+      contents->GetVisibleURL().SchemeIsFile()) {
+    return true;
+  }
+  bool local = false;
+  contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
+      [&](content::RenderFrameHost* frame) {
+        if (frame->GetLastCommittedURL().SchemeIsFile()) {
+          local = true;
+          return content::RenderFrameHost::FrameIterationAction::kStop;
+        }
+        return content::RenderFrameHost::FrameIterationAction::kContinue;
+      });
+  return local;
 }
 
 std::optional<std::string> CliTabRefusal(content::WebContents* contents) {

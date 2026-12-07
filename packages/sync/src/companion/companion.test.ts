@@ -5,8 +5,10 @@ import { Clock } from "../hlc.ts";
 import { compact, syncScope, visible } from "../scope.ts";
 import { emptyScope, type Adapter, type SyncRecord, type Listing, type LogFile, type ScopeState, type Transport } from "../scopeState.ts";
 import { companionAcknowledge, companionAddBookmark, companionRemoveBookmark, companionRemovalsDone, companionSend, runCompanionCycle, type CycleInput } from "./cycle.ts";
+import { companionSendPublished } from "./sendState.ts";
+import { companionSaveLogin } from "./saves.ts";
 import { companionChangeFolder, companionForgetView, companionLoad, companionUnload, loaded, type CompanionState, type Host } from "./state.ts";
-import { escapedBytes, fillableOrigin, INDEX_HEADER_BYTES, LONGEST_PROFILE_ESCAPED_BYTES, LONGEST_SEALED, LONGEST_USERNAME, MOST_INDEX_BYTES, MOST_LOGIN_BYTES, MOST_LOGINS, ROW_OVERHEAD } from "./logins.ts";
+import { escapedBytes, fillableOrigin, INDEX_HEADER_BYTES, LONGEST_OWNER_ESCAPED_BYTES, LONGEST_PROFILE_ESCAPED_BYTES, LONGEST_SEALED, LONGEST_USERNAME, MOST_INDEX_BYTES, MOST_LOGIN_BYTES, MOST_LOGINS, ROW_OVERHEAD } from "./logins.ts";
 import { buildView, type ViewBookmark } from "./view.ts";
 import type { LocalTab, LocalVisit } from "./adapters.ts";
 
@@ -277,6 +279,30 @@ async function joined() {
 
 const recordsWithout = (scopes: Record<string, ScopeState>, keys: string[]) =>
   canonical(Object.fromEntries(Object.entries(scopes).map(([scope, s]) => [scope, Object.fromEntries(Object.entries(s.records).filter(([k]) => !keys.includes(k)))])));
+
+test("Drive cycles report the kinds of oversized records until a smaller version syncs", async () => {
+  const { folder, phone } = await joined();
+  const options = { drivePayloadBytes: 2048 };
+  await phone.cycle(options);
+  phone.tabs = [{ u: "https://phone.example/", t: "x".repeat(4096), at: START }];
+  folder.now += 1000;
+  const skipped = await phone.cycle(options);
+  assert.equal(skipped.oversized, 1);
+  assert.deepEqual(skipped.skippedOversized, { "tab list": 1 });
+
+  phone.launch();
+  folder.now += 1000;
+  const unchanged = await phone.cycle(options);
+  assert.equal(unchanged.status, "ok");
+  assert.equal(unchanged.oversized, undefined);
+  assert.deepEqual(unchanged.skippedOversized, { "tab list": 1 });
+
+  phone.tabs = [{ u: "https://phone.example/", t: "Shorter", at: START }];
+  folder.now += 1000;
+  const recovered = await phone.cycle(options);
+  assert.equal(recovered.skippedOversized, undefined);
+  assert.equal(recovered.published, 1);
+});
 
 test("the iPhone never tombstones or rewrites a record it doesn't own", async () => {
   const { folder, mac, phone } = await joined();
@@ -833,6 +859,87 @@ test("bookmarks added on the iPhone land after the last of Other Bookmarks, and 
   assert.equal(phone.state().bookmarks.length, 0);
 });
 
+test("a login saved on the phone reaches the Mac as one upsert in its owner's scope, and the phone never deletes or rewrites another login", async () => {
+  const { folder, mac, phone } = await joined();
+  mac.put(s1, "pws:https://shop.example\nzed", { o: "https://shop.example", u: "zed", s: "c2VhbGVkLXplZA==" });
+  await mac.sync();
+  folder.now += 1000;
+  await phone.cycle();
+  const saved = { o: "https://shop.example", u: "ada", s: "c2VhbGVkLWFkYQ==" };
+  const updated = { o: "https://bank.example", u: "luke", s: "dXBkYXRlZC1sdWtl" };
+  assert.deepEqual(companionSaveLogin({ profile: P1, owner: P1, origin: saved.o, username: saved.u, sealed: "c3RhbGU=" }), { saved: true });
+  assert.deepEqual(companionSaveLogin({ profile: P1, owner: P1, origin: saved.o, username: saved.u, sealed: saved.s }), { saved: true });
+  assert.deepEqual(companionSaveLogin({ profile: P1, owner: P1, origin: updated.o, username: updated.u, sealed: updated.s }), { saved: true });
+  const rejected: [string, string, string][] = [["http://plain.example", "ada", saved.s], ["https://path.example/login", "ada", saved.s], [saved.o, "x".repeat(LONGEST_USERNAME + 1), saved.s], [saved.o, "ada", "not a seal"], [saved.o, "ada", ""]];
+  for (const [origin, username, sealed] of rejected) {
+    assert.deepEqual(companionSaveLogin({ profile: P1, owner: P1, origin, username, sealed }), { saved: false, refused: true });
+  }
+  assert.deepEqual(companionSaveLogin({ profile: P3, owner: P3, origin: saved.o, username: saved.u, sealed: saved.s }), { saved: false, refused: true }, "a profile whose data another owns is refused for an owner the phone decided against");
+  assert.deepEqual(companionSaveLogin({ profile: "gone", owner: "gone", origin: saved.o, username: saved.u, sealed: saved.s }), { saved: false, refused: true });
+  folder.now += 1000;
+  await phone.cycle();
+  await mac.sync();
+  assert.deepEqual(mac.store[s1]!.get("pws:https://shop.example\nada"), saved);
+  assert.deepEqual(mac.store[s1]!.get("pws:https://bank.example\nluke"), updated);
+  assert.deepEqual(mac.store[s1]!.get("pws:https://shop.example\nzed"), { o: "https://shop.example", u: "zed", s: "c2VhbGVkLXplZA==" });
+  assert.equal(phone.state().logins!.length, 0);
+  folder.now += 1000;
+  await phone.cycle();
+  const ops = folder.logs(PHONE).flatMap((f) => f.ops).filter((op) => op.k.startsWith("pws:"));
+  assert.deepEqual(ops.map((op) => [op.k, op.v]).sort(), [["pws:https://bank.example\nluke", updated], ["pws:https://shop.example\nada", saved]]);
+
+  const stale = { o: "https://shop.example", u: "zed", s: "c3RhbGUtemVk" };
+  assert.deepEqual(companionSaveLogin({ profile: P1, owner: P1, origin: stale.o, username: stale.u, sealed: stale.s, at: folder.now }), { saved: true });
+  folder.now += 60_000;
+  const newer = { o: "https://shop.example", u: "zed", s: "bmV3ZXItemVk" };
+  mac.put(s1, "pws:https://shop.example\nzed", newer);
+  await mac.sync();
+  folder.now += 1000;
+  await phone.cycle();
+  await mac.sync();
+  assert.deepEqual(mac.store[s1]!.get("pws:https://shop.example\nzed"), newer, "a save made before a newer record won is dropped, not published over it");
+  assert.equal(phone.state().logins!.length, 0);
+});
+
+test("a queued login save is discarded if its source profile changes owner or is deleted before sync", async () => {
+  const { folder, mac, phone } = await joined();
+  await phone.cycle();
+  const retargeted = { o: "https://school.example", u: "ada", s: "c2Nob29sLWFkYQ==" };
+  assert.deepEqual(companionSaveLogin({ profile: P3, owner: P1, origin: retargeted.o, username: retargeted.u, sealed: retargeted.s, at: folder.now }), { saved: true });
+  folder.now += 1000;
+  mac.put("app", `share:${P3}`, { o: P2 });
+  await mac.sync();
+  folder.now += 1000;
+  await phone.cycle();
+  await mac.sync();
+  assert.equal(mac.store[s1]?.has("pws:https://school.example\nada") ?? false, false);
+  assert.equal(mac.store[s2]?.has("pws:https://school.example\nada") ?? false, false);
+  assert.equal(phone.state().logins!.length, 0);
+
+  const orphaned = { o: "https://club.example", u: "ada", s: "Y2x1Yi1hZGE=" };
+  assert.deepEqual(companionSaveLogin({ profile: P3, owner: P2, origin: orphaned.o, username: orphaned.u, sealed: orphaned.s, at: folder.now }), { saved: true });
+  folder.now += 1000;
+  mac.remove("app", `prof:${P3}`);
+  await mac.sync();
+  folder.now += 1000;
+  await phone.cycle();
+  await mac.sync();
+  assert.equal(mac.store[s1]?.has("pws:https://club.example\nada") ?? false, false);
+  assert.equal(mac.store[s2]?.has("pws:https://club.example\nada") ?? false, false);
+  assert.equal(phone.state().logins!.length, 0);
+});
+
+test("retiring does not publish an expired queued login save", async () => {
+  const { folder, mac, phone } = await joined();
+  await phone.cycle();
+  const expired = { o: "https://expired.example", u: "ada", s: "ZXhwaXJlZC1hZGE=" };
+  assert.deepEqual(companionSaveLogin({ profile: P1, owner: P1, origin: expired.o, username: expired.u, sealed: expired.s, at: folder.now }), { saved: true });
+  folder.now += 11 * 60_000;
+  await phone.cycle({ retiring: true });
+  await mac.sync();
+  assert.equal(mac.store[s1]?.has("pws:https://expired.example\nada") ?? false, false);
+  assert.equal(phone.state().logins!.length, 0);
+});
 test("pinning a page that already has a bookmark adds nothing, whether a Mac or the iPhone made it", async () => {
   const { folder, mac, phone } = await joined();
   await phone.cycle();
@@ -1400,6 +1507,15 @@ test("one budget across owners bounds the logins a phone gets, and says when it 
   const bytes = buildView({ app, [`p:${P1}`]: heavy }, PHONE);
   assert.equal(bytes.logins.find((o) => o.owner === P1)?.logins.length, fits);
   assert.equal(bytes.loginsTruncated, true);
+  const longOwner = "0" + '"'.repeat(LONGEST_OWNER_ESCAPED_BYTES / 2);
+  put(app, `prof:${longOwner}`, { n: "Long", c: "green", i: null, d: false });
+  const capped = buildView({ app, [`p:${longOwner}`]: first, [`p:${P1}`]: second }, PHONE);
+  assert.deepEqual(capped.logins.find((o) => o.owner === longOwner)?.logins, [], "the phone refuses an owner over its cap, so it costs nothing here");
+  assert.equal(capped.logins.find((o) => o.owner === P1)?.logins.length, 5);
+  assert.equal(capped.loginsTruncated, false);
+  const atCap = '"'.repeat(LONGEST_OWNER_ESCAPED_BYTES / 2);
+  put(app, `prof:${atCap}`, { n: "At cap", c: "green", i: null, d: false });
+  assert.equal(buildView({ app, [`p:${atCap}`]: second }, PHONE).logins.find((o) => o.owner === atCap)?.logins.length, 5);
 });
 
 test("only Base64 seals are offered, and origin, username and seal are charged by their JSON-escaped UTF-8 bytes", () => {
@@ -1449,7 +1565,7 @@ test("the worst list the companion can emit fits the phone's index file, with ro
     const logins = view.logins.flatMap((o) => o.logins);
     const charged = logins.reduce((sum, l) => sum + escapedBytes(l.origin) + escapedBytes(l.username) + escapedBytes(l.sealed), 0);
     assert.ok(charged <= MOST_LOGIN_BYTES && charged > MOST_LOGIN_BYTES * 0.95, `${charged}`);
-    const rows = logins.map((l) => written(JSON.stringify({ id: "f".repeat(64), owner: "o".repeat(64), profile, origin: l.origin, username: l.username, sealed: l.sealed })) + 1);
+    const rows = logins.map((l) => written(JSON.stringify({ id: Buffer.alloc(16, 0xff).toString("base64url"), owner: "\"".repeat(LONGEST_OWNER_ESCAPED_BYTES / 2), profile, origin: l.origin, username: l.username, sealed: l.sealed })) + 1);
     for (const [i, row] of rows.entries()) assert.ok(row <= escapedBytes(logins[i]!.origin) + escapedBytes(logins[i]!.username) + escapedBytes(logins[i]!.sealed) + ROW_OVERHEAD, `row ${i}: ${row}`);
     assert.ok(rows.reduce((a, b) => a + b, 0) + header <= MOST_INDEX_BYTES, `${logins.length} rows`);
     return { count: logins.length, truncated: view.loginsTruncated };
@@ -1569,4 +1685,86 @@ test("a phone visit within a millisecond of a remote record's newest visit isn't
   folder.now += 15_000;
   const out = await phone.cycle({ visits: null });
   assert.ok(!out.visitsDue.includes(url), "the remote visit a millisecond away already covers it");
+});
+
+test("companionSendPublished distinguishes queued, deleted-space, published, and acknowledged sends", async () => {
+  const { folder, mac, phone } = await joined();
+  mac.put("app", `prof:${P2}`, { n: "Work", c: "green", i: null });
+  await mac.sync(["app"]);
+  await phone.cycle();
+
+  assert.equal(companionSend({ profile: P2, key: "send-deleted-space", u: "https://work.example/", t: "Work", to: MAC, at: folder.now }).saved, true);
+  assert.deepEqual(companionSendPublished({ key: "send-deleted-space" }), { published: false, state: "queued" });
+  folder.now += 1000;
+  mac.remove("app", `prof:${P2}`);
+  await mac.sync(["app"]);
+  const afterDelete = await phone.cycle();
+  assert.equal(afterDelete.status, "ok");
+  assert.deepEqual(companionSendPublished({ key: "send-deleted-space" }), { published: false, state: "missingSpace" });
+
+  assert.equal(companionSend({ profile: P1, key: "send-live-space", u: "https://live.example/", t: "Live", to: MAC, at: folder.now }).saved, true);
+  assert.deepEqual(companionSendPublished({ key: "send-live-space" }), { published: false, state: "queued" });
+  folder.now += 1000;
+  const afterPublish = await phone.cycle();
+  assert.equal(afterPublish.status, "ok");
+  assert.deepEqual(companionSendPublished({ key: "send-live-space" }), { published: true, state: "published" });
+
+  folder.chain = false;
+  const offlineCycle = await phone.cycle();
+  assert.equal(offlineCycle.status, "missing");
+  assert.deepEqual(companionSendPublished({ key: "send-live-space" }), { published: true, state: "published" });
+
+  folder.chain = true;
+  await mac.sync([s1]);
+  mac.remove(s1, "send:send-live-space");
+  await mac.sync([s1]);
+  await phone.cycle();
+  assert.deepEqual(companionSendPublished({ key: "send-live-space" }), { published: true, state: "published" });
+});
+
+test("companionSendPublished keeps a send queued while app files are still downloading and publishes once they arrive", async () => {
+  const { folder, phone } = await joined();
+  await phone.cycle();
+  assert.equal(companionSend({ profile: P1, key: "send-pending-app", u: "https://pending.example/", t: "Pending", to: MAC, at: folder.now }).saved, true);
+
+  const nextFolder = new Folder();
+  nextFolder.now = folder.now + 1000;
+  const nextMac = new Mac(nextFolder, MAC);
+  nextMac.put("app", `prof:${P1}`, { n: "Personal", c: "blue", i: null });
+  nextMac.put("app", `dev:${MAC}`, { n: "Mac", k: "mac", f: ["send"] });
+  await nextMac.sync(["app"]);
+
+  Object.assign(phone, { folder: nextFolder });
+  companionChangeFolder({ folder: "next-folder" });
+  const baseHost = phone.host();
+  (globalThis as { __host?: Host }).__host = {
+    ...baseHost,
+    read: (scope, known) => {
+      const listing = JSON.parse(baseHost.read(scope, known)) as Listing;
+      if (scope !== "app") return JSON.stringify(listing);
+      return JSON.stringify({
+        files: [],
+        pending: listing.files.map((f) => f.id),
+        damaged: listing.damaged,
+        present: listing.present,
+      } satisfies Listing);
+    },
+  };
+  await runCompanionCycle({ name: "iPhone", now: nextFolder.now, tabs: [], visits: null });
+  assert.deepEqual(companionSendPublished({ key: "send-pending-app" }), { published: false, state: "queued" });
+
+  nextFolder.now += 1000;
+  await phone.cycle();
+  assert.deepEqual(companionSendPublished({ key: "send-pending-app" }), { published: true, state: "published" });
+});
+
+test("companionSendPublished reports oversized sends skipped by the Drive payload limit", async () => {
+  const { folder, phone } = await joined();
+  const options = { drivePayloadBytes: 2048 };
+  await phone.cycle(options);
+  assert.equal(companionSend({ profile: P1, key: "send-oversized", u: "https://oversized.example/", t: "x".repeat(4096), to: MAC, at: folder.now }).saved, true);
+  folder.now += 1000;
+  const out = await phone.cycle(options);
+  assert.equal(out.status, "ok");
+  assert.deepEqual(companionSendPublished({ key: "send-oversized" }), { published: false, state: "oversized" });
 });

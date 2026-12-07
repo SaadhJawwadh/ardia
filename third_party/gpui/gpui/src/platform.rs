@@ -1489,6 +1489,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_keeps_key_appearance(&self, _keeps: bool) {}
     fn set_traffic_light_origin(&self, _origin: Point<Pixels>) {}
     fn set_native_view_corner_radius(&self, _id: crate::NativeViewId, _radii: Corners<Pixels>) {}
+    #[allow(missing_docs)]
+    fn native_view_placements_shown(&self) -> bool {
+        true
+    }
+    #[allow(missing_docs)]
+    fn wake_native_view_behind(
+        &self,
+        _id: crate::NativeViewId,
+        _behind: crate::NativeViewId,
+    ) -> bool {
+        false
+    }
     /// Draws `scene`, returning whether a frame was submitted. A platform that
     /// skips the frame, like one with no drawable to draw into, returns false.
     fn draw(&self, scene: &Scene) -> bool;
@@ -1498,12 +1510,36 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn draw_first_frame(&self, _scene: &Scene) -> bool {
         false
     }
+    fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
+        crate::fast::composition::draw_uncomposed(self, scene)
+    }
+    fn enable_window_composition(&self) -> Result<()> {
+        crate::fast::composition::unsupported("window composition")
+    }
+    fn create_native_surface(
+        &self,
+    ) -> Result<Rc<dyn crate::fast::composition::PlatformSurfaceAttachment>> {
+        crate::fast::composition::unsupported("native surface portals")
+    }
+    fn set_composition_order(
+        &self,
+        _fast_surfaces: &[crate::fast::composition::PlatformCompositionSurface],
+    ) -> Result<()> {
+        crate::fast::composition::unsupported("surface ordering")
+    }
+    fn popup_host(&self) -> Option<&dyn crate::fast::beyond_window::PlatformPopupHost> {
+        None
+    }
     fn schedule_frame(&self) {}
     #[allow(missing_docs)]
     fn draw_with_next_commit(&self) {
         self.schedule_frame();
     }
     fn awaits_presentation(&self) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn presented_stale_format(&self) -> bool {
         false
     }
     #[allow(missing_docs)]
@@ -1575,6 +1611,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         Decorations::Server
     }
     fn set_app_id(&mut self, _app_id: &str) {}
+    fn set_icon(&mut self, _icon: Option<Arc<image::RgbaImage>>) -> bool {
+        false
+    }
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1651,6 +1690,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_float_image(&self, _scene: &Scene, _scale: f32) -> Result<image::Rgba32FImage> {
         anyhow::bail!("render_to_float_image not implemented for this platform")
     }
+
+    #[allow(missing_docs)]
+    fn set_deep_color(&self, _deep_color: bool) {}
 }
 
 /// A renderer for headless windows that can produce real rendered output.

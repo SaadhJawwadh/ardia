@@ -10,6 +10,7 @@ use gpui::{AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled, d
 
 use crate::msg::{FindMsg, MenuTarget, Msg};
 use crate::popovers::site_controls::reader_rows;
+use crate::primitives::a11y::Accessible;
 use crate::primitives::appear::OriginX;
 use crate::primitives::controls::{
     PillButton, StepperButton, TextButton, TextLook, Toggle, glass_panel, tooltip,
@@ -251,17 +252,39 @@ pub fn zoom_stepper(c: &Chrome, tab: &Tab, percent: bool) -> AnyElement {
             this.child(
                 div()
                     .id("site-zoom-reset")
+                    .a11y_button(format!(
+                        "Reset Zoom to {}%",
+                        c.state.settings.page_zoom_percent()
+                    ))
+                    .aria_value(model::zoom_percent(tab.zoom))
                     .debug_selector(|| "site-zoom-reset".into())
                     .w(px(44.))
+                    .h(px(20.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_center()
                     .text_size(px(type_size::small()))
-                    .text_color(if (tab.zoom - 1.0).abs() < f64::EPSILON {
+                    .font_features(crate::primitives::fade_label::tabular_digits())
+                    .text_color(if (tab.zoom - c.state.settings.page_zoom()).abs() < 0.001 {
                         p.text_secondary
                     } else {
                         p.text
                     })
+                    .hover({
+                        let fill = p.toolbar_hover;
+                        move |s| s.bg(fill)
+                    })
+                    .active({
+                        let fill = p.toolbar_pressed;
+                        move |s| s.bg(fill)
+                    })
                     .cursor_pointer()
-                    .tooltip(tooltip("Reset to 100%".into(), p))
+                    .tooltip(tooltip(
+                        format!("Reset to {}%", c.state.settings.page_zoom_percent()).into(),
+                        p,
+                    ))
                     .on_click(step(0))
                     .child(model::zoom_percent(tab.zoom)),
             )
@@ -697,6 +720,24 @@ pub fn site_controls_panel(
                 Some(engine_menu(c, &tab.id)),
             ));
         }
+        let auto_pip =
+            model::SiteAutoPip::of(settings.auto_picture_in_picture, data.settings.as_ref());
+        if !webkit_page
+            && !tab.profile_id.is_incognito()
+            && model::SiteAutoPip::offered_by(data.settings.as_ref())
+            && (video || auto_pip.site_off)
+        {
+            let current = auto_pip.current();
+            body.push(setting_row(
+                c,
+                "site-auto-pip",
+                "pip.fill",
+                "Automatic Picture in Picture",
+                current.label(),
+                current == model::AutoPip::On,
+                Some(site_menu_click(c, SiteMenu::AutoPip(tab.id.clone()))),
+            ));
+        }
         for permission in
             model::site_permissions_for(webkit_page).filter(|p| featured.contains(&p.kind))
         {
@@ -937,6 +978,17 @@ fn engine_menu(c: &Chrome, tab: &TabId) -> Click {
                 MenuTarget::Site(SiteMenu::Engine(tab.clone())),
                 event.position(),
             ))),
+            window,
+            cx,
+        )
+    })
+}
+
+fn site_menu_click(c: &Chrome, menu: SiteMenu) -> Click {
+    let emit = c.emit.clone();
+    Rc::new(move |event, window, cx| {
+        emit.send(
+            Msg::Menu(Some((MenuTarget::Site(menu.clone()), event.position()))),
             window,
             cx,
         )

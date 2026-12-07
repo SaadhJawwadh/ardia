@@ -21,6 +21,7 @@
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/profiles/profile.h"
 #include "content/public/browser/devtools_agent_host.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/gfx/geometry/size.h"
@@ -34,7 +35,12 @@ constexpr size_t kMaxSessionsPerOwner = 8;
 constexpr size_t kMaxSocketEventBytes = 900 * 1024;
 constexpr size_t kMaxInspectEventBytes = 16 * 1024 * 1024;
 constexpr int kMaxTimeoutMs = 120000;
-constexpr size_t kMaxSocketScreenshotBytes = 960 * 1024;
+constexpr size_t kMaxSocketScreenshotBytes = kMaxSocketEventBytes - 1024;
+constexpr char kReplyTooLarge[] = "reply_too_large";
+constexpr char kLocalFileTab[] =
+    "this tab shows a file on this computer, which this session can't read";
+constexpr char kPrivilegedPageTab[] =
+    "DevTools can't open on a browser or internal Ardia page";
 
 constexpr std::array<std::string_view, 18> kInspectionMethods = {
     "Tracing.start",
@@ -113,12 +119,14 @@ class CliSession : public content::WebContentsObserver {
   CliSession(int id,
              std::string owner,
              bool full,
+             bool allow_file_pages,
              content::WebContents* contents,
              std::unique_ptr<CdpSession> cdp)
       : content::WebContentsObserver(contents),
         id_(id),
         owner_(std::move(owner)),
         full_(full),
+        allow_file_pages_(allow_file_pages),
         cdp_(std::move(cdp)) {
     cdp_->SetEventSink(base::BindRepeating(&CliSession::Event,
                                            weak_factory_.GetWeakPtr()));
@@ -154,11 +162,10 @@ class CliSession : public content::WebContentsObserver {
             std::optional<base::TimeDelta> timeout,
             Reply out) {
     ++CliCounts().session_commands;
-    content::WebContents* contents = web_contents();
-    if (std::optional<std::string> refused = CliTabRefusal(contents)) {
-      out.Error(*refused);
-      return PolicyChanged();
+    if (RefusedTarget(out)) {
+      return;
     }
+    content::WebContents* contents = web_contents();
     if (method == "Page.captureScreenshot" && CliAnyFrameRefused(contents)) {
       return out.Error("a frame in this tab can't be captured");
     }
@@ -186,7 +193,49 @@ class CliSession : public content::WebContentsObserver {
         FROM_HERE, base::BindOnce(&EndSession, id_, std::string("tab-closed")));
   }
 
+  void ReadyToCommitNavigation(
+      content::NavigationHandle* navigation) override {
+    if (!allow_file_pages_ && navigation->GetURL().SchemeIsFile()) {
+      ReachedLocalFile();
+    } else if (!allow_file_pages_ &&
+               CliPluginRefusedUrl(navigation->GetURL())) {
+      ReachedPrivilegedUrl();
+    }
+  }
+
+  void DidFinishNavigation(content::NavigationHandle* navigation) override {
+    if (!allow_file_pages_ && navigation->HasCommitted() &&
+        navigation->GetURL().SchemeIsFile()) {
+      ReachedLocalFile();
+    } else if (!allow_file_pages_ && navigation->HasCommitted() &&
+               CliPluginRefusedUrl(navigation->GetURL())) {
+      ReachedPrivilegedUrl();
+    }
+  }
+
  private:
+  void ReachedLocalFile() {
+    if (reached_local_file_) {
+      return;
+    }
+    reached_local_file_ = true;
+    ++CliCounts().refused;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&EndSession, id_, std::string("local-file")));
+  }
+
+  void ReachedPrivilegedUrl() {
+    if (reached_privileged_url_) {
+      return;
+    }
+    reached_privileged_url_ = true;
+    ++CliCounts().refused;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&EndSession, id_, std::string("privileged-page")));
+  }
+
   void Forward(const std::string& method,
                base::DictValue params,
                const std::string& child,
@@ -199,25 +248,56 @@ class CliSession : public content::WebContentsObserver {
                child, timeout);
   }
 
+  static void RefuseTooLarge(Reply out, const std::string& message) {
+    out.Send(base::DictValue()
+                 .Set("refused", kReplyTooLarge)
+                 .Set("message", message));
+  }
+
+  bool RefusedTarget(Reply& out) {
+    content::WebContents* contents = web_contents();
+    if (!contents) {
+      out.Error("the session ended");
+      return true;
+    }
+    if (std::optional<std::string> refused = CliTabRefusal(contents)) {
+      out.Error(*refused);
+      PolicyChanged();
+      return true;
+    }
+    if (reached_local_file_ ||
+        (!allow_file_pages_ && CliShowsLocalFile(contents))) {
+      out.Error(kLocalFileTab);
+      ReachedLocalFile();
+      return true;
+    }
+    if (reached_privileged_url_ ||
+        (!allow_file_pages_ && CliShowsPluginRefusedUrl(contents))) {
+      out.Error(kPrivilegedPageTab);
+      ReachedPrivilegedUrl();
+      return true;
+    }
+    return false;
+  }
+
   static void Replied(base::WeakPtr<CliSession> self,
                       bool screenshot,
                       Reply out,
                       CdpResult result) {
+    if (!self) {
+      return out.Error("the session ended");
+    }
+    if (self->RefusedTarget(out)) {
+      return;
+    }
     if (!result.has_value()) {
+      if (CdpReplyOverCap(result.error())) {
+        return RefuseTooLarge(std::move(out), result.error());
+      }
       return out.Error(result.error());
     }
-    if (screenshot) {
-      content::WebContents* contents = self ? self->web_contents() : nullptr;
-      if (!contents) {
-        return out.Error("the session ended");
-      }
-      if (std::optional<std::string> refused = CliTabRefusal(contents)) {
-        out.Error(*refused);
-        return self->PolicyChanged();
-      }
-      if (CliAnyFrameRefused(contents)) {
-        return out.Error("a frame in this tab can't be captured");
-      }
+    if (screenshot && CliAnyFrameRefused(self->web_contents())) {
+      return out.Error("a frame in this tab can't be captured");
     }
     out.Send(base::DictValue().Set("result", std::move(result.value())));
   }
@@ -228,7 +308,16 @@ class CliSession : public content::WebContentsObserver {
                 std::optional<base::TimeDelta> timeout,
                 Reply out,
                 base::expected<base::DictValue, std::string> shot) {
+    if (RefusedTarget(out)) {
+      return;
+    }
+    if (CliAnyFrameRefused(web_contents())) {
+      return out.Error("a frame in this tab can't be captured");
+    }
     if (!shot.has_value() && shot.error() == kScreenshotTooBig) {
+      return RefuseTooLarge(std::move(out), shot.error());
+    }
+    if (!shot.has_value() && ScreenshotFailureIsFinal(shot.error())) {
       return out.Error(shot.error());
     }
     if (shot.has_value()) {
@@ -241,20 +330,17 @@ class CliSession : public content::WebContentsObserver {
         return;
       }
     }
-    if (std::optional<std::string> refused = CliTabRefusal(web_contents())) {
-      out.Error(*refused);
-      return PolicyChanged();
-    }
-    if (CliAnyFrameRefused(web_contents())) {
-      return out.Error("a frame in this tab can't be captured");
-    }
     Forward(method, std::move(params), child, timeout, std::move(out));
   }
 
   void Event(const std::string& method,
              base::DictValue params,
              const std::string& child,
-             size_t bytes) {
+             size_t bytes,
+             bool cut) {
+    if (reached_local_file_ || reached_privileged_url_) {
+      return;
+    }
     ++CliCounts().session_events;
     base::DictValue payload;
     payload.Set("session", id_);
@@ -266,7 +352,7 @@ class CliSession : public content::WebContentsObserver {
       CliCounts().session_events_cut += dropped;
       payload.Set("dropped", static_cast<double>(dropped));
     }
-    if (bytes > (full_ ? kMaxSocketEventBytes : kMaxInspectEventBytes)) {
+    if (cut || bytes > (full_ ? kMaxSocketEventBytes : kMaxInspectEventBytes)) {
       ++CliCounts().session_events_cut;
       payload.Set("cut", true);
       payload.Set("bytes", static_cast<double>(bytes));
@@ -279,6 +365,9 @@ class CliSession : public content::WebContentsObserver {
   int id_;
   std::string owner_;
   bool full_;
+  bool allow_file_pages_;
+  bool reached_local_file_ = false;
+  bool reached_privileged_url_ = false;
   std::unique_ptr<CdpSession> cdp_;
   base::ScopedClosureRunner drawing_;
   std::unique_ptr<CliPolicyWatch> policy_;
@@ -356,9 +445,20 @@ AC_ARGS_CALL(ac_cli_devtools_open) {
     return out.Error("scope must be full or inspect");
   }
   const bool full = scope == "full";
+  const bool allow_file_pages =
+      call.args().FindBool("localFiles").value_or(true);
+  const bool local_files = full && allow_file_pages;
   if (std::optional<std::string> refused = ardia::CliTabRefusal(contents)) {
     ++ardia::CliCounts().sessions_refused;
     return out.Error(*refused);
+  }
+  if (!allow_file_pages && ardia::CliShowsLocalFile(contents)) {
+    ++ardia::CliCounts().sessions_refused;
+    return out.Error(ardia::kLocalFileTab);
+  }
+  if (!allow_file_pages && ardia::CliShowsPluginRefusedUrl(contents)) {
+    ++ardia::CliCounts().sessions_refused;
+    return out.Error(ardia::kPrivilegedPageTab);
   }
   size_t owned = 0;
   for (const auto& [id, session] : ardia::Sessions()) {
@@ -374,7 +474,8 @@ AC_ARGS_CALL(ac_cli_devtools_open) {
   std::string error;
   std::unique_ptr<ardia::CdpSession> cdp = ardia::CdpSession::Attach(
       contents,
-      ardia::CdpAccess{.local_files = full,
+      ardia::CdpAccess{.local_files = local_files,
+                       .allow_file_pages = allow_file_pages,
                        .max_event_bytes = full ? ardia::kMaxSocketEventBytes
                                                : ardia::kMaxInspectEventBytes,
                        .max_reply_bytes = full ? ardia::kMaxSocketEventBytes
@@ -387,7 +488,8 @@ AC_ARGS_CALL(ac_cli_devtools_open) {
   static int last = 0;
   const int id = ++last;
   ardia::Sessions().emplace(
-      id, std::make_unique<ardia::CliSession>(id, owner, full, contents,
+      id, std::make_unique<ardia::CliSession>(id, owner, full,
+                                              allow_file_pages, contents,
                                               std::move(cdp)));
   ++ardia::CliCounts().sessions_opened;
   out.Send(base::DictValue()
@@ -395,7 +497,10 @@ AC_ARGS_CALL(ac_cli_devtools_open) {
                .Set("targetId",
                     content::DevToolsAgentHost::GetOrCreateFor(contents)
                         ->GetId())
-               .Set("scope", scope));
+               .Set("scope", scope)
+               .Set("localFiles", local_files)
+               .Set("visibleUrl", contents->GetVisibleURL().spec())
+               .Set("committedUrl", contents->GetLastCommittedURL().spec()));
 }
 
 AC_ARGS_CALL(ac_cli_devtools_send) {

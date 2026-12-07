@@ -150,6 +150,28 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         finish: impl FnOnce(EngineResult<Value>) -> EngineResult<R> + Send + 'static,
     ) -> Reply<R> {
         let prepared = self.on_owner().and_then(|_| self.require_ops()).and(target);
+        self.send_later(verb, prepared, finish)
+    }
+
+    fn later_on_any_engine<R: Send + 'static>(
+        &self,
+        verb: &str,
+        target: Target,
+        decode: impl FnOnce(Value) -> EngineResult<R> + Send + 'static,
+    ) -> Reply<R> {
+        let prepared = self
+            .on_owner()
+            .and_then(|_| self.require_host("run that engine operation"))
+            .and(target);
+        self.send_later(verb, prepared, |answer| answer.and_then(decode))
+    }
+
+    fn send_later<R: Send + 'static>(
+        &self,
+        verb: &str,
+        prepared: Target,
+        finish: impl FnOnce(EngineResult<Value>) -> EngineResult<R> + Send + 'static,
+    ) -> Reply<R> {
         let (payload, window) = match prepared {
             Ok(target) => target,
             Err(error) => return Reply::err(error),
@@ -318,14 +340,19 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         &self,
         profile: EngineProfileId,
         path: &str,
-    ) -> EngineResult<Option<String>> {
+    ) -> Reply<Option<String>> {
         let mut payload = op("loadComponentExtension");
         payload["path"] = json!(path);
-        let answer = self.now("profile.op", self.profile_target(profile, payload))?;
-        if answer.is_null() {
-            return Ok(None);
-        }
-        field("loadComponentExtension", &answer, "id")
+        self.later_on_any_engine(
+            "profile.op",
+            self.profile_target(profile, payload),
+            |answer| {
+                if answer.is_null() {
+                    return Ok(None);
+                }
+                field("loadComponentExtension", &answer, "id")
+            },
+        )
     }
 
     pub(super) fn sleep_idle_profile_op(
@@ -813,6 +840,14 @@ impl<T: DesktopTransport> DesktopEngine<T> {
         }
         let handle = {
             let mut state = self.shared.state.lock();
+            for tab in state
+                .tabs
+                .values_mut()
+                .filter(|tab| tab.window == Some(window))
+            {
+                tab.app_places = false;
+                tab.invalidate_slot_shown();
+            }
             match state.windows.get_mut(&window) {
                 Some(entry) if entry.attached => {
                     entry.attached = false;
@@ -839,6 +874,17 @@ mod tests {
         sink: Mutex<Option<Sink>>,
         close_also: Mutex<Option<String>>,
         stopped: std::sync::atomic::AtomicBool,
+        answers_later: Mutex<Vec<String>>,
+        held: Mutex<Vec<(Done, Value)>>,
+    }
+
+    impl Host {
+        fn answer_held(&self) {
+            let held = std::mem::take(&mut *self.held.lock());
+            for (done, answer) in held {
+                done(Ok(answer));
+            }
+        }
     }
 
     struct Fake(Arc<Host>);
@@ -884,6 +930,15 @@ mod tests {
                     "tab.create" => json!({ "tab": 7 }),
                     _ => json!({ "ok": true }),
                 });
+            if self
+                .0
+                .answers_later
+                .lock()
+                .contains(&format!("{verb} {op}"))
+            {
+                self.0.held.lock().push((done, answer));
+                return;
+            }
             match answer.get("error").and_then(Value::as_str) {
                 Some(message) => done(Err(host_reply_error(EngineError::Service {
                     service: verb.into(),
@@ -1025,6 +1080,71 @@ mod tests {
         assert!(s.engine.ask_before_leaving(s.tab).block().unwrap());
         assert_eq!(s.engine.profile_info(s.profile).unwrap().name, "Work");
         assert!(s.host.calls.lock().is_empty(), "nothing went to the host");
+    }
+
+    #[test]
+    fn a_v1_engine_is_asked_to_load_the_bundled_content_blocker() {
+        let s = setup(false);
+        answer(
+            &s.host,
+            "profile.op loadComponentExtension",
+            json!({ "id": "fajbdaomknpkicfjcpipdmcpoamdmilh" }),
+        );
+        let path = r"C:\Program Files\Ardia\Resources\Extensions\ublock";
+        assert_eq!(
+            s.engine
+                .load_component_extension(s.profile, path)
+                .block()
+                .unwrap()
+                .as_deref(),
+            Some("fajbdaomknpkicfjcpipdmcpoamdmilh")
+        );
+        assert_eq!(
+            last(&s.host),
+            (
+                "profile.op".into(),
+                json!({ "op": "loadComponentExtension", "path": path, "profile": "Work" }),
+                0
+            )
+        );
+        answer(
+            &s.host,
+            "profile.op loadComponentExtension",
+            json!({ "error": "unknown verb" }),
+        );
+        assert!(
+            s.engine
+                .load_component_extension(s.profile, path)
+                .block()
+                .is_err(),
+            "an engine that predates the op says so instead of loading nothing quietly"
+        );
+    }
+
+    #[test]
+    fn a_cold_profile_answers_the_component_load_once_it_has_loaded() {
+        let s = setup(false);
+        answer(
+            &s.host,
+            "profile.op loadComponentExtension",
+            json!({ "id": "fajbdaomknpkicfjcpipdmcpoamdmilh" }),
+        );
+        s.host
+            .answers_later
+            .lock()
+            .push("profile.op loadComponentExtension".into());
+        let path = r"C:\Ardia\Resources\Extensions\ublock";
+        let mut reply = s.engine.load_component_extension(s.profile, path);
+        assert!(
+            reply.try_take().is_none(),
+            "the profile is still loading, so there is no answer yet"
+        );
+        s.host.answer_held();
+        assert_eq!(
+            reply.block().unwrap().as_deref(),
+            Some("fajbdaomknpkicfjcpipdmcpoamdmilh"),
+            "the answer that comes after the call returned still reaches the app"
+        );
     }
 
     #[test]

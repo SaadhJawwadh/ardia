@@ -36,10 +36,10 @@ pub const SUBTITLE: &str = "Pick the theme color and layout that feel right for 
 pub const LAYOUTS: &str = "Choose how you would like to view your tabs:";
 pub const SIDE: &str = "Sidebar on the";
 
-#[derive(Default)]
 struct PersonalizeUi {
     open: bool,
     selected: usize,
+    focus: gpui::FocusHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +414,12 @@ fn theme_editor(
     let host = std::sync::Arc::clone(&corner.host);
     ThemeEditor {
         id: SharedString::from(format!("personalize-theme:{}", corner.window.as_str())),
+        subject: SharedString::from(
+            corner
+                .profile
+                .as_ref()
+                .map_or_else(String::new, |id| id.as_str().to_owned()),
+        ),
         theme,
         start: Some(original),
         selected,
@@ -508,6 +514,7 @@ fn panel(
     corner: &PersonalizeCorner,
     selected: usize,
     ui: gpui::Entity<PersonalizeUi>,
+    focus: gpui::FocusHandle,
     close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let p = &corner.p;
@@ -537,7 +544,13 @@ fn panel(
         .border_color(p.popover_border)
         .shadow(vec![shadow(gpui::black().opacity(0.3), 10., 24.)])
         .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .track_focus(&focus)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if !window.default_prevented() && focus.contains_focused(window, cx) {
+                window.focus(&focus, cx);
+            }
+            cx.stop_propagation();
+        })
         .p(px(PANEL_PAD))
         .flex()
         .flex_col()
@@ -681,10 +694,15 @@ impl RenderOnce for PersonalizeCorner {
                 self.window.as_str()
             ))),
             cx,
-            |_, _| PersonalizeUi::default(),
+            |_, cx| PersonalizeUi {
+                open: false,
+                selected: 0,
+                focus: cx.focus_handle(),
+            },
         );
         let open = state.read(cx).open;
         let selected = state.read(cx).selected;
+        let panel_focus = state.read(cx).focus.clone();
         let editor_ui = state.clone();
         let p = self.p;
         let toggle = state.clone();
@@ -697,12 +715,18 @@ impl RenderOnce for PersonalizeCorner {
             .inset_0()
             .when(open, |this| {
                 this.child(
-                    gpui::deferred(panel(&self, selected, editor_ui, move |_, cx| {
-                        close.update(cx, |open, cx| {
-                            open.open = false;
-                            cx.notify();
-                        })
-                    }))
+                    gpui::deferred(panel(
+                        &self,
+                        selected,
+                        editor_ui,
+                        panel_focus,
+                        move |_, cx| {
+                            close.update(cx, |open, cx| {
+                                open.open = false;
+                                cx.notify();
+                            })
+                        },
+                    ))
                     .with_priority(PANEL_PRIORITY),
                 )
             })
