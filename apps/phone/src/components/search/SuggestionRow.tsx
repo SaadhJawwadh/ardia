@@ -47,14 +47,13 @@ export const SuggestionRow = memo(function SuggestionRow({ row, typed, roles, in
   const design = useDesign();
   const material = design === "material";
   const ripple = useMaterialRipple();
-  const twoLine = row.kind !== "query\" || Boolean(row.detail);
+  const twoLine = row.kind !== "query" || Boolean(row.detail);
   const panel = design === "redesigned";
   const lastRowCorners = bottomRadius === undefined ? null : { borderBottomLeftRadius: bottomRadius, borderBottomRightRadius: bottomRadius };
   const rowStyle = material ? [styles.materialRow, twoLine ? styles.materialRowTwoLine : null] : [panel ? styles.panelRow : styles.row, lastRowCorners];
   const content = panel ? <PanelRowContent row={row} typed={typed} roles={roles} /> : <RowContent row={row} typed={typed} roles={roles} interactive={interactive} onRefine={onRefine} />;
   const menuActions = menu.map((item, index) => ({ name: `${MENU_ACTION}${index}`, label: item.label, run: item.run }));
-  if (!interactive) {
-    const actions = [
+  if (!interactive) {\n    const actions = [
       { name: "activate", run: () => onActivate(row) },
       ...(row.kind === "query" ? [{ name: "refine", label: `Refine ${row.title}`, run: () => onRefine(row) }] : []),
       ...menuActions,
@@ -183,7 +182,8 @@ function PanelRowContent({ row, typed, roles }: { row: TrayRow; typed: string; r
           </Text>
         ) : null}
       </View>
-      {fromMac ? (\n        <View testID="panelRowFromMac" accessible accessibilityLabel={fromMac} style={styles.panelTrailing}>
+      {fromMac ? (
+        <View testID="panelRowFromMac" accessible accessibilityLabel={fromMac} style={styles.panelTrailing}>
           <Symbol name="laptop" size={searchPanel.trailingGlyph} color={roles.rowIcon} />
         </View>
       ) : null}
