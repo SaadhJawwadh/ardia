@@ -124,6 +124,7 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
           {({ onLongPress, screenReaderActions: addressActions }) => (
             <Pressable
               testID="materialAddressField"
+              longPressLabel={onLongPress ? "Link Options" : "Page Menu"}
               accessibilityRole="button"
               accessibilityLabel="Address"
               accessibilityValue={{ text: spokenAddress(address) }}
@@ -160,7 +161,8 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
               testID="materialBarPlus"
               icon="plus"
               label={tab.isPrivate ? actionWords.newIncognitoTab : actionWords.newTab}
-              hint="Touch and hold for more options."
+              hint={onLongPress ? "Touch and hold for more options." : undefined}
+              longPressLabel={onLongPress ? "More Options" : undefined}
               scheme={scheme}
               onPress={onPlus}
               onLongPress={onLongPress ? () => onLongPress() : undefined}
@@ -267,6 +269,7 @@ function OverviewControls({ scheme, search, incognito, privateCount = 0, onClose
             icon="plus"
             label={fabLabel}
             hint={menusShown ? "Touch and hold for more options." : undefined}
+            longPressLabel={menusShown && onLongPress ? "More Options" : undefined}
             scheme={scheme}
             onPressIn={haptics.barPress}
             onPress={newTab}

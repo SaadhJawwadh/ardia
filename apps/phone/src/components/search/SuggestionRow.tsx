@@ -47,7 +47,7 @@ export const SuggestionRow = memo(function SuggestionRow({ row, typed, roles, in
   const design = useDesign();
   const material = design === "material";
   const ripple = useMaterialRipple();
-  const twoLine = row.kind !== "query" || Boolean(row.detail);
+  const twoLine = row.kind !== "query\" || Boolean(row.detail);
   const panel = design === "redesigned";
   const lastRowCorners = bottomRadius === undefined ? null : { borderBottomLeftRadius: bottomRadius, borderBottomRightRadius: bottomRadius };
   const rowStyle = material ? [styles.materialRow, twoLine ? styles.materialRowTwoLine : null] : [panel ? styles.panelRow : styles.row, lastRowCorners];
@@ -183,8 +183,7 @@ function PanelRowContent({ row, typed, roles }: { row: TrayRow; typed: string; r
           </Text>
         ) : null}
       </View>
-      {fromMac ? (
-        <View testID="panelRowFromMac" accessible={true} accessibilityLabel={fromMac} style={styles.panelTrailing}>
+      {fromMac ? (\n        <View testID="panelRowFromMac" accessible accessibilityLabel={fromMac} style={styles.panelTrailing}>
           <Symbol name="laptop" size={searchPanel.trailingGlyph} color={roles.rowIcon} />
         </View>
       ) : null}
