@@ -53,7 +53,8 @@ export const SuggestionRow = memo(function SuggestionRow({ row, typed, roles, in
   const rowStyle = material ? [styles.materialRow, twoLine ? styles.materialRowTwoLine : null] : [panel ? styles.panelRow : styles.row, lastRowCorners];
   const content = panel ? <PanelRowContent row={row} typed={typed} roles={roles} /> : <RowContent row={row} typed={typed} roles={roles} interactive={interactive} onRefine={onRefine} />;
   const menuActions = menu.map((item, index) => ({ name: `${MENU_ACTION}${index}`, label: item.label, run: item.run }));
-  if (!interactive) {\n    const actions = [
+  if (!interactive) {
+    const actions = [
       { name: "activate", run: () => onActivate(row) },
       ...(row.kind === "query" ? [{ name: "refine", label: `Refine ${row.title}`, run: () => onRefine(row) }] : []),
       ...menuActions,
