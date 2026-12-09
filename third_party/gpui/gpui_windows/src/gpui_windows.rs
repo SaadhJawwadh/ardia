@@ -12,6 +12,7 @@ mod dispatcher;
 mod display;
 mod events;
 mod fast;
+mod foreign_window_shade;
 mod keyboard;
 mod native_views;
 mod platform;
@@ -20,6 +21,8 @@ mod system_settings;
 mod util;
 mod vsync;
 mod window;
+mod window_frame;
+mod window_icon;
 mod wrapper;
 
 pub(crate) use clipboard::*;

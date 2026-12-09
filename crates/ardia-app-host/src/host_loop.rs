@@ -63,6 +63,13 @@ pub(crate) fn parse_notice(json: &str) -> Option<NativeViewNotice> {
     match value.get("event")?.as_str()? {
         "focused" => Some(NativeViewNotice::Focused(page)),
         "gone" => Some(NativeViewNotice::Gone(page)),
+        "committed" => value
+            .get("seq")?
+            .as_str()?
+            .parse::<u64>()
+            .ok()
+            .filter(|seq| *seq != 0)
+            .map(|seq| NativeViewNotice::Committed(page, seq)),
         _ => None,
     }
 }
@@ -116,9 +123,10 @@ unsafe extern "C" fn native_notice(_context: *mut c_void, json: *const c_char) {
     }
 }
 
-pub(crate) fn place_args(view: u64, placement: &NativeViewFrame) -> String {
+pub(crate) fn place_args(view: u64, placement: &NativeViewFrame, seq: u64) -> String {
     json!({
         "view": view.to_string(),
+        "seq": seq.to_string(),
         "x": placement.frame.origin.x,
         "y": placement.frame.origin.y,
         "width": placement.frame.size.width,
@@ -479,13 +487,13 @@ impl HostLoop for TableLoop {
         self.call_host("keyboard.claim", &args.to_string(), 0, ignore_reply);
     }
 
-    fn place_native_view(&self, window: u64, view: u64, placement: NativeViewFrame) {
+    fn place_native_view(&self, window: u64, view: u64, placement: NativeViewFrame, seq: u64) {
         if window == 0 || view == 0 || self.wayland_display.is_none() {
             return;
         }
         self.call_host(
             "page.place",
-            &place_args(view, &placement),
+            &place_args(view, &placement, seq),
             window,
             ignore_reply,
         );
@@ -548,7 +556,14 @@ mod tests {
             parse_notice(r#"{"page":"9","event":"gone"}"#),
             Some(NativeViewNotice::Gone(9))
         );
+        assert_eq!(
+            parse_notice(r#"{"page":"9","event":"committed","seq":"41"}"#),
+            Some(NativeViewNotice::Committed(9, 41))
+        );
         for odd in [
+            r#"{"page":"9","event":"committed"}"#,
+            r#"{"page":"9","event":"committed","seq":"0"}"#,
+            r#"{"page":"9","event":"committed","seq":41}"#,
             r#"{"page":"0","event":"gone"}"#,
             r#"{"page":"x","event":"gone"}"#,
             r#"{"page":"9","event":"moved"}"#,
@@ -579,8 +594,9 @@ mod tests {
             },
             scale: 1.5,
         };
-        let args: Value = serde_json::from_str(&place_args(77, &placement)).unwrap();
+        let args: Value = serde_json::from_str(&place_args(77, &placement, 12)).unwrap();
         assert_eq!(args["view"], "77");
+        assert_eq!(args["seq"], "12");
         assert_eq!(
             [&args["x"], &args["y"], &args["width"], &args["height"]],
             [&json!(10), &json!(20), &json!(800), &json!(600)]

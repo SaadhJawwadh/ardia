@@ -17,15 +17,15 @@ pub const DOCK_SLIDE_MS: u64 = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockMove {
     Jump,
-    ArcHide,
+    ArcDock,
     Slide,
 }
 
 pub fn dock_move(open: bool, animated: bool, arc: bool, peek_out: bool) -> DockMove {
     if !animated || (arc && open && peek_out) {
         DockMove::Jump
-    } else if arc && !open {
-        DockMove::ArcHide
+    } else if arc {
+        DockMove::ArcDock
     } else {
         DockMove::Slide
     }
@@ -114,12 +114,6 @@ impl Motion {
     pub fn snap(&mut self, value: f32) {
         *self = Motion::rest(value);
     }
-
-    pub fn hold(&mut self, now: Instant) {
-        if self.running(now) {
-            self.start = Some(now);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -155,21 +149,6 @@ mod tests {
     }
 
     #[test]
-    fn a_held_motion_waits_where_it_started_and_then_runs_its_whole_course() {
-        let start = Instant::now();
-        let mut peek = Motion::rest(0.0);
-        peek.go(1.0, Duration::from_millis(150), Curve::EaseOut, start);
-        let held_until = start + Duration::from_millis(90);
-        peek.hold(held_until);
-        assert_eq!(peek.value(held_until), 0.0);
-        assert!(peek.running(held_until + Duration::from_millis(149)));
-        assert_eq!(peek.value(held_until + Duration::from_millis(150)), 1.0);
-        let mut resting = Motion::rest(1.0);
-        resting.hold(held_until);
-        assert_eq!(resting, Motion::rest(1.0));
-    }
-
-    #[test]
     fn quad_curves_match_react_natives_easings() {
         assert_eq!(Curve::EaseInQuad.apply(0.5), 0.25);
         assert_eq!(Curve::EaseInOutQuad.apply(0.25), 0.125);
@@ -178,12 +157,13 @@ mod tests {
     }
 
     #[test]
-    fn the_dock_jumps_hides_or_slides_like_the_old_sidebar() {
+    fn arc_uses_the_same_move_in_both_directions_and_jumps_from_a_peek() {
         assert_eq!(dock_move(true, false, false, false), DockMove::Jump);
         assert_eq!(dock_move(true, true, true, true), DockMove::Jump);
-        assert_eq!(dock_move(false, true, true, false), DockMove::ArcHide);
+        assert_eq!(dock_move(false, true, true, false), DockMove::ArcDock);
         assert_eq!(dock_move(false, true, false, false), DockMove::Slide);
-        assert_eq!(dock_move(true, true, true, false), DockMove::Slide);
+        assert_eq!(dock_move(true, true, true, false), DockMove::ArcDock);
+        assert_eq!(dock_move(true, true, false, false), DockMove::Slide);
         assert!((Curve::DockSlide.apply(0.5) - 0.5).abs() < 1e-4);
         assert!(Curve::DockSlide.apply(0.25) < 0.25);
     }

@@ -115,14 +115,16 @@ impl Stage {
 }
 
 impl OnboardingWindowView {
-    pub(crate) fn mock_inputs_settings(&self) -> ardia_state::settings::Settings {
-        let fcx = self.context();
+    fn mock_inputs_settings_in(
+        &self,
+        fcx: &super::flow::Context,
+    ) -> ardia_state::settings::Settings {
         let mut settings = (*self.state.settings).clone();
-        let _ = settings.set("tabLayout", &self.flow.resolve("tabLayout", &fcx));
+        let _ = settings.set("tabLayout", &self.flow.resolve("tabLayout", fcx));
         for step in super::flow::Step::ALL {
             for question in super::flow::all_questions(step) {
                 for key in question.keys {
-                    let value = self.flow.resolve(key, &fcx);
+                    let value = self.flow.resolve(key, fcx);
                     if !value.is_null() || *key == "cleanUpInactiveTabsAfterMinutes" {
                         let _ = settings.set(key, &value);
                     }
@@ -135,6 +137,7 @@ impl OnboardingWindowView {
     fn overlay_body(
         &mut self,
         overlay: Overlay,
+        flow_cx: &super::flow::Context,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -143,7 +146,7 @@ impl OnboardingWindowView {
             Overlay::SetupBrings | Overlay::SetupApplied => self
                 .setup_code_preview()
                 .unwrap_or_else(|| div().into_any_element()),
-            Overlay::Style => self.style_preview(window),
+            Overlay::Style => self.style_preview(flow_cx, window),
             Overlay::Crash => self.anon_card(window),
             Overlay::Pins => self.pinned_preview(),
             Overlay::Default => self.system_preview(),
@@ -154,12 +157,13 @@ impl OnboardingWindowView {
 
     pub(crate) fn preview_stage(
         &mut self,
+        flow_cx: &super::flow::Context,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = Instant::now();
         let ink = self.ink();
-        let current = self.active_question();
+        let current = self.flow.current(flow_cx);
         let overlay = match (current, &self.setup_code) {
             (Some(QuestionId::Source), Some(super::setup_screen::SetupCode::Entering { .. })) => {
                 Some(Overlay::SetupBrings)
@@ -170,57 +174,67 @@ impl OnboardingWindowView {
             _ => Overlay::of(current),
         };
         let mut running = self.stage.aim(overlay, now);
-        let size = window.viewport_size();
-        let stage_w =
-            (f32::from(size.width) / crate::scale::current() - parts::COLUMN - PANE_MARGIN)
-                .max(0.0);
-        let stage_h =
-            (f32::from(size.height) / crate::scale::current() - PANE_MARGIN * 2.0).max(0.0);
-        let room_w = stage_w - PANE_PAD * 2.0;
-        let room_h = stage_h - PANE_PAD * 2.0;
-        let width = MOCK_MAX_WIDTH
-            .min(room_w)
-            .min(room_h * MOCK_ASPECT)
-            .max(0.0);
-        let covered = overlay.is_some();
-        let settings = self.mock_inputs_settings();
-        let group = format!("{}.{}", self.flow.step.key(), self.flow.sub);
-        let want = if covered {
-            None
-        } else {
-            self.mock_focus.current()
-        };
-        let (shown, scene, waiting) = self.director.update(
-            want,
-            &settings,
-            &group,
-            parts::SECTION_SCROLL_MS as u64,
-            now,
-        );
-        running |= waiting;
-        let profile = self.state.profile(self.profile().as_str()).cloned();
-        let accent = profile
-            .as_ref()
-            .map_or(ardia_theme::ProfileColor::Plum.spec().swatch, |p| {
-                ardia_theme::profile_accent(p.look())
-            });
-        let inputs = super::mock::MockInputs {
-            settings: &shown,
-            accent,
-            custom: profile.as_ref().and_then(|p| p.theme.clone()),
-            system_dark: crate::look::system_dark(window.appearance()),
-        };
-        let host = self.host.clone();
-        let (mock, mock_running) = self.mock.render(
-            host.as_ref(),
-            &inputs,
-            scene,
-            width,
-            width / MOCK_ASPECT,
-            now,
-        );
-        running |= mock_running;
         let mock_opacity = self.stage.mock_shown.value(now);
+        let mock_layer = (mock_opacity > 0.0 || self.stage.mock_shown.running(now)).then(|| {
+            let size = window.viewport_size();
+            let stage_w =
+                (f32::from(size.width) / crate::scale::current() - parts::COLUMN - PANE_MARGIN)
+                    .max(0.0);
+            let stage_h =
+                (f32::from(size.height) / crate::scale::current() - PANE_MARGIN * 2.0).max(0.0);
+            let room_w = stage_w - PANE_PAD * 2.0;
+            let room_h = stage_h - PANE_PAD * 2.0;
+            let width = MOCK_MAX_WIDTH
+                .min(room_w)
+                .min(room_h * MOCK_ASPECT)
+                .max(0.0);
+            let covered = overlay.is_some();
+            let settings = self.mock_inputs_settings_in(flow_cx);
+            let group = format!("{}.{}", self.flow.step.key(), self.flow.sub);
+            let want = if covered {
+                None
+            } else {
+                self.mock_focus.current()
+            };
+            let (shown, scene, waiting) = self.director.update(
+                want,
+                &settings,
+                &group,
+                parts::SECTION_SCROLL_MS as u64,
+                now,
+            );
+            running |= waiting;
+            let profile = self.state.profile(self.profile().as_str()).cloned();
+            let accent = profile
+                .as_ref()
+                .map_or(ardia_theme::ProfileColor::Plum.spec().swatch, |p| {
+                    ardia_theme::profile_accent(p.look())
+                });
+            let inputs = super::mock::MockInputs {
+                settings: &shown,
+                accent,
+                custom: profile.as_ref().and_then(|p| p.theme.clone()),
+                system_dark: crate::look::system_dark(window.appearance()),
+            };
+            let host = self.host.clone();
+            let (mock, mock_running) = self.mock.render(
+                host.as_ref(),
+                &inputs,
+                scene,
+                width,
+                width / MOCK_ASPECT,
+                now,
+            );
+            running |= mock_running;
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(mock_opacity)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(mock)
+        });
         #[expect(
             clippy::needless_collect,
             reason = "the collect ends the borrow of self before the &mut self and cx calls below"
@@ -234,7 +248,7 @@ impl OnboardingWindowView {
         let overlays: Vec<AnyElement> = layers
             .into_iter()
             .map(|(key, live, t)| {
-                let body = self.overlay_body(key, window, cx);
+                let body = self.overlay_body(key, flow_cx, window, cx);
                 let scale = LAYER_RISE + (1.0 - LAYER_RISE) * t;
                 div()
                     .absolute()
@@ -271,16 +285,7 @@ impl OnboardingWindowView {
                     .inset_0()
                     .rounded(px(radius::sheet()))
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .opacity(mock_opacity)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(mock),
-                    )
+                    .children(mock_layer)
                     .children(overlays),
             )
             .into_any_element()
@@ -441,21 +446,21 @@ impl OnboardingWindowView {
                     .font_weight(FontWeight::LIGHT)
                     .italic()
                     .text_color(ink.title)
-                    .child("Hello!"),
+                    .child(crate::i18n::t("Hello!")),
             )
             .child(if lines.is_empty() {
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .line_height(px(17.))
                     .text_color(ink.subtitle)
-                    .child("Glad you're here. Make yourself at home. Your tabs, bookmarks and pins are ready.")
+                    .child(crate::i18n::t("Glad you're here. Make yourself at home. Your tabs, bookmarks and pins are ready."))
                     .into_any_element()
             } else {
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(space::XS))
-                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(ink.subtitle).child("You picked:"))
+                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(ink.subtitle).child(crate::i18n::t("You picked:")))
                     .children(lines.into_iter().map(|line| {
                         div()
                             .flex()
@@ -482,7 +487,7 @@ impl OnboardingWindowView {
                     .text_size(px(8.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(ink.progress_track)
-                    .child("WELCOME"),
+                    .child(crate::i18n::t("WELCOME")),
             );
         div()
             .w(px(340.))
@@ -571,10 +576,9 @@ pub fn sun_travel(elapsed_ms: f32) -> f32 {
 }
 
 impl OnboardingWindowView {
-    fn style_preview(&mut self, window: &mut Window) -> AnyElement {
+    fn style_preview(&mut self, fcx: &super::flow::Context, window: &mut Window) -> AnyElement {
         use ardia_theme::RgbaColor;
-        let fcx = self.context();
-        let style = self.flow.resolve_str("interfaceStyle", &fcx);
+        let style = self.flow.resolve_str("interfaceStyle", fcx);
         let hovered = match self.mock_focus.current() {
             Some(super::mock::PreviewId::StyleGlass) => Some("glass"),
             Some(super::mock::PreviewId::StyleClassic) => Some("classic"),
@@ -582,15 +586,13 @@ impl OnboardingWindowView {
         };
         let glass =
             crate::look::liquid_glass_available() && hovered.unwrap_or(style.as_str()) == "glass";
-        let tinted = self.flow.resolve_bool("glassTintWithTheme", &fcx);
+        let tinted = self.flow.resolve_bool("glassTintWithTheme", fcx);
         let tint = if tinted {
-            self.flow
-                .resolve_f64("glassTintAmount", &fcx)
-                .unwrap_or(0.8) as f32
+            self.flow.resolve_f64("glassTintAmount", fcx).unwrap_or(0.8) as f32
         } else {
             0.0
         };
-        let dark = match self.flow.resolve_str("appearance", &fcx).as_str() {
+        let dark = match self.flow.resolve_str("appearance", fcx).as_str() {
             "dark" => true,
             "light" => false,
             _ => crate::look::system_dark(window.appearance()),
@@ -848,7 +850,7 @@ impl OnboardingWindowView {
                                 .text_size(px(crate::primitives::tokens::type_size::large()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(hsla(t.text_primary))
-                                .child("New Tab"),
+                                .child(crate::i18n::t("New Tab")),
                         )
                         .into_any_element(),
                 )),

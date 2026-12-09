@@ -23,6 +23,15 @@ pub fn now() -> Instant {
     })
 }
 
+pub fn now_in(cx: &gpui::App) -> Instant {
+    STEPPED.with(|stepped| {
+        stepped.get().map_or_else(
+            || cx.background_executor().now(),
+            |(base, ahead)| base + ahead,
+        )
+    })
+}
+
 pub fn now_ms() -> i64 {
     STEPPED.with(|stepped| {
         stepped
@@ -59,6 +68,31 @@ pub fn stepped() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn production_code(text: &str) -> String {
+    let mut kept = String::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() != "#[cfg(test)]" {
+            kept.push_str(line);
+            kept.push('\n');
+            continue;
+        }
+        let Some(item) = lines.next() else { break };
+        if item.trim_end().ends_with(';') || item.trim_end().ends_with('}') {
+            continue;
+        }
+        let indent = item.len() - item.trim_start().len();
+        for inner in lines.by_ref() {
+            let inner_indent = inner.len() - inner.trim_start().len();
+            if inner_indent == indent && inner.trim_start().starts_with('}') {
+                break;
+            }
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -74,35 +108,15 @@ mod tests {
         assert!(!stepped());
     }
 
-    fn production_code(text: &str) -> String {
-        let mut kept = String::new();
-        let mut lines = text.lines();
-        while let Some(line) = lines.next() {
-            if line.trim() != "#[cfg(test)]" {
-                kept.push_str(line);
-                kept.push('\n');
-                continue;
-            }
-            let Some(item) = lines.next() else { break };
-            if item.trim_end().ends_with(';') {
-                continue;
-            }
-            for inner in lines.by_ref() {
-                if inner == "}" {
-                    break;
-                }
-            }
-        }
-        kept
-    }
-
     #[test]
     fn the_guard_reads_production_code_after_a_test_only_helper() {
-        let text = "fn a() {}\n#[cfg(test)]\nuse std::x;\n#[cfg(test)]\nfn helper() {\n    Instant::now();\n}\n\nfn motion() {\n    wall();\n}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        let text = "fn a() {}\n#[cfg(test)]\nuse std::x;\n#[cfg(test)]\nfn helper() {\n    Instant::now();\n}\n\nimpl Foo {\n    #[cfg(test)]\n    fn test_only() {\n        Instant::now();\n    }\n    fn prod_method() {\n        wall();\n    }\n}\n\nfn motion() {\n    wall();\n}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
         let kept = production_code(text);
         assert!(kept.contains("fn motion()"));
+        assert!(kept.contains("fn prod_method()"));
         assert!(kept.contains("wall();"));
         assert!(!kept.contains("helper"));
+        assert!(!kept.contains("test_only"));
         assert!(!kept.contains("Instant::now()"));
         assert!(!kept.contains("mod tests"));
     }
@@ -138,6 +152,10 @@ mod tests {
             "onboarding/anon.rs",
             "media/sidebar_player.rs",
             "content/auto_hide.rs",
+            "sidebar/hover_card.rs",
+            "sidebar/strip_hover.rs",
+            "sidebar/scroll_edge.rs",
+            "popovers/closing.rs",
         ] {
             let text = std::fs::read_to_string(src.join(file)).expect("the motion source");
             let product = production_code(&text);

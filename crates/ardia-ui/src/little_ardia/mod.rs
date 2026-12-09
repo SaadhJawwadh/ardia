@@ -43,6 +43,7 @@ pub const LITTLE_ARDIA_TOP_RADIUS: f32 = 6.0;
 pub struct LittleBarState {
     pub copied: bool,
     pub panel_open: bool,
+    pub address_press: crate::sidebar::header::PressToDrag,
 }
 
 pub fn handles_command(id: &str) -> bool {
@@ -72,9 +73,16 @@ pub fn handles_command(id: &str) -> bool {
             | "nextProfile"
             | "previousProfile"
     ) || id.starts_with("switchProfile:")
+        || runs_in_the_app(id)
         || ardia_state::commands::Command::parse_id(id).is_some_and(|(command, arg)| {
             crate::settings::SettingsDestination::from_command(command, arg, None).is_some()
         })
+}
+
+fn runs_in_the_app(id: &str) -> bool {
+    matches!(id, "std:undo:" | "std:redo:")
+        && crate::window::command_home::home_of(id)
+            == Some(crate::window::command_home::CommandHome::App)
 }
 
 pub struct LittleArdiaWindowView {
@@ -94,6 +102,7 @@ pub struct LittleArdiaWindowView {
     gpui_window: gpui::WindowId,
     last_bar: Option<CommandBarState>,
     copied: Option<gpui::Task<()>>,
+    address_press: crate::sidebar::header::PressToDrag,
     pinch: crate::primitives::pinch::PinchTracker,
     zoom: gestures::LittleZoom,
     swipe: gestures::LittleSwipe,
@@ -188,6 +197,7 @@ impl LittleArdiaWindowView {
             gpui_window: window.window_handle().window_id(),
             last_bar: None,
             copied: None,
+            address_press: Default::default(),
             pinch: Default::default(),
             zoom: Default::default(),
             swipe: Default::default(),
@@ -462,7 +472,12 @@ impl LittleArdiaWindowView {
                             .active_tab(self.window_id.as_str())
                             .map(|t| t.id.clone())
                         {
-                            self.host.execute_extension_action(tab, id);
+                            self.host.extension_command(
+                                crate::host::ExtensionCommand::ExecuteAction {
+                                    tab,
+                                    extension_id: id,
+                                },
+                            );
                         }
                     }
                     ardia_state::omnibox::providers::ExtensionOpen::Options => {
@@ -786,6 +801,7 @@ impl LittleArdiaWindowView {
             }
             "littleArdia:copyLink" => self.copy_link(cx),
             "littleArdia:profileMenu" => {}
+            "std:undo:" | "std:redo:" => self.host.run_app_command(self.window_id.clone(), id),
             "copyUrl" => self.copy_url(cx),
             "reload" | "forceReload" => {
                 if let Some(tab) = tab {
@@ -1392,6 +1408,7 @@ impl LittleArdiaWindowView {
             &LittleBarState {
                 copied: self.copied.is_some(),
                 panel_open: self.panel.is_open(),
+                address_press: self.address_press.clone(),
             },
         )
         .children(crate::window::caption_buttons::caption_buttons(
@@ -1702,53 +1719,69 @@ fn little_bar(
         .w_full()
         .h(px(height))
         .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count >= 2 {
-                window.titlebar_double_click();
-            } else {
-                crate::sidebar::header::move_window_natively(window);
-            }
+            crate::sidebar::header::titlebar_press(event, window)
         })
         .when_some(tab, |this, tab| {
-            this.children(nav_buttons(c, tab, button_top)).child(
-                div()
-                    .id("little-ardia-address")
-                    .a11y_button(small_chrome::page_host_label(&tab.url))
-                    .debug_selector(|| "little-ardia-address".into())
-                    .group("little-ardia-address")
-                    .absolute()
-                    .left(px(field_left()))
-                    .right(px(field_right))
-                    .top(px((height - SMALL_FIELD_HEIGHT) / 2.0))
-                    .h(px(SMALL_FIELD_HEIGHT))
-                    .rounded(px(small_chrome::FIELD_RADIUS))
-                    .when(bar.panel_open, |this| this.opacity(0.0))
-                    .hover(move |style| style.bg(p.toolbar_hover))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(c.emit.click(Msg::OpenCommandPanel {
-                        new_tab: false,
-                        text: None,
-                    }))
-                    .when(!tab.url.is_empty(), |this| {
-                        let emit = c.emit.clone();
-                        let menu_tab = tab.id.clone();
-                        this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                            cx.stop_propagation();
-                            let paste = cx
-                                .read_from_clipboard()
-                                .and_then(|item| item.text())
-                                .and_then(|text| ardia_state::omnibox::classify_paste(&text));
-                            emit.send(
-                                Msg::Menu(Some((
-                                    crate::msg::MenuTarget::UrlBar(menu_tab.clone(), paste),
-                                    event.position,
-                                ))),
-                                window,
-                                cx,
-                            );
+            this.children(nav_buttons(c, tab, button_top))
+                .child(
+                    div()
+                        .id("little-ardia-address")
+                        .a11y_button(small_chrome::page_host_label(&tab.url))
+                        .debug_selector(|| "little-ardia-address".into())
+                        .group("little-ardia-address")
+                        .absolute()
+                        .left(px(field_left()))
+                        .right(px(field_right))
+                        .top(px((height - SMALL_FIELD_HEIGHT) / 2.0))
+                        .h(px(SMALL_FIELD_HEIGHT))
+                        .rounded(px(small_chrome::FIELD_RADIUS))
+                        .when(bar.panel_open, |this| this.opacity(0.0))
+                        .hover(move |style| style.bg(p.toolbar_hover))
+                        .on_mouse_down(MouseButton::Left, {
+                            let press = bar.address_press.clone();
+                            move |event, _, cx| {
+                                press.press(event);
+                                cx.stop_propagation();
+                            }
                         })
-                    })
-                    .child(page_label(c, tab, false)),
-            )
+                        .on_click({
+                            let press = bar.address_press.clone();
+                            let emit = c.emit.clone();
+                            move |event, window, cx| {
+                                if press.is_click(event) {
+                                    emit.send(
+                                        Msg::OpenCommandPanel {
+                                            new_tab: false,
+                                            text: None,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        })
+                        .when(!tab.url.is_empty(), |this| {
+                            let emit = c.emit.clone();
+                            let menu_tab = tab.id.clone();
+                            this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                cx.stop_propagation();
+                                let paste = cx
+                                    .read_from_clipboard()
+                                    .and_then(|item| item.text())
+                                    .and_then(|text| ardia_state::omnibox::classify_paste(&text));
+                                emit.send(
+                                    Msg::Menu(Some((
+                                        crate::msg::MenuTarget::UrlBar(menu_tab.clone(), paste),
+                                        event.position,
+                                    ))),
+                                    window,
+                                    cx,
+                                );
+                            })
+                        })
+                        .child(page_label(c, tab, false)),
+                )
+                .child(bar.address_press.watch())
         })
         .child(
             div()

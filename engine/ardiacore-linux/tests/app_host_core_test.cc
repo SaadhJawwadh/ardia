@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cassert>
 #include <limits>
+#include <map>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -216,6 +217,14 @@ void TestWindowSurfaceAndAttachedWindows() {
   surface.size = ARDIA_ENGINE_WINDOW_SURFACE_V1_SIZE;
   assert(ValidateWindowSurface(&surface, ARDIA_ENGINE_SURFACE_WAYLAND,
                                &fake_display) == ARDIA_ENGINE_ERROR_BAD_ARGUMENT);
+  surface.size = sizeof(ArdiaEngineWindowSurface);
+  surface.nativeSurface = reinterpret_cast<void*>(kFirstHiddenParent);
+  surface.windowHandle = kFirstHiddenParent;
+  assert(ValidateWindowSurface(&surface, ARDIA_ENGINE_SURFACE_WAYLAND,
+                               &fake_display) == ARDIA_ENGINE_ERROR_BAD_ARGUMENT);
+  surface.kind = ARDIA_ENGINE_SURFACE_X11;
+  assert(ValidateWindowSurface(&surface, ARDIA_ENGINE_SURFACE_X11, nullptr) ==
+         ARDIA_ENGINE_ERROR_BAD_ARGUMENT);
 
   AttachedWindows attached;
   assert(attached.Count() == 0);
@@ -226,6 +235,45 @@ void TestWindowSurfaceAndAttachedWindows() {
   assert(attached.Detach(0x1234));
   assert(!attached.Detach(0x1234));
   assert(attached.Count() == 0);
+}
+
+void TestHiddenParents() {
+  assert(kFirstHiddenParent > 0xFFFFFFFFull);
+  assert(kFirstHiddenParent > 0x00FFFFFFFFFFFFFFull);
+  assert(kHiddenParentEnd - 1 <=
+         static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+  assert(!IsHiddenParent(0));
+  assert(!IsHiddenParent(0x02400001u));
+  assert(!IsHiddenParent(0x00007FFFFFFFFFFFull));
+  assert(!IsHiddenParent(kFirstHiddenParent - 1));
+  assert(IsHiddenParent(kFirstHiddenParent));
+  assert(IsHiddenParent(kHiddenParentEnd - 1));
+  assert(!IsHiddenParent(kHiddenParentEnd));
+  assert(!IsHiddenParent(std::numeric_limits<uint64_t>::max()));
+
+  HiddenParents parents;
+  const std::optional<uint64_t> first = parents.Mint();
+  const std::optional<uint64_t> second = parents.Mint();
+  assert(first && *first == kFirstHiddenParent);
+  assert(second && *second == kFirstHiddenParent + 1);
+  assert(IsHiddenParent(*first) && IsHiddenParent(*second));
+
+  AttachedWindows attached;
+  assert(attached.Attach(*first));
+  assert(attached.Contains(*first));
+  assert(!attached.Contains(*second));
+  assert(attached.Detach(*first));
+
+  struct Hosted {
+    uint64_t parent = 0;
+  };
+  const std::map<int, Hosted> hosted = {
+      {1, {*first}}, {2, {*second}}, {3, {*first}}, {4, {0x02400001u}}, {5, {0}}};
+  assert((PagesOfHiddenParent(hosted, *first) == std::vector<int>{1, 3}));
+  assert((PagesOfHiddenParent(hosted, *second) == std::vector<int>{2}));
+  assert(PagesOfHiddenParent(hosted, 0x02400001u).empty());
+  assert(PagesOfHiddenParent(hosted, 0).empty());
+  assert(PagesOfHiddenParent(hosted, kFirstHiddenParent + 9).empty());
 }
 
 void TestLaunchPolicyAndGeometry() {
@@ -395,6 +443,7 @@ int main(int argc, char** argv) {
   TestLifecycleAndAdmissionGate();
   TestFdWatchHelpers();
   TestWindowSurfaceAndAttachedWindows();
+  TestHiddenParents();
   TestLaunchPolicyAndGeometry();
   TestQuestionExchange();
   if (argc > 1) {

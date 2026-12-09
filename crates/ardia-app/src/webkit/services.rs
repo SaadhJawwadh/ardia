@@ -652,16 +652,30 @@ mod tests {
 
     #[test]
     fn the_page_scripts_streaming_list_matches_the_apps() {
-        let start = super::WORLD_SCRIPT
-            .find("const mediaFaultSites = [")
+        assert_eq!(
+            streaming_sites_in(super::WORLD_SCRIPT, "const mediaFaultSites = ["),
+            ardia_state::engines::PROTECTED_VIDEO_SITES
+        );
+    }
+
+    #[test]
+    fn the_page_media_scripts_streaming_list_matches_the_apps() {
+        assert_eq!(
+            streaming_sites_in(super::PAGE_MEDIA_SCRIPT, "const sites = ["),
+            ardia_state::engines::PROTECTED_VIDEO_SITES
+        );
+    }
+
+    fn streaming_sites_in<'a>(script: &'a str, marker: &str) -> Vec<&'a str> {
+        let start = script
+            .find(marker)
             .expect("the page script lists streaming sites");
-        let listed = &super::WORLD_SCRIPT[start..];
+        let listed = &script[start..];
         let listed = &listed[listed.find('[').unwrap() + 1..listed.find(']').unwrap()];
-        let sites: Vec<&str> = listed
+        listed
             .split(',')
             .map(|site| site.trim().trim_matches('"'))
-            .collect();
-        assert_eq!(sites, ardia_state::engines::PROTECTED_VIDEO_SITES);
+            .collect()
     }
 
     #[test]

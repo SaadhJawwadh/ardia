@@ -1,3 +1,4 @@
+pub mod diagnostics;
 pub mod dts;
 pub mod engine;
 pub mod host_module;
@@ -12,6 +13,7 @@ pub mod ui_runtime;
 pub mod view;
 pub mod widgets;
 
+pub use diagnostics::{ConsoleLevel, ConsoleLine, Diagnostics, RenderTiming};
 pub use dts::generate_dts;
 pub use engine::{
     EngineFactory, EngineLimits, ErrorKind, HandlerId, ScriptEngine, ScriptError, ViewId,

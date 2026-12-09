@@ -1879,7 +1879,7 @@ function dropFrom                                          (list     , scope    
   return keys.size ? list.filter((x) => x.scope !== scope || !keys.has(x.key)) : list;
 }
 
-function profileOf(app                        , profiles             , fallback               , p                           )                {
+function profileOf(profiles             , fallback               , p                           )                {
   if (p && profiles.has(p)) return p;
   return fallback;
 }
@@ -1936,7 +1936,7 @@ async function runCompanionCycle(input            )                       {
     const owner = new Map([...ids].map((id) => [id, dataOwner(app, id)]));
     const tabsOf = new Map                    ();
     for (const t of input.tabs ?? []) {
-      const p = profileOf(app, ids, fallback, t.p);
+      const p = profileOf(ids, fallback, t.p);
       if (!p) continue;
       const list = tabsOf.get(p);
       if (list) list.push(t);
@@ -1946,7 +1946,7 @@ async function runCompanionCycle(input            )                       {
     const visited = (c.visited ??= {});
     const removing = new WeakMap                       ();
     for (const v of input.visits ?? []) {
-      const p = profileOf(app, ids, fallback, v.p);
+      const p = profileOf(ids, fallback, v.p);
       if (!p || typeof v.u !== "string" || !Array.isArray(v.vt)) continue;
       const o = owner.get(p) ?? p;
       const list = visitsOf.get(o);

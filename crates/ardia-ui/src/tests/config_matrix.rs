@@ -11,9 +11,6 @@ use gpui::AppContext as _;
 use gpui::{Bounds, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
 use serde_json::{Value, json};
 
-#[path = "config_matrix_plugins.rs"]
-mod plugin_surfaces;
-
 use super::motion_check::{
     self, GROUP_FOLD, LEFT, NO_MODS, Stage, add_site_tabs, enable_mac_glass, hover_edge,
     hover_redraw, leak, new_blank_tab, overlap_x_amount, pin_tabs, pxf, rect, scroll_at, sel,
@@ -236,7 +233,6 @@ pub enum Probe {
     Key(Command),
     Fold { level: Level, active_inside: bool },
     Reveal,
-    PluginSurfaces { every_config: bool },
     TourAnchors,
 }
 
@@ -257,7 +253,6 @@ impl Probe {
                 format!("fold {which} group, active tab {where_}")
             }
             Probe::Reveal => "sidebar material, revealed if hidden".into(),
-            Probe::PluginSurfaces { .. } => "plugin surfaces".into(),
             Probe::TourAnchors => "tool tour anchors".into(),
         }
     }
@@ -270,9 +265,6 @@ impl Probe {
                 (config.vertical() || config.is_docked()) && config.depth >= need
             }
             Probe::Reveal => config.vertical(),
-            Probe::PluginSurfaces { every_config } => {
-                every_config || plugin_surfaces::covers(config)
-            }
         }
     }
 }
@@ -329,11 +321,7 @@ pub fn probes(full: bool) -> Vec<Probe> {
             });
         }
     }
-    out.extend([
-        Probe::Reveal,
-        Probe::PluginSurfaces { every_config: full },
-        Probe::TourAnchors,
-    ]);
+    out.extend([Probe::Reveal, Probe::TourAnchors]);
     out
 }
 
@@ -1220,7 +1208,6 @@ pub fn run(probe: Probe, config: &Config, cx: &mut Cx) -> Vec<Finding> {
             active_inside,
         } => run_fold(config, level, active_inside, cx),
         Probe::Reveal => run_reveal(config, cx),
-        Probe::PluginSurfaces { .. } => plugin_surfaces::run_plugin_surfaces(config, cx),
         Probe::TourAnchors => run_tour(config, cx),
     };
     to_findings(&probe.name(), &config.label(), found)
@@ -1237,8 +1224,11 @@ pub struct Known {
 pub fn known() -> Vec<Known> {
     let text = std::env::var_os("ARDIA_MATRIX_KNOWN")
         .map(|p| std::fs::read_to_string(&p).expect("the ARDIA_MATRIX_KNOWN baseline reads"));
-    serde_json::from_str(text.as_deref().unwrap_or(KNOWN))
-        .expect("the config-matrix baseline parses")
+    known_from(text.as_deref().unwrap_or(KNOWN))
+}
+
+fn known_from(text: &str) -> Vec<Known> {
+    serde_json::from_str(text).expect("the config-matrix baseline parses")
 }
 
 impl Known {
@@ -1246,11 +1236,47 @@ impl Known {
         self.config.iter().all(|c| label.split(' ').any(|p| p == c))
     }
 
-    fn matches(&self, f: &Finding) -> bool {
-        (self.probe == "*" || f.probe.starts_with(&self.probe))
-            && self.check == f.check
-            && self.matches_config(&f.config)
+    fn names(&self, probe: &str) -> bool {
+        self.probe == "*" || probe.starts_with(&self.probe)
     }
+
+    fn matches(&self, f: &Finding) -> bool {
+        self.names(&f.probe) && self.check == f.check && self.matches_config(&f.config)
+    }
+
+    fn could_come_from(&self, probe: Probe) -> bool {
+        let name = probe.name();
+        self.probe == "*" || name.starts_with(&self.probe) || self.probe.starts_with(&name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeGroup {
+    Keys,
+    Folds,
+    Reveal,
+    TourAnchors,
+}
+
+impl ProbeGroup {
+    fn of(probe: Probe) -> Self {
+        match probe {
+            Probe::Key(_) => ProbeGroup::Keys,
+            Probe::Fold { .. } => ProbeGroup::Folds,
+            Probe::Reveal => ProbeGroup::Reveal,
+            Probe::TourAnchors => ProbeGroup::TourAnchors,
+        }
+    }
+}
+
+type MatrixPart = (ProbeGroup, TabLayout);
+
+fn in_part((group, layout): MatrixPart, probe: Probe, config: &Config) -> bool {
+    ProbeGroup::of(probe) == group && config.layout == layout
+}
+
+fn swept(full: bool, probe: Probe, config: &Config) -> bool {
+    probe.applies(config) && (full || config.tabs <= 40 || matches!(probe, Probe::Fold { .. }))
 }
 
 fn env_mismatch(var: &str, value: &str) -> bool {
@@ -1273,6 +1299,14 @@ fn catch_run<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 pub fn sweep(full: bool, cx: &mut Cx) -> (Vec<Finding>, usize) {
+    sweep_where(full, |_, _| true, cx)
+}
+
+fn sweep_where(
+    full: bool,
+    keep: impl Fn(Probe, &Config) -> bool,
+    cx: &mut Cx,
+) -> (Vec<Finding>, usize) {
     let (only, sh) = (std::env::var("ARDIA_MATRIX_ONLY").ok(), shard());
     let (configs, probes) = (configs(), probes(full));
     let (mut found, mut cases) = (Vec::new(), 0);
@@ -1280,7 +1314,8 @@ pub fn sweep(full: bool, cx: &mut Cx) -> (Vec<Finding>, usize) {
         for probe in probes.iter().filter(|p| p.applies(config)) {
             if only.as_deref().is_some_and(|o| !probe.name().contains(o))
                 || env_mismatch("ARDIA_MATRIX_CONFIG", &config.label())
-                || (!full && config.tabs > 40 && !matches!(probe, Probe::Fold { .. }))
+                || !swept(full, *probe, config)
+                || !keep(*probe, config)
                 || !take_shard(&mut cases, sh)
             {
                 continue;
@@ -1746,6 +1781,10 @@ fn write_json(path: impl AsRef<Path>, body: &Value, what: &str) {
 }
 
 fn report(found: &[Finding], cases: usize) {
+    report_as("report.json", found, cases);
+}
+
+fn report_as(file: &str, found: &[Finding], cases: usize) {
     let Some(dir) = std::env::var_os("ARDIA_MATRIX_OUT") else {
         return;
     };
@@ -1769,23 +1808,42 @@ fn report(found: &[Finding], cases: usize) {
         .collect();
     let labels: Vec<_> = configs().iter().map(Config::label).collect();
     let body = json!({ "cases": cases, "configs": labels, "classes": rows });
-    write_json(dir.join("report.json"), &body, "report");
+    write_json(dir.join(file), &body, "report");
 }
 
 fn compare(found: &[Finding], full: bool) {
-    let (known, configs, probes) = (known(), configs(), probes(full));
+    let lines = differences(found, full, &known(), |_, _| true, |_| true);
+    assert_no_differences(&lines);
+}
+
+fn assert_no_differences(lines: &[String]) {
+    let (len, text) = (lines.len(), lines.join("\n"));
+    assert!(
+        lines.is_empty(),
+        "{len} config-matrix difference(s):\n{text}"
+    );
+}
+
+fn differences(
+    found: &[Finding],
+    full: bool,
+    known: &[Known],
+    keep: impl Fn(Probe, &Config) -> bool,
+    decides: impl Fn(&Known) -> bool,
+) -> Vec<String> {
+    let (configs, probes) = (configs(), probes(full));
     let mut lines: Vec<String> = found
         .iter()
         .filter(|f| !REPORTED_ONLY.contains(&f.check) && !known.iter().any(|k| k.matches(f)))
         .map(|f| format!("new: {}", f.line()))
         .collect();
     if shard().1 == 1 {
-        for k in &known {
+        for k in known.iter().filter(|k| decides(k)) {
             let active = configs.iter().any(|c| {
                 k.matches_config(&c.label())
                     && probes
                         .iter()
-                        .any(|p| p.applies(c) && p.name().starts_with(&k.probe))
+                        .any(|p| swept(full, *p, c) && k.names(&p.name()) && keep(*p, c))
             });
             if !REPORTED_ONLY.contains(&k.check.as_str())
                 && !found.iter().any(|f| k.matches(f))
@@ -1799,11 +1857,7 @@ fn compare(found: &[Finding], full: bool) {
             }
         }
     }
-    let (len, text) = (lines.len(), lines.join("\n"));
-    assert!(
-        lines.is_empty(),
-        "{len} config-matrix difference(s):\n{text}"
-    );
+    lines
 }
 
 #[test]
@@ -1949,9 +2003,132 @@ fn assert_matrix(full: bool, tag: &str, cx: &mut Cx) {
     compare(&found, full);
 }
 
-#[gpui::test]
-fn the_fast_matrix_matches_its_baseline(cx: &mut TestAppContext) {
-    assert_matrix(false, "fast", cx);
+fn assert_fast_part(part: MatrixPart, cx: &mut Cx) {
+    let keep = |probe: Probe, config: &Config| in_part(part, probe, config);
+    let (found, cases) = sweep_where(false, keep, cx);
+    let (group, layout) = (part.0, part.1.key());
+    eprintln!(
+        "MATRIX fast {group:?} {layout}: {cases} cases, {} finding(s)",
+        found.len()
+    );
+    report_as(&format!("report-{group:?}-{layout}.json"), &found, cases);
+    let lines = fast_part_differences(part, &found, &known(), |k, others| {
+        let elsewhere = |probe: Probe, config: &Config| {
+            k.could_come_from(probe)
+                && k.matches_config(&config.label())
+                && others
+                    .iter()
+                    .any(|i| in_part(FAST_PARTS[*i], probe, config))
+        };
+        sweep_where(false, elsewhere, cx).0
+    });
+    assert_no_differences(&lines);
+}
+
+fn known_homes(k: &Known, configs: &[Config], probes: &[Probe]) -> BTreeSet<usize> {
+    (0..FAST_PARTS.len())
+        .filter(|i| {
+            configs.iter().any(|c| {
+                k.matches_config(&c.label())
+                    && probes.iter().any(|p| {
+                        swept(false, *p, c)
+                            && k.could_come_from(*p)
+                            && in_part(FAST_PARTS[*i], *p, c)
+                    })
+            })
+        })
+        .collect()
+}
+
+fn fast_part_differences(
+    part: MatrixPart,
+    found: &[Finding],
+    known: &[Known],
+    mut sweep_elsewhere: impl FnMut(&Known, &BTreeSet<usize>) -> Vec<Finding>,
+) -> Vec<String> {
+    let (configs, probes) = (configs(), probes(false));
+    let here = FAST_PARTS
+        .iter()
+        .position(|p| *p == part)
+        .expect("a fast matrix part");
+    let decided: Vec<bool> = known
+        .iter()
+        .map(|k| {
+            let homes = known_homes(k, &configs, &probes);
+            let owner = homes.first() == Some(&here);
+            if homes.len() <= 1 || !owner {
+                return owner;
+            }
+            let checked = shard().1 == 1 && !REPORTED_ONLY.contains(&k.check.as_str());
+            if !checked || found.iter().any(|f| k.matches(f)) {
+                return true;
+            }
+            let others: BTreeSet<usize> = homes.into_iter().filter(|i| *i != here).collect();
+            !sweep_elsewhere(k, &others).iter().any(|f| k.matches(f))
+        })
+        .collect();
+    let decides = |k: &Known| {
+        known
+            .iter()
+            .position(|o| std::ptr::eq(o, k))
+            .is_some_and(|i| decided[i])
+    };
+    let keep = |probe: Probe, config: &Config| in_part(part, probe, config);
+    differences(found, false, known, keep, decides)
+}
+
+macro_rules! fast_matrix_parts {
+    ($($test:ident => ($group:ident, $layout:ident),)+) => {
+        const FAST_PARTS: &[MatrixPart] = &[$((ProbeGroup::$group, TabLayout::$layout)),+];
+        $(
+            #[gpui::test]
+            fn $test(cx: &mut TestAppContext) {
+                assert_fast_part((ProbeGroup::$group, TabLayout::$layout), cx);
+            }
+        )+
+    };
+}
+
+fast_matrix_parts! {
+    the_fast_matrix_matches_its_baseline_for_keys_in_the_sidebar => (Keys, Sidebar),
+    the_fast_matrix_matches_its_baseline_for_keys_in_the_top_strip => (Keys, Top),
+    the_fast_matrix_matches_its_baseline_for_folds_in_the_sidebar => (Folds, Sidebar),
+    the_fast_matrix_matches_its_baseline_for_folds_in_the_top_strip => (Folds, Top),
+    the_fast_matrix_matches_its_baseline_for_reveal_in_the_sidebar => (Reveal, Sidebar),
+    the_fast_matrix_matches_its_baseline_for_tour_anchors_in_the_sidebar => (TourAnchors, Sidebar),
+    the_fast_matrix_matches_its_baseline_for_tour_anchors_in_the_top_strip => (TourAnchors, Top),
+}
+
+#[test]
+fn every_fast_matrix_case_and_known_finding_has_exactly_one_part() {
+    let (configs, probes) = (configs(), probes(false));
+    let mut cases_per_part = vec![0usize; FAST_PARTS.len()];
+    for config in &configs {
+        for probe in probes.iter().filter(|p| swept(false, **p, config)) {
+            let homes: Vec<usize> = (0..FAST_PARTS.len())
+                .filter(|i| in_part(FAST_PARTS[*i], *probe, config))
+                .collect();
+            assert_eq!(
+                homes.len(),
+                1,
+                "{} | {} runs in parts {homes:?}",
+                probe.name(),
+                config.label()
+            );
+            cases_per_part[homes[0]] += 1;
+        }
+    }
+    for (part, cases) in FAST_PARTS.iter().zip(&cases_per_part) {
+        assert!(*cases > 0, "{part:?} sweeps no case");
+    }
+    for k in known_from(KNOWN) {
+        let homes = known_homes(&k, &configs, &probes);
+        assert!(
+            homes.len() <= 1,
+            "{} could show in parts {homes:?}, so no single part can tell it no longer shows",
+            k.finding
+        );
+    }
 }
 
 #[gpui::test]
@@ -2138,4 +2315,192 @@ fn a_motion_case_never_runs_beside_an_earlier_cases_window_with_its_id(cx: &mut 
     let clean = found.iter().all(|(check, _)| !check.starts_with("strip"));
     assert!(clean, "ran beside earlier windows: {found:?}");
     assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+}
+
+#[gpui::test]
+fn two_windows_opened_in_one_test_never_share_an_id(cx: &mut TestAppContext) {
+    let first = Browser::open(cx);
+    let second = Browser::open(cx);
+    assert_ne!(first.window, second.window);
+    assert_ne!(first.active(), second.active());
+    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+}
+
+#[gpui::test]
+fn a_command_bar_at_rest_is_not_replayed_when_an_earlier_probes_window_draws(
+    cx: &mut TestAppContext,
+) {
+    let config = Config::of(&[0; 9]);
+    let keys = entry_points()
+        .into_iter()
+        .find(|(command, _)| *command == Command::FocusCommandBar)
+        .expect("focusCommandBar has a shortcut")
+        .1;
+    let earlier = build(&config, Active::Shown, cx);
+    let later = build(&config, Active::Shown, cx);
+    let (first, second) = (&earlier.stage.browser, &later.stage.browser);
+    second.keys(cx, &keys);
+    for _ in 0..SETTLE {
+        step(cx);
+    }
+    let at_rest = look(second, cx, true);
+    assert!(
+        at_rest.chips.len() == CHIPS.len(),
+        "the command bar is open at rest: {:?}",
+        at_rest.chips
+    );
+    assert!(
+        glass_bands(&at_rest).is_empty(),
+        "{:?}",
+        glass_bands(&at_rest)
+    );
+    first.redraw(cx);
+    step(cx);
+    let after = look(second, cx, true);
+    assert!(
+        glass_bands(&after).is_empty(),
+        "an earlier window's draw replayed the command bar's opening: {:?}",
+        glass_bands(&after)
+    );
+}
+
+fn part_index(part: MatrixPart) -> usize {
+    FAST_PARTS
+        .iter()
+        .position(|p| *p == part)
+        .expect("a fast matrix part")
+}
+
+fn fold_finding(check: &'static str, layout: &str) -> Finding {
+    let config = format!("layout={layout} sidebar=docked depth=2");
+    Finding::new(
+        "fold outer group, active tab inside".to_owned(),
+        check,
+        config,
+        "40 rows".to_owned(),
+    )
+}
+
+#[test]
+fn a_spanning_custom_entry_is_decided_once_by_the_first_part_it_can_show_in() {
+    let custom = known_from(
+        r#"[{"finding": "every fold rebuilds rows", "probe": "fold", "check": "rows rebuilt", "config": []}]"#,
+    );
+    let (configs, probes) = (configs(), probes(false));
+    let (folds_sidebar, folds_top) = (
+        (ProbeGroup::Folds, TabLayout::Sidebar),
+        (ProbeGroup::Folds, TabLayout::Top),
+    );
+    let homes = known_homes(&custom[0], &configs, &probes);
+    assert_eq!(
+        homes,
+        BTreeSet::from([part_index(folds_sidebar), part_index(folds_top)])
+    );
+    let owner = FAST_PARTS[*homes.first().expect("a home")];
+    let other = if owner == folds_sidebar {
+        folds_top
+    } else {
+        folds_sidebar
+    };
+    let other_layout = other.1.key();
+    let mut swept = Vec::new();
+    let lines = fast_part_differences(owner, &[], &custom, |_, others| {
+        swept.push(others.clone());
+        Vec::new()
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("every fold rebuilds rows no longer shows"));
+    assert_eq!(swept, vec![BTreeSet::from([part_index(other)])]);
+    let lines = fast_part_differences(owner, &[], &custom, |_, _| {
+        vec![fold_finding("rows rebuilt", other_layout)]
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+    let lines = fast_part_differences(other, &[], &custom, |_, _| {
+        panic!("only the owning part sweeps elsewhere")
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn a_spanning_custom_entry_for_a_reported_only_check_never_fails_as_stale() {
+    let custom = known_from(
+        r#"[{"finding": "keys the test platform cannot drive", "probe": "key ", "check": "harness", "config": []}]"#,
+    );
+    let (configs, probes) = (configs(), probes(false));
+    let homes = known_homes(&custom[0], &configs, &probes);
+    assert!(homes.len() > 1, "{homes:?}");
+    for home in homes {
+        let lines = fast_part_differences(FAST_PARTS[home], &[], &custom, |_, _| {
+            panic!("a reported-only entry is never looked for elsewhere")
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+}
+
+#[test]
+fn spanning_custom_entries_sharing_a_label_are_each_decided_on_their_own() {
+    let custom = known_from(
+        r#"[
+            {"finding": "fold cost", "probe": "fold", "check": "rows rebuilt", "config": []},
+            {"finding": "fold cost", "probe": "fold", "check": "frame budget", "config": []}
+        ]"#,
+    );
+    let (configs, probes) = (configs(), probes(false));
+    let owner = FAST_PARTS[*known_homes(&custom[0], &configs, &probes)
+        .first()
+        .expect("a home")];
+    let other_layout = if owner.1 == TabLayout::Sidebar {
+        "top"
+    } else {
+        "sidebar"
+    };
+    let lines = fast_part_differences(owner, &[], &custom, |_, _| {
+        vec![fold_finding("rows rebuilt", other_layout)]
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("[fold] frame budget"), "{lines:?}");
+}
+
+#[test]
+fn a_stale_wildcard_entry_still_fails_its_owning_part() {
+    let custom = known_from(
+        r#"[{"finding": "every probe rebuilds rows", "probe": "*", "check": "rows rebuilt", "config": ["layout=sidebar"]}]"#,
+    );
+    let (configs, probes) = (configs(), probes(false));
+    let homes = known_homes(&custom[0], &configs, &probes);
+    assert!(homes.len() > 1, "{homes:?}");
+    let owner = FAST_PARTS[*homes.first().expect("a home")];
+    let lines = fast_part_differences(owner, &[], &custom, |_, _| Vec::new());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("every probe rebuilds rows no longer shows"));
+    let seen = Finding::new(
+        "sidebar material, revealed if hidden".to_owned(),
+        "rows rebuilt",
+        "layout=sidebar sidebar=hidden".to_owned(),
+        "40 rows".to_owned(),
+    );
+    let lines = fast_part_differences(owner, &[], &custom, |_, _| vec![seen.clone()]);
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn an_entry_the_fast_sweep_never_exercises_is_not_stale_there() {
+    let custom = known_from(
+        r#"[{"finding": "new tab at 200 tabs", "probe": "key ", "check": "frame time", "config": ["tabs=200"]},
+            {"finding": "keys at 200 tabs", "probe": "key ", "check": "rows rebuilt", "config": ["tabs=200"]}]"#,
+    );
+    let (configs, probes) = (configs(), probes(false));
+    assert!(
+        configs.iter().any(|c| c.tabs == 200),
+        "the covering array has a 200-tab row"
+    );
+    for k in &custom {
+        assert!(known_homes(k, &configs, &probes).is_empty());
+    }
+    for part in FAST_PARTS {
+        let lines = fast_part_differences(*part, &[], &custom, |_, _| {
+            panic!("an entry with no fast case has no owner to look elsewhere")
+        });
+        assert!(lines.is_empty(), "{part:?}: {lines:?}");
+    }
 }

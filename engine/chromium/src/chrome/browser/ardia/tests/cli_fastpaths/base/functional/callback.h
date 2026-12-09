@@ -190,6 +190,29 @@ class ScopedClosureRunner {
   OnceClosure closure_;
 };
 
+template <typename R, typename... Args>
+std::pair<OnceCallback<R(Args...)>, OnceCallback<R(Args...)>> SplitOnceCallback(
+    OnceCallback<R(Args...)> cb) {
+  auto shared = std::make_shared<OnceCallback<R(Args...)>>(std::move(cb));
+  OnceCallback<R(Args...)> first([shared](Args... args) {
+    if (*shared) {
+      OnceCallback<R(Args...)> fn = std::move(*shared);
+      std::move(fn).Run(std::forward<Args>(args)...);
+    }
+  });
+  OnceCallback<R(Args...)> second([shared](Args... args) {
+    if (*shared) {
+      OnceCallback<R(Args...)> fn = std::move(*shared);
+      std::move(fn).Run(std::forward<Args>(args)...);
+    }
+  });
+  return {std::move(first), std::move(second)};
+}
+
+struct DoNothing {
+  operator OnceClosure() const { return OnceClosure([] {}); }
+};
+
 template <typename Sig>
 struct DoNothingAsImpl;
 

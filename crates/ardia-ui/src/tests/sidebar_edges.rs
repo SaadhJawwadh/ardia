@@ -522,7 +522,7 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
         });
         let resting = edge_pt(b.bounds_of(cx, "tile", home_tile.as_str()));
         let _v = b.drag_row_to(cx, &d, resting);
-        assert_eq!(b.drag_state().edge, None);
+        assert_eq!(b.drag_state().edge.edge(), None);
         b.page_to(&work);
         b.wait_paging(cx);
         let ds = b.drag_state();
@@ -541,7 +541,7 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
         });
         let at_edge = edge_pt(b.row(cx, &e));
         let _v = b.drag_row_to(cx, &d, at_edge);
-        assert_eq!(b.drag_state().edge, Some(Edge::Right));
+        assert_eq!(b.drag_state().edge.edge(), Some(Edge::Right));
         b.next_frames(cx, drag::EDGE_HOLD_MS + 200);
         assert_eq!(b.profile(), work);
         release(&mut b.visual(cx), at_edge);
@@ -575,11 +575,11 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
         assert!(resting.y > home_grid.bottom() + px(40.));
         let _v = b.drag_row_to(cx, &d, resting);
         let ds = b.drag_state();
-        assert_eq!((ds.edge, ds.over_tiles), (Some(Edge::Right), false));
+        assert_eq!((ds.edge.edge(), ds.over_tiles), (Some(Edge::Right), false));
         b.page_to(&work);
         b.wait_paging(cx);
         let ds = b.drag_state();
-        assert_eq!((ds.edge, ds.over_tiles), (None, true));
+        assert_eq!((ds.edge.edge(), ds.over_tiles), (None, true));
         b.next_frames(cx, drag::EDGE_HOLD_MS + 200);
         assert_eq!(b.profile(), work);
         release(&mut b.visual(cx), resting);
@@ -595,7 +595,7 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
     let mut v = b.start_drag(cx, from, point(px(0.), px(12.)));
     for (x, want) in [(-400., None), (-10., Some(Edge::Left)), (-400., None)] {
         drag_over(&mut v, point(px(x), from.y), 3);
-        assert_eq!(b.drag_state().edge, want, "x={x}");
+        assert_eq!(b.drag_state().edge.edge(), want, "x={x}");
     }
     release(&mut v, from);
 }

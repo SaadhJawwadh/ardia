@@ -24,16 +24,18 @@ pub enum Blast {
     ChromeOverrides,
     WebViewOrigins,
     SecretsClipboard,
+    PageScripts,
 }
 
 impl Blast {
-    pub const ALL: [Blast; 8] = [
+    pub const ALL: [Blast; 9] = [
         Blast::Subprocesses,
         Blast::Filesystem,
         Blast::Network,
         Blast::Cdp,
         Blast::BrowserTabs,
         Blast::ChromeOverrides,
+        Blast::PageScripts,
         Blast::WebViewOrigins,
         Blast::SecretsClipboard,
     ];
@@ -48,6 +50,7 @@ impl Blast {
             Blast::ChromeOverrides => "Chrome & Window Overrides",
             Blast::WebViewOrigins => "WebView Origins",
             Blast::SecretsClipboard => "Secrets & Clipboard",
+            Blast::PageScripts => "Extensions & Page Scripts",
         }
     }
 
@@ -61,6 +64,9 @@ impl Blast {
             Blast::ChromeOverrides => "Adds or replaces parts of Ardia's window.",
             Blast::WebViewOrigins => "Shows web pages from these sites inside its panels.",
             Blast::SecretsClipboard => "Keeps its own secrets and reads or writes the clipboard.",
+            Blast::PageScripts => {
+                "Installs its own Chrome extensions and runs scripts and styles on the sites it lists."
+            }
         }
     }
 }
@@ -74,10 +80,12 @@ pub enum AccessToggle {
     WindowRoot,
     TabViewport,
     WebViewOrigins,
+    Extensions,
+    Scripts,
 }
 
 impl AccessToggle {
-    pub const ALL: [AccessToggle; 7] = [
+    pub const ALL: [AccessToggle; 9] = [
         AccessToggle::Enabled,
         AccessToggle::PrivateWindows,
         AccessToggle::Subprocesses,
@@ -85,6 +93,8 @@ impl AccessToggle {
         AccessToggle::WindowRoot,
         AccessToggle::TabViewport,
         AccessToggle::WebViewOrigins,
+        AccessToggle::Extensions,
+        AccessToggle::Scripts,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -96,6 +106,8 @@ impl AccessToggle {
             AccessToggle::WindowRoot => "windowRoot",
             AccessToggle::TabViewport => "tabViewport",
             AccessToggle::WebViewOrigins => "webviewOrigins",
+            AccessToggle::Extensions => "extensions",
+            AccessToggle::Scripts => "scripts",
         }
     }
 
@@ -114,6 +126,8 @@ impl AccessToggle {
             AccessToggle::WindowRoot => "Replace the Whole Window",
             AccessToggle::TabViewport => "Show Tabs in Its Panels",
             AccessToggle::WebViewOrigins => "Show Its Web Pages",
+            AccessToggle::Extensions => "Chrome Extensions",
+            AccessToggle::Scripts => "Page Scripts and Styles",
         }
     }
 
@@ -132,6 +146,8 @@ impl AccessToggle {
                 "Lets it embed live tabs; embedded tabs stay awake while on screen."
             }
             AccessToggle::WebViewOrigins => "Lets it show pages from the sites listed above.",
+            AccessToggle::Extensions => "Lets it install its bundled Chrome extensions.",
+            AccessToggle::Scripts => "Lets it run scripts and styles on the sites listed above.",
         }
     }
 }
@@ -237,8 +253,13 @@ fn group_row(id: &str, blast: Blast, items: &[&AccessItem], p: &Palette) -> AnyE
         .map(|item| item.detail.as_str())
         .filter(|detail| !detail.is_empty())
         .collect();
-    let hidden = details.len().saturating_sub(MAX_DETAILS_SHOWN);
-    details.truncate(MAX_DETAILS_SHOWN);
+    let limit = if blast == Blast::PageScripts {
+        details.len()
+    } else {
+        MAX_DETAILS_SHOWN
+    };
+    let hidden = details.len().saturating_sub(limit);
+    details.truncate(limit);
     let mut description = blast.summary().to_owned();
     if !details.is_empty() {
         description.push('\n');

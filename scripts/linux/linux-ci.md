@@ -24,7 +24,7 @@ Linux CI follows the Mac's prebuilt-engine model. Chromium is compiled only on a
 | [`scripts/linux/rpm-install-test.sh`](rpm-install-test.sh) | Signs an `.rpm` with a key made for the run, then installs it, upgrades to it from a pre-rename file and from its signed repository, refuses tampered metadata and a package signed by another key, and removes it, in Fedora 43 and AlmaLinux 9 (dnf) and openSUSE Tumbleweed (zypper) containers |
 | [`scripts/linux/rpm/`](rpm) | The `.rpm`'s scriptlets and repository files (`ardia.repo` for dnf, `ardia-zypper.repo`), the public signing key `ardia.asc`, `new-signing-key.sh` (makes the key), `sign-release.sh` (signs the `.rpm` and builds and signs its dnf and zypper repository), `repodata.py` (checks that repository), `previous-repodata.sh` (what a stable carries of the last one's) and the install test's helpers |
 | [`scripts/linux/release-assets.sh`](release-assets.sh) | Checks a Linux release folder can ship and lists its uploads: the packages and their `.sha256` files, the signed `.rpm` and, for a stable, its repository |
-| [`scripts/linux/flatpak-install-test.sh`](flatpak-install-test.sh) | Installs, runs and uninstalls the Flatpak bundle in Ubuntu 24.04 and Fedora 43 containers; `--drm` also plays Widevine video in the first |
+| [`scripts/linux/flatpak-install-test.sh`](flatpak-install-test.sh) | Installs, runs and uninstalls the Flatpak bundle, or CI's exported OSTree repository, in Ubuntu 24.04 and Fedora 43 containers; `--drm` also plays Widevine video in the first |
 | [`scripts/linux/drm-check.mjs`](drm-check.mjs) | Proves a package plays Widevine video: the component updater installs the CDM, and after a restart [`widevine-check.html`](widevine-check.html) plays Shaka's "Angel One" stream |
 | [`scripts/linux/arch/`](arch) | The Arch package `ardia-bin`: PKGBUILD and `.SRCINFO`, `update-pkgbuild.sh` to point them at a release, `publish-aur.sh` to push them to the AUR |
 
@@ -127,16 +127,17 @@ package job red after almost every merge.
 - **`gpui-x64`.** In order, it:
   1. reads the version from `version.env` (the `identity` job), or takes the release's version;
   2. restores the uBlock Origin that the `ubo` job prepared with `crates/ardia-app/resources/ubo.sh`;
-  3. builds `libardia_app_host.so` from `crates/ardia-app-host` and `ardia-plugin-host` against glibc 2.28 with
-     `scripts/linux/build-gpui.sh`, the static `ardia-plugin-launcher` with `scripts/linux/build-gpui.sh plugin-launcher`
-     (built as `packages/plugin-broker/plugins.md` says), and `ardia-update-verify` beside them;
+  3. builds `libardia_app_host.so` from `crates/ardia-app-host` against glibc 2.28 with
+     `scripts/linux/build-gpui.sh`, and `ardia-update-verify` beside it, at once;
   4. fetches the engine (cached per engine key and table): the exact one for a release, else the nearest;
   5. runs `scripts/linux/package.py --out <engine> --app-lib <libardia_app_host.so>
-     --content-blocker <uBlock Origin> --plugin-host <path> --plugin-launcher <path> --update-verify <path> --deb <path>
-     --rpm <path> --appimage <path>` (package.py refuses to build without `--plugin-launcher` unless
-     `--without-plugin-launcher` is passed; a release runs `scripts/linux/release.sh`, which also adds `--version` and
-     the pinned `ardia` command);
-  6. runs `scripts/linux/smoke-gpui.mjs` on the tarball under Xvfb: the layout, then `hello`, `status`, a loaded tab,
+     --content-blocker <uBlock Origin> --update-verify <path> --deb <path>
+     --rpm <path> --appimage <path> --fast` (a release runs `scripts/linux/release.sh`, which also adds `--version` and
+     the pinned `ardia` command). `--fast` compresses every format at its quickest level (`xz -0`, a zstd `-1` `.deb`,
+     AppImage and `.rpm`), since CI packages are tested and thrown away; `release.sh` never passes it, so releases keep
+     `xz -6`, `dpkg-deb -Zxz`, zstd 19 squashfs and `w19T.zstdio`. package.py prints how long each format took;
+  6. runs `scripts/linux/smoke-gpui.mjs` on the tarball under Xvfb and, at the same time, on a headless sway with
+     `--wayland` (each with its own display, scratch data folder and output folder): the layout, then `hello`, `status`, a loaded tab,
      that tab's solid-colour page on the X screen (`scripts/linux/screen_color.py` reads the root window; a tab can
      finish loading while its page never draws) and `quit` over `ArdiaControl.sock` (layout only while the engine
      can't load `libardia_app.so`). An unpainted page fails the smoke unless the engine is the nearest published one
@@ -152,7 +153,10 @@ package job red after almost every merge.
   9. uploads the packages, their SHA-256 files and `provenance.txt` as the `linux` artifact, and the smoke report as
      `smoke-gpui-linux-x64`, for 14 days.
 - **Distribution packages.** On full runs `gpui-x64` also builds the `.rpm` and, once the engine loads
-  `libardia_app.so`, the Flatpak from the tarball, and runs `scripts/linux/deb-install-test.sh`,
+  `libardia_app.so`, the Flatpak (`package.py --flatpak-repo`: `flatpak-builder` exports it to an OSTree repository and
+  the install test installs `dev.ardia.Ardia//stable` from that repository, skipping `flatpak build-bundle`, whose
+  single-threaded LZMA static delta took 150 seconds, #7446; a release still builds and install-tests the single-file
+  `.flatpak` bundle through `release.sh`), and runs `scripts/linux/deb-install-test.sh`,
   `scripts/linux/rpm-install-test.sh` (which signs the `.rpm` and its repository with a key made for the run; pull
   requests never see `LINUX_RPM_GPG_PRIVATE_KEY`) and `scripts/linux/flatpak-install-test.sh` in parallel. The Flatpak test launches Ardia on Xvfb with a scratch data folder
   and drives it over its control socket, as `smoke-gpui.mjs` does, since the GPUI app needs X11 and has no DevTools

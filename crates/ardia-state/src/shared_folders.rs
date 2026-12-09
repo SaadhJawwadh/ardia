@@ -833,7 +833,7 @@ fn merge_level(
                 .iter()
                 .copied()
                 .find(|i| ctx.owner_of.get(id) == Some(&ref_at(*i))),
-            _ => None,
+            BaseEntry::Link { .. } => None,
         };
         if let Some(i) = pick.filter(|i| !used.contains(i)) {
             used.insert(i);

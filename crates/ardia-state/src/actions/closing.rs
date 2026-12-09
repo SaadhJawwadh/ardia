@@ -7,6 +7,22 @@ pub const CLOSE_TAB_BELOW_FALLBACKS: &str = "close_tab_below_fallbacks";
 const FEW_CLOSED_PER_WINDOW: usize = 8;
 const FEW_CANDIDATES: usize = 16;
 
+impl BrowserState {
+    pub fn close_successor(
+        &self,
+        window: &WindowId,
+        profile: &ProfileId,
+        closed: &TabId,
+        gone: &HashSet<TabId>,
+    ) -> Option<TabId> {
+        let w = self.windows.get(window)?;
+        let mut scratch = self.clone();
+        let ids = IdGen::new(0);
+        let tx = Tx::new(&mut scratch, 0, &ids);
+        tx.successor(w, profile, closed, gone)
+    }
+}
+
 impl Tx<'_> {
     fn close_activation(
         &self,

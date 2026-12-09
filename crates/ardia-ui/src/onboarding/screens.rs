@@ -208,15 +208,16 @@ impl OnboardingWindowView {
         prefix: &'static str,
         choices: &[Choice],
         current: &str,
+        fcx: &flow::Context,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ink = self.ink();
-        let key = self.section_key(id);
-        if self.active_question() == Some(id) {
+        let key = self.section_key_in(fcx, id);
+        let active = self.flow.current(fcx) == Some(id);
+        if active {
             let settled = super::mock::preview_for(prefix, current);
             self.mock_focus.settle(&key, settled);
         }
-        let active = self.active_question() == Some(id);
         div()
             .id(SharedString::from(format!("onboarding-choices-{prefix}")))
             .role(crate::primitives::a11y::Role::RadioGroup)
@@ -263,10 +264,11 @@ impl OnboardingWindowView {
         key: &'static str,
         title: &str,
         subtitle: &str,
+        fcx: &flow::Context,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ink = self.ink();
-        let on = self.flow.resolve_bool(key, &self.context());
+        let on = self.flow.resolve_bool(key, fcx);
         let click = self.listen(cx, move |this, _, cx| {
             this.change(flow::patch(&[(key, json!(!on))]), false, cx)
         });
@@ -287,9 +289,10 @@ impl OnboardingWindowView {
         key: &'static str,
         options: Vec<(Value, String)>,
         live: bool,
+        fcx: &flow::Context,
         cx: &mut Context<Self>,
     ) -> Vec<Segment> {
-        let current = self.flow.resolve(key, &self.context());
+        let current = self.flow.resolve(key, fcx);
         options
             .into_iter()
             .map(|(value, title)| {
@@ -307,14 +310,18 @@ impl OnboardingWindowView {
             .collect()
     }
 
-    pub(crate) fn section(&mut self, id: QuestionId, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn section(
+        &mut self,
+        id: QuestionId,
+        fcx: &flow::Context,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ink = self.ink();
-        let fcx = self.context();
         let flow = &self.flow;
         match id {
             QuestionId::Source => self.source_section(cx),
             QuestionId::Tabs | QuestionId::Address | QuestionId::Cmdl => {
-                let tag = Some(flow::layout_tag(flow, &fcx));
+                let tag = Some(flow::layout_tag(flow, fcx));
                 let (title, subtitle, prefix, choices, current): (
                     String,
                     &str,
@@ -327,10 +334,10 @@ impl OnboardingWindowView {
                         "Your window changes as you pick.",
                         "address",
                         &copy::ADDRESS_CHOICES,
-                        flow.resolve_str("addressBar", &fcx),
+                        flow.resolve_str("addressBar", fcx),
                     ),
                     QuestionId::Cmdl => {
-                        let placement = flow.resolve_str("commandBarPlacement", &fcx);
+                        let placement = flow.resolve_str("commandBarPlacement", fcx);
                         (
                             "Where does ⌘L open?".into(),
                             "The command bar, for going anywhere.",
@@ -348,18 +355,19 @@ impl OnboardingWindowView {
                         "Your window changes as you pick.",
                         "tabs",
                         &copy::TAB_CHOICES,
-                        flow.resolve_str("tabLayout", &fcx),
+                        flow.resolve_str("tabLayout", fcx),
                     ),
                 };
-                let body = vec![self.radios(id, prefix, choices, &current, cx)];
+                let body = vec![self.radios(id, prefix, choices, &current, fcx, cx)];
                 section_layout(&title, Some(subtitle), tag, body, &ink)
             }
             QuestionId::Color => self.color_section(cx),
             QuestionId::Style => {
-                let style = flow.resolve_str("interfaceStyle", &fcx);
-                let tint = flow.resolve_bool("glassTintWithTheme", &fcx);
-                let amount = flow.resolve_f64("glassTintAmount", &fcx).unwrap_or(0.8);
-                let mut body = vec![self.radios(id, "style", &copy::STYLE_CHOICES, &style, cx)];
+                let style = flow.resolve_str("interfaceStyle", fcx);
+                let tint = flow.resolve_bool("glassTintWithTheme", fcx);
+                let amount = flow.resolve_f64("glassTintAmount", fcx).unwrap_or(0.8);
+                let mut body =
+                    vec![self.radios(id, "style", &copy::STYLE_CHOICES, &style, fcx, cx)];
                 if style == "glass" {
                     let click = self.listen(cx, move |this, _, cx| {
                         this.change(
@@ -411,8 +419,9 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::NewTab => {
-                let current = flow.resolve_str("newTabOpens", &fcx);
-                let body = vec![self.radios(id, "newtab", &copy::NEW_TAB_CHOICES, &current, cx)];
+                let current = flow.resolve_str("newTabOpens", fcx);
+                let body =
+                    vec![self.radios(id, "newtab", &copy::NEW_TAB_CHOICES, &current, fcx, cx)];
                 section_layout(
                     "What does ⌘T open?",
                     Some("What you see when you open a tab."),
@@ -422,7 +431,7 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::NewTabPosition => {
-                let top = flow.resolve_str("tabLayout", &fcx) == "top";
+                let top = flow.resolve_str("tabLayout", fcx) == "top";
                 let choices = [
                     Choice {
                         value: "bottom",
@@ -456,8 +465,8 @@ impl OnboardingWindowView {
                         },
                     },
                 ];
-                let current = flow.resolve_str("newTabPosition", &fcx);
-                let body = vec![self.radios(id, "newtabpos", &choices, &current, cx)];
+                let current = flow.resolve_str("newTabPosition", fcx);
+                let body = vec![self.radios(id, "newtabpos", &choices, &current, fcx, cx)];
                 section_layout(
                     "Where do new tabs go?",
                     Some("Where a tab lands when you open it."),
@@ -468,11 +477,12 @@ impl OnboardingWindowView {
             }
             QuestionId::CtrlTab => {
                 let answer = ctrl_tab_answer(
-                    &flow.resolve_str("tabSwitcherOrder", &fcx),
-                    &flow.resolve_str("tabSwitcherView", &fcx),
+                    &flow.resolve_str("tabSwitcherOrder", fcx),
+                    &flow.resolve_str("tabSwitcherView", fcx),
                 )
                 .unwrap_or("");
-                let body = vec![self.radios(id, "ctrltab", &copy::CTRL_TAB_CHOICES, answer, cx)];
+                let body =
+                    vec![self.radios(id, "ctrltab", &copy::CTRL_TAB_CHOICES, answer, fcx, cx)];
                 section_layout(
                     &format!(
                         "What does {} do?",
@@ -485,9 +495,9 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::Tidy => {
-                let tidy = flow.resolve_f64("cleanUpInactiveTabsAfterMinutes", &fcx);
+                let tidy = flow.resolve_f64("cleanUpInactiveTabsAfterMinutes", fcx);
                 let current = if tidy.is_none() { "keep" } else { "tidy" };
-                let mut body = vec![self.radios(id, "tidy", &copy::TIDY_CHOICES, current, cx)];
+                let mut body = vec![self.radios(id, "tidy", &copy::TIDY_CHOICES, current, fcx, cx)];
                 if let Some(minutes) = tidy {
                     #[expect(
                         clippy::needless_collect,
@@ -505,7 +515,7 @@ impl OnboardingWindowView {
                         .map(|(value, title)| (normalize_number(value), title))
                         .collect();
                     let segments =
-                        self.segments("cleanUpInactiveTabsAfterMinutes", options, false, cx);
+                        self.segments("cleanUpInactiveTabsAfterMinutes", options, false, fcx, cx);
                     body.push(parts::option_row(
                         "onboarding-tidy-after",
                         "Tidy after",
@@ -522,8 +532,8 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::Quit => {
-                let current = value_text(&flow.resolve("restoreSession", &fcx));
-                let body = vec![self.radios(id, "quit", &copy::QUIT_CHOICES, &current, cx)];
+                let current = value_text(&flow.resolve("restoreSession", fcx));
+                let body = vec![self.radios(id, "quit", &copy::QUIT_CHOICES, &current, fcx, cx)];
                 section_layout(
                     "When you quit and come back?",
                     Some("What Ardia opens to."),
@@ -533,8 +543,9 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::Windows => {
-                let current = value_text(&flow.resolve("shareTabsAcrossWindows", &fcx));
-                let body = vec![self.radios(id, "windows", &copy::WINDOW_CHOICES, &current, cx)];
+                let current = value_text(&flow.resolve("shareTabsAcrossWindows", fcx));
+                let body =
+                    vec![self.radios(id, "windows", &copy::WINDOW_CHOICES, &current, fcx, cx)];
                 section_layout(
                     "Two windows, same tabs?",
                     Some("How windows share what's open."),
@@ -548,7 +559,7 @@ impl OnboardingWindowView {
                     .iter()
                     .map(|(v, t)| (json!(v), (*t).to_owned()))
                     .collect();
-                let segments = self.segments("peekModifier", peek, false, cx);
+                let segments = self.segments("peekModifier", peek, false, fcx, cx);
                 let body = vec![
                     div()
                         .flex()
@@ -558,6 +569,7 @@ impl OnboardingWindowView {
                             "balancedTopApps",
                             "Top Apps grow with the sidebar",
                             "Up to four across, as in Arc",
+                            fcx,
                             cx,
                         ))
                         .child(parts::option_row(
@@ -570,12 +582,14 @@ impl OnboardingWindowView {
                             "undoReopensClosedTab",
                             "⌘Z reopens closed tabs",
                             "Outside text fields, as in Arc",
+                            fcx,
                             cx,
                         ))
                         .child(self.toggle(
                             "cmdClickCreatesTabGroup",
                             "⌘-click on a link makes a tab group",
                             "Keeps related tabs together",
+                            fcx,
                             cx,
                         ))
                         .into_any_element(),
@@ -589,9 +603,15 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::Appearance => {
-                let current = flow.resolve_str("appearance", &fcx);
-                let body =
-                    vec![self.radios(id, "appearance", &copy::APPEARANCE_CHOICES, &current, cx)];
+                let current = flow.resolve_str("appearance", fcx);
+                let body = vec![self.radios(
+                    id,
+                    "appearance",
+                    &copy::APPEARANCE_CHOICES,
+                    &current,
+                    fcx,
+                    cx,
+                )];
                 section_layout(
                     "Light or dark?",
                     Some("Incognito windows are always dark."),
@@ -601,7 +621,7 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::Frame => {
-                let frame = frame_of(flow, &fcx);
+                let frame = frame_of(flow, fcx);
                 let mut cards: Vec<AnyElement> = copy::FRAME_CHOICES
                     .iter()
                     .map(|(value, title, subtitle)| {
@@ -666,9 +686,15 @@ impl OnboardingWindowView {
                 )
             }
             QuestionId::SiteColor => {
-                let current = value_text(&flow.resolve("extendWebsiteColor", &fcx));
-                let body =
-                    vec![self.radios(id, "sitecolor", &copy::SITE_COLOR_CHOICES, &current, cx)];
+                let current = value_text(&flow.resolve("extendWebsiteColor", fcx));
+                let body = vec![self.radios(
+                    id,
+                    "sitecolor",
+                    &copy::SITE_COLOR_CHOICES,
+                    &current,
+                    fcx,
+                    cx,
+                )];
                 section_layout(
                     "Let sites tint the tab bar?",
                     Some("Many sites have a color of their own."),
@@ -682,7 +708,7 @@ impl OnboardingWindowView {
                     .iter()
                     .map(|(v, t)| (json!(v), (*t).to_owned()))
                     .collect();
-                let segments = self.segments("bookmarksBar", bar, false, cx);
+                let segments = self.segments("bookmarksBar", bar, false, fcx, cx);
                 let choices = self.host.app_icons();
                 let icons = (choices.len() > 1).then(|| {
                     let current = self
@@ -717,6 +743,7 @@ impl OnboardingWindowView {
                             "hideToolbarWhileScrolling",
                             "Hide toolbar while scrolling",
                             "Scroll up to bring it back",
+                            fcx,
                             cx,
                         ))
                         .child(parts::option_row(
@@ -735,7 +762,7 @@ impl OnboardingWindowView {
                     &ink,
                 )
             }
-            QuestionId::Engine => self.engine_section(cx),
+            QuestionId::Engine => self.engine_section(fcx, cx),
             QuestionId::Crash => {
                 let share = self.share();
                 let click = self.listen(cx, move |this, _, cx| {
@@ -757,8 +784,8 @@ impl OnboardingWindowView {
             QuestionId::Pins => self.pins_section(cx),
             QuestionId::Default => self.default_section(cx),
             QuestionId::Links => {
-                let current = value_text(&flow.resolve("openLinksInLittleArdia", &fcx));
-                let body = vec![self.radios(id, "links", &copy::LINK_CHOICES, &current, cx)];
+                let current = value_text(&flow.resolve("openLinksInLittleArdia", fcx));
+                let body = vec![self.radios(id, "links", &copy::LINK_CHOICES, &current, fcx, cx)];
                 section_layout(
                     "Where do links from other apps open?",
                     Some("From Mail, Slack, Notes and the rest."),
@@ -989,10 +1016,9 @@ impl OnboardingWindowView {
         )
     }
 
-    fn engine_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn engine_section(&mut self, fcx: &flow::Context, cx: &mut Context<Self>) -> AnyElement {
         let ink = self.ink();
-        let fcx = self.context();
-        let current = self.flow.resolve_str("searchEngine", &fcx);
+        let current = self.flow.resolve_str("searchEngine", fcx);
         #[expect(
             clippy::needless_collect,
             reason = "the collect ends the borrow of self before the &mut self and cx calls below"
@@ -1253,8 +1279,8 @@ impl OnboardingWindowView {
         )
     }
 
-    pub(crate) fn can_key_forward(&self) -> bool {
-        match self.flow.current(&self.context()) {
+    pub(crate) fn can_key_forward_in(&self, flow_cx: &flow::Context) -> bool {
+        match self.flow.current(flow_cx) {
             Some(QuestionId::Source) => self.flow.source.is_some(),
             Some(QuestionId::Outro) | None => false,
             Some(_) => true,
@@ -1556,10 +1582,13 @@ impl OnboardingWindowView {
         self.confirm(id, patch, picked, window, cx);
     }
 
-    pub(crate) fn actions(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn actions(
+        &mut self,
+        fcx: &flow::Context,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let ink = self.ink();
-        let fcx = self.context();
-        let Some(id) = self.flow.current(&fcx) else {
+        let Some(id) = self.flow.current(fcx) else {
             return Vec::new();
         };
         if id == QuestionId::Source
@@ -1568,7 +1597,7 @@ impl OnboardingWindowView {
             return actions;
         }
         let mut out = Vec::new();
-        if !self.flow.is_first(&fcx) {
+        if !self.flow.is_first(fcx) {
             let back = self.listen(cx, |this, window, cx| this.back(window, cx));
             out.push(parts::circle_button(
                 "onboarding-back",
@@ -1586,10 +1615,7 @@ impl OnboardingWindowView {
             },
             QuestionId::Plugins => self
                 .plugins_step
-                .primary_title(
-                    &self.official_plugins(),
-                    self.plugin_consent_request().is_some(),
-                )
+                .primary_title(&self.official_plugins())
                 .to_owned(),
             QuestionId::Outro if self.flow.redo => "Done".to_owned(),
             QuestionId::Outro => "Get Started".to_owned(),

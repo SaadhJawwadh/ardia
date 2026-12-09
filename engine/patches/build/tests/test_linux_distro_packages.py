@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 import contextlib
 import datetime
+import fcntl
 import importlib.util
 import io
 import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,24 @@ spec.loader.exec_module(formats)
 
 def run(*args):
     return subprocess.run([str(arg) for arg in args], capture_output=True, text=True)
+
+
+class FakeFlatpakBuilder:
+    def __init__(self, command, output='', returncode=0, on_start=None, stdout=None):
+        self.args = command
+        if on_start:
+            on_start(command)
+        self.stdout = stdout or io.StringIO(output)
+        self.pid = 424242
+        self.returncode = None
+        self.exit_code = returncode
+
+    def poll(self):
+        return self.wait()
+
+    def wait(self, timeout=None):
+        self.returncode = self.exit_code
+        return self.returncode
 
 
 class DebVersionTests(unittest.TestCase):
@@ -217,6 +238,7 @@ class RpmTests(unittest.TestCase):
                 shutil.copyfile(ELF, runtime / name)
                 (runtime / name).chmod(0o755)
             (runtime / 'ardia-launch').write_text('#!/usr/bin/env bash\n')
+            shutil.copyfile(ELF, runtime / formats.APP_LIBRARY_NAME)
             (root / 'share/applications').mkdir(parents=True)
             for name, entry in formats.desktop_entries().items():
                 (root / 'share/applications' / name).write_text(entry)
@@ -235,6 +257,7 @@ class RpmTests(unittest.TestCase):
         self.assertIn('libsecret-1.so.0()(64bit)', requires)
         self.assertRegex(listing, r'-rwsr-xr-x\s+1 root\s+root .* /usr/lib/ardia/chrome-sandbox\n')
         self.assertRegex(listing, r'/usr/bin/ardia -> \.\./lib/ardia/ardia-launch\n')
+        self.assertRegex(listing, r'-rw-r--r--\s+1 root\s+root .* /usr/lib/ardia/package-manager\n')
         self.assertNotRegex(listing, r'(?m)^\S+\s+\d+ (?!root\s+root)')
         for name in formats.desktop_entries():
             self.assertRegex(listing, rf'-rw-r--r--\s+1 root\s+root .* /usr/share/applications/{re.escape(name)}\n')
@@ -380,6 +403,75 @@ class RpmRepositoryTests(unittest.TestCase):
             self.assertEqual((folder / 'count').read_text().strip(), '3')
             self.assertEqual((keys / 'first.asc').read_text(), 'the committed key\n')
             self.assertEqual(sorted(path.name for path in keys.iterdir()), ['first.asc'])
+
+
+class PackageManagerMarkerTests(unittest.TestCase):
+    def staged_root(self, scratch, app=True):
+        root = pathlib.Path(scratch) / 'ardia'
+        runtime = root / 'lib/ardia'
+        runtime.mkdir(parents=True)
+        if app:
+            (runtime / formats.APP_LIBRARY_NAME).write_bytes(b'\x7fELF')
+        (root / 'share/applications').mkdir(parents=True)
+        for name, entry in formats.desktop_entries().items():
+            (root / 'share/applications' / name).write_text(entry)
+        (root / 'share/polkit-1/actions').mkdir(parents=True)
+        shutil.copyfile(LINUX / 'dev.ardia.linux.policy', root / 'share/polkit-1/actions/dev.ardia.linux.policy')
+        (root / 'share/apparmor.d').mkdir(parents=True)
+        shutil.copyfile(LINUX / 'ardia.apparmor', root / 'share/apparmor.d/ardia')
+        return root
+
+    def test_the_rpm_tree_tells_the_app_rpm_installed_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = pathlib.Path(scratch) / 'tree'
+            formats.stage_rpm_tree(self.staged_root(scratch), tree, '0.2.48')
+            marker = tree / 'usr/lib/ardia/package-manager'
+            self.assertEqual(marker.read_text(), 'rpm\n')
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o644)
+
+    def test_an_rpm_tree_without_the_app_fails_instead_of_shipping_unmarked(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaisesRegex(ValueError, 'has no libardia_app.so to mark as installed by rpm'):
+                formats.stage_rpm_tree(self.staged_root(scratch, app=False), pathlib.Path(scratch) / 'tree', '0.2.48')
+
+    def test_the_flatpak_build_tells_the_app_flatpak_installed_it_and_fails_without_the_app(self):
+        ardia = formats.flatpak_manifest(FlatpakTests.SOURCE)['modules'][1]
+        [command] = [line for line in ardia['build-commands'] if formats.PACKAGE_MANAGER_MARKER in line]
+        with tempfile.TemporaryDirectory() as scratch:
+            app = pathlib.Path(scratch) / 'app'
+            local = command.replace('/app/', shlex.quote(str(app)) + '/')
+            (app / 'lib/ardia').mkdir(parents=True)
+            self.assertNotEqual(subprocess.run(['sh', '-ec', local]).returncode, 0)
+            self.assertFalse((app / 'lib/ardia/package-manager').exists())
+            (app / 'lib/ardia' / formats.APP_LIBRARY_NAME).write_bytes(b'\x7fELF')
+            self.assertEqual(subprocess.run(['sh', '-ec', local]).returncode, 0)
+            self.assertEqual((app / 'lib/ardia/package-manager').read_text(), 'flatpak\n')
+
+    def test_only_the_release_bundle_is_marked_and_the_flathub_manifest_is_left_unmarked(self):
+        def marker_lines(manifest):
+            return [line for line in manifest['modules'][1]['build-commands'] if formats.PACKAGE_MANAGER_MARKER in line]
+        self.assertIn(' echo flatpak > ', marker_lines(formats.flatpak_manifest(FlatpakTests.SOURCE))[0])
+        self.assertEqual(marker_lines(formats.flatpak_manifest(FlatpakTests.SOURCE, bundle=False)), [])
+        with tempfile.TemporaryDirectory() as scratch:
+            result = run(sys.executable, LINUX / 'linux_formats.py', 'flathub', '--version', '0.2.49', '--sha256', DIGEST, '--out', scratch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads((pathlib.Path(scratch) / 'dev.ardia.Ardia.json').read_text())
+        self.assertEqual(marker_lines(manifest), [])
+
+    def test_the_arch_package_writes_the_same_marker_the_formats_write(self):
+        line = f"""  printf '%s\\n' {formats.package_manager_line('pacman')} > "$pkgdir/usr/lib/ardia/{formats.PACKAGE_MANAGER_MARKER}"\n"""
+        self.assertIn(line, (ARCH / 'PKGBUILD').read_text())
+
+    def test_the_app_reads_the_marker_the_packages_write(self):
+        reader = (REPO / 'crates/ardia-app/src/linux_update_kind.rs').read_text()
+        self.assertIn(f'pub const MARKER_NAME: &str = "{formats.PACKAGE_MANAGER_MARKER}";', reader)
+        for manager in formats.PACKAGE_MANAGERS:
+            self.assertIn(f'"{manager}" => ', reader)
+
+    def test_only_managers_ardia_packages_for_are_written(self):
+        for manager in ('dpkg', '', 'pacman; rm -rf /', None):
+            with self.assertRaisesRegex(ValueError, 'no package manager named'):
+                formats.package_manager_line(manager)
 
 
 class FlatpakTests(unittest.TestCase):
@@ -551,17 +643,16 @@ class FlatpakTests(unittest.TestCase):
             def run_case(output, extra_args):
                 captured = []
 
-                def fake_run(command, **_kwargs):
-                    if 'flatpak-builder' in command:
-                        manifest = pathlib.Path(command[-1])
-                        captured.append((manifest.parent / f'{formats.FLATPAK_ID}.metainfo.xml').read_text())
-                    return subprocess.CompletedProcess(command, 0)
+                def capture_metainfo(command):
+                    manifest = pathlib.Path(command[-1])
+                    captured.append((manifest.parent / f'{formats.FLATPAK_ID}.metainfo.xml').read_text())
 
                 argv = ['linux_formats.py', 'from-tarball', '--tarball', str(tarball), '--version', '0.2.49', '--flatpak', str(output), *extra_args]
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
                      mock.patch.object(sys, 'argv', argv), \
                      mock.patch.object(formats.shutil, 'which', side_effect=lambda tool: f'/usr/bin/{tool}'), \
-                     mock.patch.object(formats.subprocess, 'run', side_effect=fake_run):
+                     mock.patch.object(formats.subprocess, 'run', side_effect=lambda command, **_kwargs: subprocess.CompletedProcess(command, 0)), \
+                     mock.patch.object(formats.subprocess, 'Popen', side_effect=lambda command, **_kwargs: FakeFlatpakBuilder(command, on_start=capture_metainfo)):
                     formats.main()
                 self.assertEqual(len(captured), 1)
                 return [image.text for image in ElementTree.fromstring(captured[0]).iter('image')]
@@ -579,6 +670,142 @@ class FlatpakTests(unittest.TestCase):
             self.assertNotEqual(exited.exception.code, 0)
             self.assertIn('never a branch', stderr.getvalue())
             fake_run.assert_not_called()
+
+    def build_flatpaks(self, root, state, builder, runs=1):
+        payload = root / 'payload'
+        payload.mkdir(exist_ok=True)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), \
+             mock.patch.dict(os.environ, {'ARDIA_FLATPAK_STATE_DIR': str(state), 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/dev/null'}), \
+             mock.patch.object(formats.shutil, 'which', side_effect=lambda tool: f'/usr/bin/{tool}'), \
+             mock.patch.object(formats.subprocess, 'run', side_effect=lambda command, **_kwargs: subprocess.CompletedProcess(command, 0)), \
+             mock.patch.object(formats.subprocess, 'Popen', side_effect=builder):
+            try:
+                for run_index in range(runs):
+                    work = root / f'run-{run_index}'
+                    work.mkdir()
+                    formats.build_flatpak_from_dir(payload, root / f'{run_index}.flatpak', '0.2.49', work=work)
+            finally:
+                self.stderr = stderr.getvalue()
+
+    def test_a_shared_state_dir_keeps_the_manifest_path_so_the_build_cache_hits_across_runs(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            state = root / 'state'
+            builds = []
+
+            def record(command):
+                manifest = pathlib.Path(command[-1])
+                builds.append((command, manifest, json.loads(manifest.read_text())))
+
+            self.build_flatpaks(root, state, lambda command, **_kwargs: FakeFlatpakBuilder(
+                command, 'Cache hit for zypak, skipping build\nBuilding module ardia in /x\n', on_start=record), runs=2)
+
+            (first_command, first_manifest, first_json), (_, second_manifest, second_json) = builds
+            self.assertEqual(first_manifest, second_manifest)
+            self.assertEqual(first_manifest.parent, state / 'manifest')
+            self.assertEqual(first_json['modules'][0], second_json['modules'][0])
+            self.assertIn(f'--state-dir={state}', first_command)
+            self.assertIn('--rebuild-on-sdk-change', first_command)
+            self.assertIn('flatpak-builder: Cache hit for zypak, skipping build', self.stderr)
+            self.assertIn('flatpak-builder: Building module ardia in /x', self.stderr)
+
+    def test_flatpak_builder_holds_the_state_dir_lock_until_it_exits(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            state = root / 'state'
+            contended = []
+
+            def try_lock(_command):
+                with open(state / '.manifest.lock') as other:
+                    try:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        contended.append(False)
+                    except BlockingIOError:
+                        contended.append(True)
+
+            self.build_flatpaks(root, state, lambda command, **_kwargs: FakeFlatpakBuilder(command, on_start=try_lock))
+            self.assertEqual(contended, [True])
+            with open(state / '.manifest.lock') as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_failed_flatpak_builder_keeps_its_whole_output_and_releases_the_lock(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            state = root / 'state'
+            output = 'Building module zypak in /x\nmake: *** [Makefile:12: zypak-helper] Error 1\n'
+            with self.assertRaises(subprocess.CalledProcessError) as failed:
+                self.build_flatpaks(root, state, lambda command, **_kwargs: FakeFlatpakBuilder(command, output, returncode=2))
+            self.assertEqual(failed.exception.returncode, 2)
+            self.assertEqual(failed.exception.output, output)
+            self.assertIn('flatpak-builder: Building module zypak in /x', self.stderr)
+            self.assertIn('make: *** [Makefile:12: zypak-helper] Error 1', self.stderr)
+            self.assertNotIn('flatpak-builder: done', self.stderr)
+            with open(state / '.manifest.lock') as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_an_interrupted_flatpak_builder_tree_is_stopped_before_the_lock_is_released_even_on_a_second_interrupt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            state = root / 'state'
+            builders = []
+            signals = []
+            polls = iter([None, KeyboardInterrupt, None, -15])
+            lock_held_when_stopped = []
+
+            class InterruptedOutput(io.StringIO):
+                def __iter__(self):
+                    yield 'Building module zypak in /x\n'
+                    raise KeyboardInterrupt
+
+            def start(command, **_kwargs):
+                builder = FakeFlatpakBuilder(command, stdout=InterruptedOutput())
+
+                def poll():
+                    result = next(polls)
+                    if result is KeyboardInterrupt:
+                        raise KeyboardInterrupt
+                    if result is not None:
+                        with open(state / '.manifest.lock') as other:
+                            try:
+                                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                lock_held_when_stopped.append(False)
+                            except BlockingIOError:
+                                lock_held_when_stopped.append(True)
+                        builder.returncode = result
+                    return result
+
+                builder.poll = poll
+                builders.append(builder)
+                return builder
+
+            with self.assertRaises(KeyboardInterrupt), \
+                 mock.patch.object(formats, 'process_tree', side_effect=lambda pid: [pid, pid + 1]), \
+                 mock.patch.object(formats, 'process_running', return_value=False), \
+                 mock.patch.object(formats.os, 'kill', side_effect=lambda pid, number: signals.append((pid, number))):
+                self.build_flatpaks(root, state, start)
+            builder, = builders
+            self.assertEqual(builder.returncode, -15)
+            self.assertEqual(signals, [(424242, signal.SIGTERM), (424243, signal.SIGTERM)] * 2)
+            self.assertTrue(builder.stdout.closed)
+            self.assertEqual(lock_held_when_stopped, [True])
+            self.assertIn('flatpak-builder: Building module zypak in /x', self.stderr)
+            self.assertIn('\nBuilding module zypak in /x\n', self.stderr)
+            with open(state / '.manifest.lock') as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @unittest.skipUnless(pathlib.Path('/proc/self/stat').exists(), 'needs /proc')
+    def test_stopping_a_wrapped_builder_stops_the_child_its_wrapper_does_not_signal(self):
+        wrapper = subprocess.Popen(['sh', '-c', 'sleep 60 & echo $!; wait'], stdout=subprocess.PIPE, text=True)
+        child = int(wrapper.stdout.readline())
+        try:
+            formats.stop_flatpak_builder(wrapper, timeout=5)
+            self.assertIsNotNone(wrapper.returncode)
+            self.assertFalse(formats.process_running(child))
+        finally:
+            wrapper.stdout.close()
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child, signal.SIGKILL)
 
     @unittest.skipUnless(shutil.which('appstreamcli'), 'appstreamcli')
     def test_appstreamcli_accepts_the_metainfo(self):

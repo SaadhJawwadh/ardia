@@ -1,5 +1,6 @@
 // Copyright 2026 Ardia. Apache-2.0.
 
+#include "build/build_config.h"
 #include "chrome/browser/ardia/ac_cli_ops.h"
 
 #include <limits>
@@ -10,9 +11,12 @@
 
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
+#include "build/build_config.h"
 #include "components/policy/core/browser/url_list/url_list_policy_pref_names.h"
+#if !BUILDFLAG(IS_WIN)
 #include "chrome/browser/ardia/ac_cli_devtools_sessions.h"
 #include "chrome/browser/ardia/ac_cli_tab_ops.h"
+#endif
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/devtools/devtools_availability_checker.h"
@@ -25,6 +29,7 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace ardia {
 namespace {
@@ -88,7 +93,20 @@ base::DictValue EngineCliTotals() {
       .Set("probesMissed", Clamped(c.probes_missed))
       .Set("quickRechecks", Clamped(c.quick_rechecks))
       .Set("quickRecheckFallbacks", Clamped(c.quick_recheck_fallbacks))
+      .Set("pageDeltas", Clamped(c.page_deltas))
+      .Set("pageDeltasUnchanged", Clamped(c.page_deltas_unchanged))
+      .Set("pageDeltasFullFallback", Clamped(c.page_deltas_full_fallback))
+      .Set("screenshotsSom", Clamped(c.screenshots_som))
+      .Set("screenshotsUnchanged", Clamped(c.screenshots_unchanged))
+      .Set("screenshotsRefCrop", Clamped(c.screenshots_ref_crop))
+      .Set("acts", Clamped(c.acts))
+      .Set("actsFailed", Clamped(c.acts_failed))
+      .Set("actsNotDelivered", Clamped(c.acts_not_delivered))
+#if !BUILDFLAG(IS_WIN)
       .Set("liveSessions", static_cast<int>(LiveCliDevToolsSessions()));
+#else
+      .Set("liveSessions", 0);
+#endif
 }
 
 int CancelAllCliOps() {
@@ -98,10 +116,14 @@ int CancelAllCliOps() {
     ++CliCounts().cancelled;
     std::move(op.cancel).Run();
   }
+#if !BUILDFLAG(IS_WIN)
   const int sessions = static_cast<int>(LiveCliDevToolsSessions());
   CloseAllCliDevToolsSessions();
   ReleaseAllPooledTabProbes();
   return static_cast<int>(ops.size()) + sessions;
+#else
+  return static_cast<int>(ops.size());
+#endif
 }
 
 bool CliRemoteDebuggingAllowed() {
@@ -141,6 +163,28 @@ bool CliPluginRefusedUrl(const GURL& url) {
   return true;
 }
 
+bool CliOriginPluginRestricted(const url::Origin& origin) {
+  const url::SchemeHostPort& tuple = origin.GetTupleOrPrecursorTupleIfOpaque();
+  if (tuple.IsValid() &&
+      (tuple.GetURL().SchemeIsFile() || CliPluginRefusedUrl(tuple.GetURL()))) {
+    return true;
+  }
+  const GURL url = origin.GetURL();
+  return url.is_valid() && (url.SchemeIsFile() || CliPluginRefusedUrl(url));
+}
+
+bool CliFramePluginRestricted(content::RenderFrameHost* frame) {
+  for (content::RenderFrameHost* cur = frame; cur;
+       cur = cur->GetParentOrOuterDocument()) {
+    if (cur->GetWebUI() || cur->GetLastCommittedURL().SchemeIsFile() ||
+        CliPluginRefusedUrl(cur->GetLastCommittedURL()) ||
+        CliOriginPluginRestricted(cur->GetLastCommittedOrigin())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool CliShowsPluginRefusedUrl(content::WebContents* contents) {
   if (!contents || contents->IsBeingDestroyed()) {
     return false;
@@ -150,24 +194,40 @@ bool CliShowsPluginRefusedUrl(content::WebContents* contents) {
     return true;
   }
   bool refused = false;
-  contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
-      [&](content::RenderFrameHost* frame) {
-        if (CliPluginRefusedUrl(frame->GetLastCommittedURL())) {
-          refused = true;
-          return content::RenderFrameHost::FrameIterationAction::kStop;
-        }
-        return content::RenderFrameHost::FrameIterationAction::kContinue;
-      });
+  if (content::RenderFrameHost* main = contents->GetPrimaryMainFrame()) {
+    main->ForEachRenderFrameHostWithAction(
+        [&](content::RenderFrameHost* frame) {
+          if (CliPluginRefusedUrl(frame->GetLastCommittedURL()) ||
+              CliOriginPluginRestricted(frame->GetLastCommittedOrigin())) {
+            refused = true;
+            return content::RenderFrameHost::FrameIterationAction::kStop;
+          }
+          return content::RenderFrameHost::FrameIterationAction::kContinue;
+        });
+  }
   return refused;
 }
 
 bool CliFrameRefused(content::RenderFrameHost* frame) {
-  if (!frame || frame->GetBrowserContext()->IsOffTheRecord() ||
-      frame->GetWebUI() || CliRefusedUrl(frame->GetLastCommittedURL())) {
+  if (!frame || frame->GetBrowserContext()->IsOffTheRecord()) {
     return true;
   }
-  Profile* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
-  return profile && !IsInspectionAllowed(profile, frame);
+  for (content::RenderFrameHost* cur = frame; cur;
+       cur = cur->GetParentOrOuterDocument()) {
+    if (cur->GetWebUI() || CliRefusedUrl(cur->GetLastCommittedURL())) {
+      return true;
+    }
+    const url::SchemeHostPort& tuple =
+        cur->GetLastCommittedOrigin().GetTupleOrPrecursorTupleIfOpaque();
+    if (tuple.IsValid() && CliRefusedUrl(tuple.GetURL())) {
+      return true;
+    }
+    Profile* profile = Profile::FromBrowserContext(cur->GetBrowserContext());
+    if (profile && !IsInspectionAllowed(profile, cur)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool CliAnyFrameRefused(content::WebContents* contents) {
@@ -175,14 +235,16 @@ bool CliAnyFrameRefused(content::WebContents* contents) {
     return true;
   }
   bool refused = false;
-  contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
-      [&](content::RenderFrameHost* frame) {
-        if (frame->IsRenderFrameLive() && CliFrameRefused(frame)) {
-          refused = true;
-          return content::RenderFrameHost::FrameIterationAction::kStop;
-        }
-        return content::RenderFrameHost::FrameIterationAction::kContinue;
-      });
+  if (content::RenderFrameHost* main = contents->GetPrimaryMainFrame()) {
+    main->ForEachRenderFrameHostWithAction(
+        [&](content::RenderFrameHost* frame) {
+          if (frame->IsRenderFrameLive() && CliFrameRefused(frame)) {
+            refused = true;
+            return content::RenderFrameHost::FrameIterationAction::kStop;
+          }
+          return content::RenderFrameHost::FrameIterationAction::kContinue;
+        });
+  }
   return refused;
 }
 
@@ -195,14 +257,16 @@ bool CliShowsLocalFile(content::WebContents* contents) {
     return true;
   }
   bool local = false;
-  contents->GetPrimaryMainFrame()->ForEachRenderFrameHostWithAction(
-      [&](content::RenderFrameHost* frame) {
-        if (frame->GetLastCommittedURL().SchemeIsFile()) {
-          local = true;
-          return content::RenderFrameHost::FrameIterationAction::kStop;
-        }
-        return content::RenderFrameHost::FrameIterationAction::kContinue;
-      });
+  if (content::RenderFrameHost* main = contents->GetPrimaryMainFrame()) {
+    main->ForEachRenderFrameHostWithAction(
+        [&](content::RenderFrameHost* frame) {
+          if (frame->GetLastCommittedURL().SchemeIsFile()) {
+            local = true;
+            return content::RenderFrameHost::FrameIterationAction::kStop;
+          }
+          return content::RenderFrameHost::FrameIterationAction::kContinue;
+        });
+  }
   return local;
 }
 
@@ -321,11 +385,16 @@ int CancelCliOps(std::string_view owner) {
     ++CliCounts().cancelled;
     std::move(cancel).Run();
   }
+#if !BUILDFLAG(IS_WIN)
   return static_cast<int>(cancels.size()) + CloseCliDevToolsSessionsOf(owner);
+#else
+  return static_cast<int>(cancels.size());
+#endif
 }
 
 }
 
+#if !BUILDFLAG(IS_WIN)
 AC_ARGS_CALL(ac_cli_cancel) {
   ardia::Reply out = call.TakeReply();
   if (call.Bool("all")) {
@@ -338,3 +407,4 @@ AC_ARGS_CALL(ac_cli_cancel) {
   }
   out.Send(base::DictValue().Set("cancelled", ardia::CancelCliOps(owner)));
 }
+#endif

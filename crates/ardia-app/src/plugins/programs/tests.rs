@@ -107,7 +107,7 @@ fn run_from_path(s: &Scratch, program: &str) -> String {
 
 #[cfg(windows)]
 fn runnable_path(path: &Path) -> String {
-    crate::plugins::process::strip_verbatim_str(&path.to_string_lossy())
+    crate::plugins::os_fs::strip_verbatim_str(&path.to_string_lossy())
 }
 
 #[cfg(windows)]
@@ -856,7 +856,12 @@ fn a_rollback_leaves_a_launcher_another_installer_replaced_alone() {
     assert_eq!(written, LinkedOne::Written(ours.clone()));
     let theirs = os::path_bytes(&store.join(program_file("theirs")));
     assert_eq!(bin.swap("kit", &ours, &theirs), Swapped::Done);
-    assert!(!put_back_launcher(&bin, "kit", &written, Some(&before)));
+    assert!(!put_back_launcher(
+        &bin,
+        "kit",
+        &written,
+        Some((&before, &bin.store))
+    ));
     assert_eq!(bin.target_bytes("kit"), Some(theirs.clone()));
     let fresh = commit_link(&bin, "fresh", &s.places.bin_dir, &ours, &Seen::Absent).unwrap();
     assert_eq!(bin.swap("fresh", &ours, &theirs), Swapped::Done);
@@ -866,7 +871,7 @@ fn a_rollback_leaves_a_launcher_another_installer_replaced_alone() {
         &bin,
         "kit",
         &LinkedOne::Kept,
-        Some(&before)
+        Some((&before, &bin.store))
     ));
     assert_eq!(bin.target_bytes("kit"), Some(theirs));
     let undone = commit_link(&bin, "undone", &s.places.bin_dir, &ours, &Seen::Absent).unwrap();

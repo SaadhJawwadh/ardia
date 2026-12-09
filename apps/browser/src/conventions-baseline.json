@@ -57,7 +57,6 @@
     "apps/phone/test/phone-runs/scalewatch.sh": 1,
     "apps/phone/test/phone-runs/timed.sh": 2,
     "engine/chromium/src/chrome/browser/ardia/tests/test_pip_hyprland.py": 1,
-    "packages/ardiacore/tests/ubo-hiding-cleanup.test.mjs": 2,
     "scripts/agent/cpu-cap": 3,
     "scripts/agent/locked": 1,
     "scripts/benchmarks/desktop/processes.test.mjs": 1,

@@ -520,7 +520,9 @@ mod tests {
         };
         match crate::cli::parse(args, &read) {
             crate::cli::CliOutcome::Run(config) => *config,
-            other => panic!("expected a launch, got {other:?}"),
+            other @ crate::cli::CliOutcome::Exit { .. } => {
+                panic!("expected a launch, got {other:?}")
+            }
         }
     }
 

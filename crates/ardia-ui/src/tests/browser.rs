@@ -342,7 +342,10 @@ fn move_native_tab_to_second_window(
     let first = b.update(cx, |_, w, _| w.window_handle().window_id());
     assert_eq!(owner_of(cx, raw), Some(first));
     if hold_before_move {
-        assert!(set_held_elsewhere(handle_of(raw), true).is_none());
+        assert!(matches!(
+            set_held_elsewhere(handle_of(raw), true),
+            crate::window::native_views::HeldRelease::None
+        ));
     }
     b.new_tab(cx, "https://stays.example");
     b.activate(cx, &tab);
@@ -1238,7 +1241,10 @@ fn native_views_move_between_windows_unless_held_in_full_screen(cx: &mut TestApp
     let (b, second_id) = move_native_tab_to_second_window(cx, raw, true);
     b.redraw(cx);
     assert_ne!(owner_of(cx, raw), Some(second_id));
-    assert!(set_held_elsewhere(handle_of(raw), false).is_some());
+    assert!(matches!(
+        set_held_elsewhere(handle_of(raw), false),
+        crate::window::native_views::HeldRelease::Deferred(_)
+    ));
     cx.run_until_parked();
     assert_eq!(owner_of(cx, raw), Some(second_id));
 

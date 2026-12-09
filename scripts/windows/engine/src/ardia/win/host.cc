@@ -946,6 +946,7 @@ base::DictValue Host::Info() {
     wanted.Append(entry.second);
   }
   result.Set("keyboardWanted", std::move(wanted));
+  result.Set("reportsQuitCancelled", true);
   return result;
 }
 

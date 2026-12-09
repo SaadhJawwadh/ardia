@@ -85,6 +85,7 @@ class CliMediaLeanTests(unittest.TestCase):
                 ROOT / "ac_cli_screenshot_budget.cc",
                 ROOT / "ac_cli_screenshot_encode.cc",
                 ROOT / "ac_cli_screenshot_frames.cc",
+                ROOT / "ac_cli_screenshot_som.cc",
                 ROOT / "ac_cli_devtools_sessions.cc",
                 STUBS / "scenarios.cc",
                 STUBS / "screenshot_budget_scenarios.cc",

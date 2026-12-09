@@ -687,10 +687,12 @@ impl AppCoordinator {
     }
 
     pub fn request_quit_from_user(&self) {
+        self.disarm_held_update("another quit was asked for");
         self.ask_before_quitting(false);
     }
 
     pub fn request_quit_to_relaunch(&self) {
+        self.disarm_held_update("another quit was asked for");
         let claimed = self.claim_quit_attempt(false);
         self.mark_quit_relaunches();
         if let Some(attempt) = claimed {

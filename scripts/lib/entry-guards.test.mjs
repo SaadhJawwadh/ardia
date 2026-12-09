@@ -35,6 +35,7 @@ const GUARDED = [
   "scripts/ci/prune-caches.mjs",
   "scripts/lib/worktree-deps.mjs",
   "scripts/linux/drm-check.mjs",
+  "scripts/verify-packaged-features.mjs",
 ];
 
 const ARGV1 = String.raw`process\.argv\s*\[\s*1\s*\]`;

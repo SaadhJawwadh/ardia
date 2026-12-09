@@ -284,20 +284,22 @@ dependencies = [
  "aes",
  "aes-gcm",
  "anyhow",
+ "ardia-crypto",
  "ardia-engine",
  "ardia-import-core",
- "ardia-plugin-jail",
  "ardia-profile",
  "ardia-shell",
  "ardia-state",
  "ardia-telemetry",
  "ardia-theme",
  "ardia-ui",
+ "ardia-update-core",
  "async-io",
  "base64 0.22.1",
  "block2 0.6.2",
  "cbc",
  "des",
+ "ed25519-dalek",
  "env_logger",
  "flate2",
  "futures",
@@ -409,6 +411,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -421,17 +424,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ardia-plugin-jail"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "ardia-profile"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "log",
+ "mach2",
  "parking_lot",
  "proptest",
  "serde_json",
@@ -547,6 +545,7 @@ dependencies = [
  "gpui_macos",
  "gpui_platform",
  "image",
+ "libc",
  "log",
  "objc2-core-foundation",
  "parking_lot",
@@ -555,6 +554,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "sys-locale",
  "unicode-normalization",
  "unicode-segmentation",
  "usvg",
@@ -2941,7 +2941,6 @@ dependencies = [
 [[package]]
 name = "gpui_wgpu"
 version = "0.1.0"
-source = "git+https://github.com/longbridge/gpui-fast?rev=5ac1f03aa1d9a570159c06db4996f35de1e1a1ba#5ac1f03aa1d9a570159c06db4996f35de1e1a1ba"
 dependencies = [
  "anyhow",
  "bytemuck",

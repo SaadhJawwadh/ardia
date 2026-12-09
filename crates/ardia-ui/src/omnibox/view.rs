@@ -808,7 +808,7 @@ fn add_chip(c: &Chrome) -> AnyElement {
                 .relative()
                 .text_size(px(font_panel()))
                 .text_color(p.chip_text)
-                .child("Open a tab or file"),
+                .child(crate::i18n::t("Open a tab or file")),
         )
         .into_any_element()
 }
@@ -1117,8 +1117,7 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
         None => (frame.left, frame.top, frame.width),
     };
     let clip = pose.as_ref().and_then(|pose| pose.clip);
-    surface(c, variant)
-        .id("command-panel")
+    crate::content::web_slot::page_hole_shell(surface(c, variant).id("command-panel"), radius)
         .debug_selector(|| "command-panel".into())
         .opacity_group()
         .absolute()
@@ -1179,7 +1178,6 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
                 })
                 .child(body(c, variant, Some(panel))),
         )
-        .child(crate::content::web_slot::page_hole(radius))
         .children(menu)
         .into_any_element()
 }

@@ -547,7 +547,7 @@ export function OpeningCard({ tab, geometry: g, centerX, centerY, growsAtMount =
   const host = display(tab.url).host;
   const title = tabCardTitle(tab, host);
   const start = { translateX: centerX - g.width / 2, translateY: centerY - g.height / 2, scale: frame.startScale, cornerRadius: g.cardCorner / frame.startScale };
-  const to = grown ? { translateX: 0, translateY: 0, scale: full, cornerRadius: endsSquare ? 0 : DECK.displayCornerRadius / full } : start;
+  const to = grown ? { translateX: 0, translateY: 0, scale: full, cornerRadius: endsSquare ? 0 : g.screenCorner / full } : start;
   return (
     <MotionView
       testID="openingCard"

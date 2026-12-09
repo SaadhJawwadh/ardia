@@ -10,8 +10,10 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/strings/string_util.h"
 #include "base/values.h"
 #include "chrome/browser/ardia/ac_cli_ops.h"
+#include "chrome/browser/ardia/ac_cli_screenshot_som.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
@@ -36,6 +38,27 @@ std::optional<ScreenshotFormat> ParseScreenshotFormat(
     return ScreenshotFormat::kWebp;
   }
   return std::nullopt;
+}
+
+std::optional<int> WholeInt(const base::Value* value, int min, int max) {
+  if (!value) {
+    return std::nullopt;
+  }
+  int parsed = 0;
+  if (value->is_int()) {
+    parsed = value->GetInt();
+  } else if (value->is_double()) {
+    const double number = value->GetDouble();
+    if (!std::isfinite(number) || std::trunc(number) != number ||
+        number < min || number > max) {
+      return std::nullopt;
+    }
+    parsed = static_cast<int>(number);
+  } else {
+    return std::nullopt;
+  }
+  return (parsed >= min && parsed <= max) ? std::optional<int>(parsed)
+                                          : std::nullopt;
 }
 
 std::optional<gfx::RectF> ClipFrom(const base::DictValue* clip) {
@@ -106,9 +129,12 @@ bool TabDrawsOnScreen(content::WebContents* contents) {
 std::optional<ScreenshotOptions> ScreenshotOptionsFromCdp(
     const base::DictValue& params) {
   ScreenshotOptions options;
-  const std::string* format = params.FindString("format");
-  if (format) {
-    std::optional<ScreenshotFormat> parsed = ParseScreenshotFormat(*format);
+  if (const base::Value* format = params.Find("format")) {
+    if (!format->is_string()) {
+      return std::nullopt;
+    }
+    std::optional<ScreenshotFormat> parsed =
+        ParseScreenshotFormat(format->GetString());
     if (!parsed) {
       return std::nullopt;
     }
@@ -116,22 +142,66 @@ std::optional<ScreenshotOptions> ScreenshotOptionsFromCdp(
   } else {
     options.format = ScreenshotFormat::kPng;
   }
-  if (params.FindBool("captureBeyondViewport").value_or(false) ||
-      !params.FindBool("fromSurface").value_or(true)) {
-    return std::nullopt;
+  if (const base::Value* beyond = params.Find("captureBeyondViewport")) {
+    if (!beyond->is_bool() || beyond->GetBool()) {
+      return std::nullopt;
+    }
+  }
+  if (const base::Value* from_surface = params.Find("fromSurface")) {
+    if (!from_surface->is_bool() || !from_surface->GetBool()) {
+      return std::nullopt;
+    }
   }
   options.clip_in_dips = true;
-  options.quality = std::clamp(params.FindInt("quality").value_or(80), 0, 100);
-  if (const base::DictValue* clip = params.FindDict("clip")) {
-    options.clip = ClipFrom(clip);
+  if (const base::Value* quality = params.Find("quality")) {
+    std::optional<int> parsed = WholeInt(quality, 0, 100);
+    if (!parsed) {
+      return std::nullopt;
+    }
+    options.quality = *parsed;
+  } else {
+    options.quality = 80;
+  }
+  if (const base::Value* clip_val = params.Find("clip")) {
+    if (!clip_val->is_dict()) {
+      return std::nullopt;
+    }
+    const base::DictValue& clip = clip_val->GetDict();
+    options.clip = ClipFrom(&clip);
     if (!options.clip) {
       return std::nullopt;
     }
-    const std::optional<double> scale = clip->FindDouble("scale");
-    if (scale && (!std::isfinite(*scale) || *scale <= 0 || *scale > 4)) {
+    if (const base::Value* scale_val = clip.Find("scale")) {
+      if (!(scale_val->is_int() || scale_val->is_double())) {
+        return std::nullopt;
+      }
+      const double scale = scale_val->GetDouble();
+      if (!std::isfinite(scale) || scale <= 0 || scale > 4) {
+        return std::nullopt;
+      }
+      options.scale = scale;
+    }
+  }
+  if (const base::Value* ref = params.Find("ref")) {
+    if (!ref->is_string() || options.clip ||
+        !ValidScreenshotRef(ref->GetString())) {
       return std::nullopt;
     }
-    options.scale = scale.value_or(1.0);
+    const std::string& raw = ref->GetString();
+    options.ref = raw.starts_with('@') ? raw.substr(1) : raw;
+    options.clip_in_dips = false;
+  }
+  if (const base::Value* marks = params.Find("marks")) {
+    if (!marks->is_bool()) {
+      return std::nullopt;
+    }
+    options.marks = marks->GetBool();
+  }
+  if (const base::Value* hash = params.Find("ifHashMatches")) {
+    if (!hash->is_string() || !ValidScreenshotHash(hash->GetString())) {
+      return std::nullopt;
+    }
+    options.if_hash_matches = base::ToLowerASCII(hash->GetString());
   }
   return options;
 }
@@ -140,9 +210,13 @@ std::optional<ScreenshotOptions> ScreenshotOptionsFromArgs(
     const base::DictValue& args,
     std::string* error) {
   ScreenshotOptions options;
-  const std::string* format = args.FindString("format");
-  if (format) {
-    std::optional<ScreenshotFormat> parsed = ParseScreenshotFormat(*format);
+  if (const base::Value* format = args.Find("format")) {
+    if (!format->is_string()) {
+      *error = "format must be png, jpeg or webp";
+      return std::nullopt;
+    }
+    std::optional<ScreenshotFormat> parsed =
+        ParseScreenshotFormat(format->GetString());
     if (!parsed) {
       *error = "format must be png, jpeg or webp";
       return std::nullopt;
@@ -151,37 +225,70 @@ std::optional<ScreenshotOptions> ScreenshotOptionsFromArgs(
   } else {
     options.format = ScreenshotFormat::kJpeg;
   }
-  const std::optional<int> quality = args.FindInt("quality");
-  if (quality && (*quality < 1 || *quality > 100)) {
-    *error = "quality must be 1 to 100";
-    return std::nullopt;
+  if (const base::Value* quality = args.Find("quality")) {
+    std::optional<int> parsed = WholeInt(quality, 1, 100);
+    if (!parsed) {
+      *error = "quality must be 1 to 100";
+      return std::nullopt;
+    }
+    options.quality = *parsed;
+  } else {
+    options.quality = 80;
   }
-  options.quality = quality.value_or(80);
-  if (const base::DictValue* clip = args.FindDict("clip")) {
-    options.clip = ClipFrom(clip);
+  if (const base::Value* clip = args.Find("clip")) {
+    if (!clip->is_dict()) {
+      *error = "clip must be {x, y, width, height} in CSS pixels";
+      return std::nullopt;
+    }
+    options.clip = ClipFrom(&clip->GetDict());
     if (!options.clip) {
       *error = "clip must be {x, y, width, height} in CSS pixels";
       return std::nullopt;
     }
   }
-  const std::optional<double> scale = args.FindDouble("scale");
-  if (scale && (!std::isfinite(*scale) || *scale < 0.1 || *scale > 4)) {
-    *error = "scale must be 0.1 to 4";
-    return std::nullopt;
-  }
-  options.scale = scale.value_or(1.0);
-  if (const base::Value* max_edge = args.Find("maxEdge")) {
-    std::optional<int> parsed;
-    if (max_edge->is_int()) {
-      parsed = max_edge->GetInt();
-    } else if (max_edge->is_double()) {
-      const double value = max_edge->GetDouble();
-      if (std::isfinite(value) && std::trunc(value) == value &&
-          value >= kMinMaxEdge && value <= kMaxSide) {
-        parsed = static_cast<int>(value);
-      }
+  if (const base::Value* ref = args.Find("ref")) {
+    if (!ref->is_string() || !ValidScreenshotRef(ref->GetString())) {
+      *error = "ref must look like e12 or @e12";
+      return std::nullopt;
     }
-    if (!parsed || *parsed < kMinMaxEdge || *parsed > kMaxSide) {
+    if (options.clip) {
+      *error = "give clip or ref, not both";
+      return std::nullopt;
+    }
+    const std::string& raw_ref = ref->GetString();
+    options.ref = raw_ref.starts_with('@') ? raw_ref.substr(1) : raw_ref;
+  }
+  if (const base::Value* marks = args.Find("marks")) {
+    if (!marks->is_bool()) {
+      *error = "marks must be true or false";
+      return std::nullopt;
+    }
+    options.marks = marks->GetBool();
+  }
+  if (const base::Value* hash = args.Find("ifHashMatches")) {
+    if (!hash->is_string() || !ValidScreenshotHash(hash->GetString())) {
+      *error = "ifHashMatches must be a hex hash";
+      return std::nullopt;
+    }
+    options.if_hash_matches = base::ToLowerASCII(hash->GetString());
+  }
+  if (const base::Value* scale = args.Find("scale")) {
+    if (!(scale->is_int() || scale->is_double())) {
+      *error = "scale must be 0.1 to 4";
+      return std::nullopt;
+    }
+    const double number = scale->GetDouble();
+    if (!std::isfinite(number) || number < 0.1 || number > 4) {
+      *error = "scale must be 0.1 to 4";
+      return std::nullopt;
+    }
+    options.scale = number;
+  } else {
+    options.scale = 1.0;
+  }
+  if (const base::Value* max_edge = args.Find("maxEdge")) {
+    std::optional<int> parsed = WholeInt(max_edge, kMinMaxEdge, kMaxSide);
+    if (!parsed) {
       *error = "maxEdge must be an integer from 64 to 8192";
       return std::nullopt;
     }
@@ -194,10 +301,12 @@ std::optional<ScreenshotOptions> ScreenshotOptionsFromArgs(
     }
     options.fresh_frame = fresh_frame->GetBool();
   }
-  options.owner = args.FindString("owner") ? *args.FindString("owner") : "";
-  if (!options.owner.empty() && !ValidCliOwner(options.owner)) {
-    *error = "bad owner";
-    return std::nullopt;
+  if (const base::Value* owner = args.Find("owner")) {
+    if (!owner->is_string() || !ValidCliOwner(owner->GetString())) {
+      *error = "bad owner";
+      return std::nullopt;
+    }
+    options.owner = owner->GetString();
   }
   options.max_encoded_bytes = kMaxCliEncodedBytes;
   return options;

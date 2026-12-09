@@ -5,7 +5,7 @@ use oxc::codegen::Codegen;
 use oxc::parser::Parser;
 use oxc::semantic::SemanticBuilder;
 use oxc::span::SourceType;
-use oxc::transformer::{HelperLoaderMode, JsxRuntime, TransformOptions, Transformer};
+use oxc::transformer::{JsxRuntime, TransformOptions, Transformer};
 
 pub const JSX_IMPORT_SOURCE: &str = "ardia/ui";
 pub const ES_TARGET: &str = "es2023";
@@ -68,7 +68,7 @@ pub fn transpile_as(path: &str, source: &str, kind: SourceKind) -> Result<String
             source.len()
         )));
     }
-    if !kind.needs_transform() && !source.contains("async") {
+    if !kind.needs_transform() {
         return Ok(source.to_owned());
     }
     let allocator = Allocator::default();
@@ -93,9 +93,6 @@ pub fn transpile_as(path: &str, source: &str, kind: SourceKind) -> Result<String
     options.jsx.runtime = JsxRuntime::Automatic;
     options.jsx.development = false;
     options.jsx.import_source = Some(JSX_IMPORT_SOURCE.to_owned());
-    options.env.es2017.async_to_generator = true;
-    options.env.es2018.async_generator_functions = true;
-    options.helper_loader.mode = HelperLoaderMode::External;
     let transformed = Transformer::new(&allocator, Path::new(path), &options)
         .build_with_scoping(scoping, &mut program);
     if transformed.diagnostics.has_errors() {
@@ -145,19 +142,23 @@ mod tests {
     }
 
     #[test]
-    fn async_functions_lower_onto_the_runtime_helpers_in_every_source_kind() {
+    fn async_functions_stay_native_in_every_source_kind() {
         let source = "export const f = async () => { for await (const x of []) await x; };\nexport async function* g() { yield* g(); }";
         for path in ["a.js", "a.ts", "a.tsx"] {
             let out = transpile(path, source).unwrap();
-            for helper in [
-                "babelHelpers.asyncToGenerator",
-                "babelHelpers.wrapAsyncGenerator",
-                "babelHelpers.asyncIterator",
-                "babelHelpers.asyncGeneratorDelegate",
-            ] {
-                assert!(out.contains(helper), "{path} misses {helper}: {out}");
-            }
-            assert!(!out.contains("async "), "{path} kept a native async: {out}");
+            assert!(
+                out.contains("async () =>"),
+                "{path} lowered an async arrow: {out}"
+            );
+            assert!(
+                out.contains("async function* g"),
+                "{path} lowered an async generator: {out}"
+            );
+            assert!(out.contains("for await"), "{path} lowered for await: {out}");
+            assert!(
+                !out.contains("babelHelpers"),
+                "{path} references runtime helpers: {out}"
+            );
         }
     }
 

@@ -645,6 +645,7 @@ pub mod socket {
     use super::wire::{REQUESTS, answer_wire_line_with, read_line, reply};
     use crate::control_doorbell::{Grant, refusal_line};
     use crate::coordinator::AppCoordinator;
+    use crate::plugins::os_fs::{FileLock, TryLock};
 
     pub const MAX_CONNECTIONS: usize = 8;
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -662,7 +663,7 @@ pub mod socket {
         wake: Option<UnixStream>,
         thread: Option<JoinHandle<()>>,
         open: Open,
-        _lock: std::fs::File,
+        _lock: FileLock,
     }
 
     fn only_owner_can_connect(path: &Path) -> bool {
@@ -913,7 +914,7 @@ pub mod socket {
         false
     }
 
-    fn take_lock(socket: &Path) -> io::Result<std::fs::File> {
+    fn take_lock(socket: &Path) -> io::Result<FileLock> {
         let path = lock_path(socket);
         let lock = match open_lock_file(&path) {
             Ok(lock) => Ok(lock),
@@ -938,17 +939,19 @@ pub mod socket {
                 "The socket's lock file isn't yours alone, so Ardia won't serve this data folder.",
             ));
         }
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            ardia_telemetry::counts::count("cli_socket_lock_refusals");
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "Another Ardia is serving this data folder.",
-            ));
+        match FileLock::try_acquire(lock) {
+            TryLock::Held(lock) => Ok(lock),
+            TryLock::Busy(_) | TryLock::Failed(_) => {
+                ardia_telemetry::counts::count("cli_socket_lock_refusals");
+                Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "Another Ardia is serving this data folder.",
+                ))
+            }
         }
-        Ok(lock)
     }
 
-    fn claim(path: &Path) -> io::Result<(UnixListener, std::fs::File)> {
+    fn claim(path: &Path) -> io::Result<(UnixListener, FileLock)> {
         if path.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1219,6 +1222,16 @@ pub mod socket {
             self.scope
         }
 
+        #[cfg(test)]
+        pub(crate) fn fd_copies(&self) -> Vec<std::os::fd::OwnedFd> {
+            use std::os::fd::AsFd;
+            let mut copies = vec![self._lock.as_fd().try_clone_to_owned().expect("lock copy")];
+            if let Some(wake) = &self.wake {
+                copies.push(wake.as_fd().try_clone_to_owned().expect("wake copy"));
+            }
+            copies
+        }
+
         pub fn healthy(&self) -> bool {
             !self.stop.load(Ordering::Acquire)
                 && !self.exited.load(Ordering::Acquire)
@@ -1239,7 +1252,9 @@ pub mod socket {
             crate::control_tabs::release_all_holds();
             let served: Vec<u64> = self.open.lock().keys().copied().collect();
             crate::control_ops::devtools::close_served(&served);
-            drop(self.wake.take());
+            if let Some(wake) = self.wake.take() {
+                let _ = wake.shutdown(std::net::Shutdown::Both);
+            }
             for (_, stream) in self.open.lock().drain() {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
@@ -1951,7 +1966,10 @@ pub mod socket {
                 std::fs::symlink_metadata(&lock).expect("lock").mode() & 0o7777,
                 0o600
             );
-            assert_eq!(extended_access(again.1.as_raw_fd()), Access::None);
+            assert_eq!(
+                extended_access(std::os::fd::AsFd::as_fd(&again.1).as_raw_fd()),
+                Access::None
+            );
             drop(again);
             std::fs::remove_file(&lock).expect("lock");
             std::os::unix::fs::symlink(folder.join("elsewhere"), &lock).expect("link");
@@ -2025,6 +2043,126 @@ pub mod socket {
             crate::control_signals::notify_wake_in_scope();
             assert!(app.control_socket_healthy());
             assert!(UnixStream::connect(&socket).is_ok());
+            app.stop_control_socket();
+        }
+
+        #[test]
+        fn a_wake_that_lands_during_another_restart_still_finds_the_socket_healthy() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let dir = tempfile::tempdir().expect("dir");
+            let folder = private_folder(&dir, "data");
+            let socket = folder.join("ArdiaControl.sock");
+            let app = control_app(&folder, "ipc-wake-during-restart");
+            app.configure_control_socket(folder, Some(socket.clone()));
+            assert!(app.control_socket_healthy());
+            for _ in 0..40 {
+                std::fs::remove_file(&socket).expect("simulate socket lost during sleep");
+                let start = Arc::new(std::sync::Barrier::new(2));
+                let rival = {
+                    let app = Arc::clone(&app);
+                    let start = Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        app.ensure_control_socket()
+                    })
+                };
+                start.wait();
+                crate::control_signals::notify_wake_in_scope();
+                assert!(app.control_socket_healthy());
+                rival.join().expect("rival restart");
+            }
+            app.stop_control_socket();
+        }
+
+        #[test]
+        fn a_restart_while_a_spawned_child_still_holds_copies_of_the_servers_fds_succeeds() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let dir = tempfile::tempdir().expect("dir");
+            let folder = private_folder(&dir, "data");
+            let socket = folder.join("ArdiaControl.sock");
+            let app = control_app(&folder, "ipc-spawned-child-copies");
+            app.set_control_socket_retry_delay(Duration::from_secs(3600));
+            let held = take_lock(&socket).expect("another instance holds the lock");
+            app.configure_control_socket(folder, Some(socket.clone()));
+            assert!(!app.control_socket_healthy());
+            let spawned_child_copy = std::os::fd::AsFd::as_fd(&held)
+                .try_clone_to_owned()
+                .expect("copy");
+            drop(held);
+            assert!(app.ensure_control_socket());
+            drop(spawned_child_copy);
+            let spawned_child_copies = app.control_socket_fd_copies();
+            assert_eq!(spawned_child_copies.len(), 2);
+            std::fs::remove_file(&socket).expect("simulate socket lost during sleep");
+            crate::control_signals::notify_wake_in_scope();
+            assert!(app.control_socket_healthy());
+            drop(spawned_child_copies);
+            assert!(UnixStream::connect(&socket).is_ok());
+            app.stop_control_socket();
+        }
+
+        #[test]
+        fn a_retry_left_from_a_busy_lock_never_recreates_a_socket_that_started_since() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let dir = tempfile::tempdir().expect("dir");
+            let folder = private_folder(&dir, "data");
+            let socket = folder.join("ArdiaControl.sock");
+            let app = control_app(&folder, "ipc-stale-retry");
+            app.set_control_socket_retry_delay(Duration::from_secs(3600));
+            let held = take_lock(&socket).expect("another instance holds the lock");
+            app.configure_control_socket(folder, Some(socket.clone()));
+            assert_eq!(app.control_socket_retry_state(), (true, 1));
+            let (epoch, token) = (app.control_socket_epoch(), app.control_socket_retry_token());
+            drop(held);
+            assert!(app.ensure_control_socket());
+            assert_eq!(app.control_socket_retry_state(), (false, 0));
+            std::fs::remove_file(&socket).expect("simulate socket lost during sleep");
+            assert!(!app.run_control_socket_retry(epoch, token));
+            assert!(!socket.exists());
+            assert!(!app.control_socket_healthy());
+            app.stop_control_socket();
+        }
+
+        #[test]
+        fn a_retry_still_waiting_for_a_busy_lock_starts_the_socket_once_the_lock_clears() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let dir = tempfile::tempdir().expect("dir");
+            let folder = private_folder(&dir, "data");
+            let socket = folder.join("ArdiaControl.sock");
+            let app = control_app(&folder, "ipc-current-retry");
+            app.set_control_socket_retry_delay(Duration::from_secs(3600));
+            let held = take_lock(&socket).expect("another instance holds the lock");
+            app.configure_control_socket(folder, Some(socket));
+            assert_eq!(app.control_socket_retry_state(), (true, 1));
+            let (epoch, token) = (app.control_socket_epoch(), app.control_socket_retry_token());
+            assert!(!app.run_control_socket_retry(epoch, token));
+            assert_eq!(app.control_socket_retry_state(), (true, 2));
+            drop(held);
+            assert!(app.run_control_socket_retry(epoch, token));
+            assert_eq!(app.control_socket_retry_state(), (false, 0));
+            assert!(app.control_socket_healthy());
+            app.stop_control_socket();
+        }
+
+        #[test]
+        fn a_retry_refused_during_a_quit_still_lets_a_later_start_schedule_another() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let dir = tempfile::tempdir().expect("dir");
+            let folder = private_folder(&dir, "data");
+            let socket = folder.join("ArdiaControl.sock");
+            let app = control_app(&folder, "ipc-retry-while-quitting");
+            app.set_control_socket_retry_delay(Duration::from_secs(3600));
+            let held = take_lock(&socket).expect("another instance holds the lock");
+            app.configure_control_socket(folder, Some(socket));
+            assert_eq!(app.control_socket_retry_state(), (true, 1));
+            let (epoch, token) = (app.control_socket_epoch(), app.control_socket_retry_token());
+            app.shutting_down.store(true, Ordering::Release);
+            assert!(!app.run_control_socket_retry(epoch, token));
+            assert_eq!(app.control_socket_retry_state(), (false, 1));
+            app.shutting_down.store(false, Ordering::Release);
+            assert!(!app.ensure_control_socket());
+            assert_eq!(app.control_socket_retry_state(), (true, 2));
+            drop(held);
             app.stop_control_socket();
         }
 

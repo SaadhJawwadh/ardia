@@ -131,19 +131,42 @@ fn previews() -> &'static Mutex<HashMap<&'static str, Arc<gpui::Image>>> {
     PREVIEWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn shrink_premultiplied(image: &image::RgbaImage, pixels: u32) -> image::RgbaImage {
+    if image.width() == pixels && image.height() == pixels {
+        return image.clone();
+    }
+    let mut premultiplied = image.clone();
+    for pixel in premultiplied.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    let mut shrunk = image::imageops::resize(
+        &premultiplied,
+        pixels,
+        pixels,
+        image::imageops::FilterType::Triangle,
+    );
+    for pixel in shrunk.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            pixel.0 = [0; 4];
+            continue;
+        }
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+        }
+    }
+    shrunk
+}
+
 fn downscale_png(bytes: &[u8], pixels: u32) -> Option<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    use image::imageops::FilterType as ResizeFilter;
     use image::{ColorType, ImageEncoder};
 
     let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
-    let resized = if decoded.width() == pixels && decoded.height() == pixels {
-        decoded.to_rgba8()
-    } else {
-        decoded
-            .resize_exact(pixels, pixels, ResizeFilter::Triangle)
-            .to_rgba8()
-    };
+    let resized = shrink_premultiplied(&decoded.to_rgba8(), pixels);
     let mut out = Vec::new();
     PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
         .write_image(resized.as_raw(), pixels, pixels, ColorType::Rgba8.into())
@@ -1291,15 +1314,10 @@ mod platform {
     pub fn window_icon(id: &str) -> Option<Arc<image::RgbaImage>> {
         let artwork = VARIANTS.iter().find(|variant| variant.id == id)?.artwork?;
         let decoded = image::load_from_memory_with_format(artwork, image::ImageFormat::Png).ok()?;
-        Some(Arc::new(
-            decoded
-                .resize_exact(
-                    WINDOW_ICON_PIXELS,
-                    WINDOW_ICON_PIXELS,
-                    image::imageops::FilterType::Triangle,
-                )
-                .to_rgba8(),
-        ))
+        Some(Arc::new(super::shrink_premultiplied(
+            &decoded.to_rgba8(),
+            WINDOW_ICON_PIXELS,
+        )))
     }
 
     #[derive(Debug)]
@@ -1607,6 +1625,68 @@ mod tests {
         );
         set("mono-flat", true);
         assert!(matches!(platform::next_step(shown()), Step::Nothing));
+    }
+
+    #[test]
+    fn shrinking_keeps_the_colour_of_edges_that_fade_into_transparency() {
+        let half_red = image::RgbaImage::from_fn(8, 8, |x, _| {
+            if x < 4 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let small = shrink_premultiplied(&half_red, 3);
+        assert!(small.pixels().any(|pixel| pixel[3] > 0 && pixel[3] < 255));
+        for pixel in small.pixels() {
+            match pixel[3] {
+                0 => assert_eq!(pixel.0, [0, 0, 0, 0]),
+                _ => assert_eq!((pixel[0] >= 250, pixel[1], pixel[2]), (true, 0, 0)),
+            }
+        }
+        assert_eq!(shrink_premultiplied(&half_red, 8), half_red);
+    }
+
+    #[test]
+    fn the_plum_icon_keeps_bright_edges_when_shrunk_for_windows_and_settings() {
+        let plum = VARIANTS
+            .iter()
+            .find(|variant| variant.id == "plum")
+            .and_then(|variant| variant.artwork)
+            .unwrap();
+        let source = image::load_from_memory_with_format(plum, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        let straight =
+            image::imageops::resize(&source, 128, 128, image::imageops::FilterType::Triangle);
+        let shrunk = shrink_premultiplied(&source, 128);
+        let edge_brightness = |image: &image::RgbaImage| {
+            let edges: Vec<u32> = image
+                .pixels()
+                .filter(|pixel| (32..224).contains(&pixel[3]))
+                .map(|pixel| u32::from(pixel[0].max(pixel[1]).max(pixel[2])))
+                .collect();
+            assert!(!edges.is_empty(), "plum has translucent edges at 128 px");
+            edges.iter().sum::<u32>() / edges.len() as u32
+        };
+        let opaque_brightness = {
+            let opaque: Vec<u32> = shrunk
+                .pixels()
+                .filter(|pixel| pixel[3] == 255)
+                .map(|pixel| u32::from(pixel[0].max(pixel[1]).max(pixel[2])))
+                .collect();
+            opaque.iter().sum::<u32>() / opaque.len() as u32
+        };
+        let darkened = edge_brightness(&straight);
+        let kept = edge_brightness(&shrunk);
+        assert!(
+            kept > darkened + 20,
+            "premultiplied edges {kept}, straight edges {darkened}"
+        );
+        assert!(
+            kept * 10 >= opaque_brightness * 7,
+            "edges {kept} stay near the opaque body {opaque_brightness}"
+        );
     }
 
     #[test]

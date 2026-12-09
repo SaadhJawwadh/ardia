@@ -259,7 +259,7 @@ fn group_gone(pgid: i32) -> bool {
 }
 
 #[test]
-fn v2_and_v3_plugins_share_the_user_folder_without_seeing_each_other() {
+fn v3_discovery_skips_a_manifest_2_folder_in_the_user_folder() {
     let data = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let user = config.path().join("plugins");
@@ -276,17 +276,6 @@ fn v2_and_v3_plugins_share_the_user_folder_without_seeing_each_other() {
         r#"{"manifest":3,"id":"chat","name":"Chat","main":"main.ts"}"#,
     )
     .unwrap();
-    let v2 = crate::plugins::folders::PluginFolders::new(
-        data.path().to_path_buf(),
-        config.path().to_path_buf(),
-    )
-    .list();
-    let v2_names: Vec<&str> = v2.iter().map(|listing| listing.name.as_str()).collect();
-    assert!(v2_names.contains(&"notes"), "{v2_names:?}");
-    assert!(
-        !v2_names.contains(&"chat"),
-        "v2 never lists a manifest 3 plugin: {v2_names:?}"
-    );
     let v3 = super::discovery::discover(&super::discovery::roots(data.path(), config.path()));
     assert_eq!(
         v3.iter().map(|found| found.id.as_str()).collect::<Vec<_>>(),
@@ -1142,6 +1131,116 @@ fn closing_waits_for_no_plugin_that_is_still_starting() {
     *world.env.stall.lock() = None;
 }
 
+fn accent(hue: f32) -> ardia_shell::ThemePalette {
+    ardia_shell::ThemePalette::default().with("accent", gpui::hsla(hue, 0.5, 0.5, 1.0))
+}
+
+fn start_during_theme_changes(started: f32, during: &[(f32, bool)]) -> (World, Value) {
+    let world = World::new();
+    world.plugin(
+        "late",
+        manifest("late", json!({ "tabs": true })),
+        &[(
+            "main.ts",
+            r#"
+import { active } from "ardia/tabs";
+import { changed } from "ardia/theme";
+import { set } from "ardia/storage";
+changed.on((theme) => set("revision", theme.revision));
+active();
+"#,
+        )],
+    );
+    assert_eq!(
+        world.manager.set_grant("late", AccessToggle::Enabled, true),
+        Ok(true)
+    );
+    assert!(world.manager.set_theme(accent(started), false));
+
+    *world.env.stall.lock() = Some("ardia-plugin-late".to_owned());
+    let manager = Arc::clone(&world.manager);
+    let starting = std::thread::spawn(move || manager.enable("late"));
+    let deadline = Instant::now() + WAIT;
+    while !world.env.stalled.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "main never reached the slow call"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for (hue, dark) in during {
+        assert!(world.manager.set_theme(accent(*hue), *dark));
+    }
+    *world.env.stall.lock() = None;
+    starting.join().unwrap().expect("the plugin starts");
+    let heard = world.wait_for_storage("late", "revision");
+    (world, heard)
+}
+
+#[test]
+fn a_plugin_starting_during_a_theme_change_joins_with_the_newer_palette() {
+    let (world, heard) = start_during_theme_changes(0.1, &[(0.7, true)]);
+    assert_eq!(
+        world.manager.runtime_palette("late").as_deref(),
+        Some(&accent(0.7)),
+        "a runtime that joined mid theme change kept the palette it started with"
+    );
+    assert_eq!(heard, json!(2), "the plugin never heard the newer theme");
+}
+
+#[test]
+fn a_plugin_starting_while_the_theme_changes_and_comes_back_hears_the_last_revision() {
+    let (world, heard) = start_during_theme_changes(0.1, &[(0.7, true), (0.1, false)]);
+    assert_eq!(
+        world.manager.runtime_palette("late").as_deref(),
+        Some(&accent(0.1))
+    );
+    assert_eq!(
+        heard,
+        json!(3),
+        "a theme that changed and came back during startup left the plugin on the middle one"
+    );
+}
+
+#[test]
+fn concurrent_theme_changes_take_one_revision_each_and_keep_the_palette_in_step() {
+    let world = World::new();
+    let changes = Arc::new(AtomicUsize::new(0));
+    let writers: Vec<_> = (0..8)
+        .map(|writer| {
+            let manager = Arc::clone(&world.manager);
+            let changes = Arc::clone(&changes);
+            std::thread::spawn(move || {
+                for round in 0..250 {
+                    let hue = ((writer * 250 + round) % 7) as f32 / 7.0;
+                    if manager.set_theme(accent(hue), round % 2 == 0) {
+                        changes.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let (theme, palette, revision) = world.manager.theme_snapshot();
+    assert_eq!(
+        theme.revision,
+        changes.load(Ordering::Relaxed) as u64,
+        "two theme changes shared a revision"
+    );
+    assert_eq!(
+        revision, theme.revision,
+        "the pushed palette and the theme carry different revisions"
+    );
+    let palette = palette.expect("a palette was pushed");
+    assert_eq!(
+        super::manager::theme_info(&palette, theme.dark, theme.revision),
+        theme,
+        "the pushed palette and the theme drifted apart"
+    );
+}
+
 #[gpui::test]
 fn replacing_a_dock_panel_keeps_one_view_mounted(cx: &mut TestAppContext) {
     let runtime = ardia_shell::ShellRuntime::spawn(ardia_shell::RuntimeConfig::memory(
@@ -1409,4 +1508,84 @@ fn opencode_side_chat_streams_follows_the_active_tab_and_leaves_no_process_behin
     assert_eq!(state.borrow().registrations("plugin:opencode-sidechat"), 0);
     assert!(!ardia_ui::chrome_slots::has_dock_panels());
     drop(world.config);
+}
+
+#[test]
+fn bundled_extension_permissions_are_reviewed_and_page_access_is_revocable() {
+    let legacy: super::grants::Grants = serde_json::from_value(json!({
+        "approved": "old-hash", "enabled": true
+    }))
+    .unwrap();
+    assert!(legacy.scripts);
+    let revoked: super::grants::Grants = serde_json::from_value(json!({
+        "approved": "old-hash", "enabled": true, "scripts": false
+    }))
+    .unwrap();
+    assert!(!revoked.scripts);
+    assert!(!super::grants::Grants::default().scripts);
+    #[cfg(unix)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bundle.crx");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(super::extension_access::permissions(&path, true).is_err());
+    }
+    let world = World::new();
+    let dir = world.plugin(
+        "page-access",
+        json!({
+            "manifest": 3, "id": "page-access", "name": "Page Access", "main": "main.ts",
+            "capabilities": { "extensions": true, "scripts": true, "uiOverrides": true, "chrome": true, "storage": true },
+            "contributes": { "extensions": [{ "name": "companion", "path": "extension" }], "docks": [{"id":"page-panel", "title":"Page Panel", "edge":"right", "view":"panel.tsx"}] }
+        }),
+        &[("main.ts", "import { list as extensions } from 'ardia/extensions'; import { list as scripts, registerStyle } from 'ardia/scripts'; import { set } from 'ardia/storage'; extensions(); scripts(); let allowed = true; try { registerStyle({matches:['https://example.com/*'],css:'body{}'}); } catch { allowed = false; } if (!allowed) set('denied', true);"), ("extension/manifest.json", r#"{"manifest_version":3,"name":"Companion","version":"1","permissions":["tabs"],"host_permissions":["https://example.com/*"],"content_scripts":[{"matches":["https://example.org/*"],"js":["content.js"]}]}"#), ("extension/content.js", ""), ("panel.tsx", "export default () => null;")],
+    );
+    let reviewed = world.shown("page-access");
+    let card = world.manager.disclosures().remove(0);
+    for permission in ["tabs", "https://example.com/*", "https://example.org/*"] {
+        assert!(
+            card.items
+                .iter()
+                .any(|item| item.detail.contains(permission))
+        );
+    }
+    world.approve("page-access");
+    for toggle in [AccessToggle::Extensions, AccessToggle::Scripts] {
+        assert_eq!(
+            world.manager.set_grant("page-access", toggle, false),
+            Ok(true)
+        );
+    }
+    world.sink.take();
+    world.manager.reconcile("page-access").unwrap();
+    assert_eq!(world.wait_for_storage("page-access", "denied"), json!(true));
+    assert!(
+        world
+            .sink
+            .take()
+            .iter()
+            .any(|op| matches!(op, UiOp::Dock(..)))
+    );
+    let ctx = world.manager.running("page-access").unwrap();
+    assert!(ctx.effective.enabled && ctx.effective.ui_overrides);
+    assert!(!ctx.effective.extensions && !ctx.effective.scripts);
+    let shared = super::pillars::Shared::new(world.data.path(), world.env.clone(), false);
+    let pillars = super::pillars::Pillars::new(&ctx, &shared).unwrap();
+    assert!(pillars.bridge().is_none());
+    assert!(pillars.manifest().contributions.extensions.is_empty());
+    assert_eq!(pillars.modules().len(), 2);
+    std::fs::write(
+        dir.join("extension/manifest.json"),
+        r#"{"manifest_version":3,"name":"Companion","version":"1","permissions":["cookies"]}"#,
+    )
+    .unwrap();
+    assert!(
+        !world
+            .manager
+            .set_toggle("page-access", AccessToggle::Extensions, true, &reviewed)
+    );
+    world.manager.discover();
+    assert_ne!(world.shown("page-access"), reviewed);
+    assert!(!world.manager.disclosures()[0].is_on(AccessToggle::Enabled));
 }

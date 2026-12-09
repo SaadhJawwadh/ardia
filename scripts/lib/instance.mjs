@@ -13,6 +13,11 @@ import { isAlive } from "./pid.mjs";
 export { isAlive, launchVariables, mergeLaunchEnv };
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function within(work, ms, late) {
+  let timer;
+  const expired = new Promise((settle) => { timer = setTimeout(settle, ms, late); });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
 const here = fileURLToPath(import.meta.url);
 const errorMessage = (error) => error instanceof Error ? error.message
   : typeof error === "string" ? error : inspect(error, { customInspect: false });
@@ -213,7 +218,7 @@ export async function devtools(target, { name = target.url, connectTimeout } = {
     const id = ++seq;
     const reply = new Promise((r) => pending.set(id, r));
     ws.send(JSON.stringify({ id, method, params }));
-    const msg = await Promise.race([reply, sleep(timeout).then(() => ({ error: "cdp timeout" }))]);
+    const msg = await within(reply, timeout, { error: "cdp timeout" });
     pending.delete(id);
     if (msg.error) throw new Error(`${method}: ${JSON.stringify(msg.error)}`);
     return msg.result;
@@ -353,7 +358,7 @@ export async function uboReady(port, { seconds = 90, until = Date.now() + second
       .then((r) => r.json(), () => []);
     const background = list.find((t) => t.type === "background_page" && t.url.includes(UBO_ID));
     if (background) {
-      const session = await Promise.race([devtools(background), sleep(left()).then(() => null)]).catch(() => null);
+      const session = await devtools(background, { connectTimeout: left() }).catch(() => null);
       try {
         const ready = session && (await session.eval(
           `self.µBlock?.isReadyPromise ? µBlock.isReadyPromise.then(() => µBlock.supportStats.allReadyAfter ?? "ready") : null`,
@@ -370,8 +375,9 @@ export async function uboReady(port, { seconds = 90, until = Date.now() + second
 }
 
 export async function launch(app, opts = {}) {
+  if (opts.arch !== undefined && !["arm64", "x86_64"].includes(opts.arch)) throw new Error(`arch is arm64 or x86_64, got ${opts.arch}`);
   app = resolve(app);
-  const installed = (path) => /^\/Applications\/[^/]+\.app(\/|$)/.test(path);
+  const installed = (path) => [path, realPath(path)].some((candidate) => /^\/(applications|system)(\/|$)/i.test(candidate));
   if (installed(app) || (opts.runsFrom && installed(resolve(opts.runsFrom))))
     throw new Error("never an installed app: pass a build (apps/browser/build-*)");
   app = realPath(app);
@@ -409,7 +415,7 @@ export async function launch(app, opts = {}) {
   }, opts.env));
   const log = resolve(opts.log ?? join(data, "app.out.log"));
   const before = binaryPids(binary);
-  const openArgs = ["-g", "-n", ...Object.entries(env).filter(([, v]) => v !== null && v !== undefined).flatMap(([k, v]) => ["--env", `${k}=${v}`]),
+  const openArgs = ["-g", "-n", ...(opts.arch ? ["--arch", opts.arch] : []), ...Object.entries(env).filter(([, v]) => v !== null && v !== undefined).flatMap(([k, v]) => ["--env", `${k}=${v}`]),
     "--stdout", log, "--stderr", log, ...(opts.urls?.length ? ["-a", app, ...opts.urls] : [app]), ...(opts.args?.length ? ["--args", ...opts.args] : [])];
   const launchedAt = Date.now();
   opts.beforeOpen?.(launchedAt);

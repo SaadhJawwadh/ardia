@@ -10,12 +10,14 @@
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/types/expected.h"
 #include "chrome/browser/ardia/ac_cli_cdp.h"
+#include "chrome/browser/ardia/ac_cli_mojo_snapshot.h"
 #include "chrome/browser/ardia/ac_cli_page_model.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/gfx/geometry/size_f.h"
@@ -68,6 +70,8 @@ class PageReader : public content::WebContentsObserver {
   };
 
   bool Plan();
+  void TryMojoSnapshot();
+  void OnMojoSnapshot(MojoSnapshotOutcome outcome);
   bool RefreshSessions();
   void WaitForSessions();
   void BeginRead();
@@ -113,6 +117,7 @@ class PageReader : public content::WebContentsObserver {
   int phase_ = 0;
   int session_polls_ = 0;
   bool waiting_sessions_ = false;
+  base::ScopedClosureRunner mojo_cancel_;
   base::OneShotTimer poll_;
   base::WeakPtrFactory<PageReader> weak_factory_{this};
 };

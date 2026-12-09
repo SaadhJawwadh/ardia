@@ -39,6 +39,12 @@ struct SymbolCache {
     max_bytes: usize,
 }
 
+#[derive(Debug, PartialEq)]
+enum SymbolHit {
+    Miss,
+    Hit(Option<Arc<Image>>),
+}
+
 impl SymbolCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
@@ -59,10 +65,15 @@ impl SymbolCache {
             .saturating_add(value.as_ref().map_or(0, |image| image.bytes().len()))
     }
 
-    fn get(&mut self, key: &SymbolKey) -> Option<Option<Arc<Image>>> {
-        let slot = *self.index.get(key)?;
+    fn get(&mut self, key: &SymbolKey) -> SymbolHit {
+        let Some(&slot) = self.index.get(key) else {
+            return SymbolHit::Miss;
+        };
         self.move_to_front(slot);
-        Some(self.nodes[slot].as_ref()?.value.clone())
+        match self.nodes[slot].as_ref() {
+            Some(entry) => SymbolHit::Hit(entry.value.clone()),
+            None => SymbolHit::Miss,
+        }
     }
 
     fn insert(&mut self, key: SymbolKey, value: Option<Arc<Image>>) {
@@ -236,7 +247,7 @@ pub fn symbol_image(request: SymbolRequest<'_>) -> Option<Arc<Image>> {
         weight: request.weight,
         rgba: request.rgba,
     };
-    if let Some(found) = cache().lock().get(&key) {
+    if let SymbolHit::Hit(found) = cache().lock().get(&key) {
         return found;
     }
     let rendered =
@@ -902,7 +913,7 @@ mod tests {
             cache.insert(test_key(i), fake_image(100));
         }
         assert_eq!(cache.len(), 4);
-        assert!(cache.get(&test_key(0)).is_some());
+        assert!(matches!(cache.get(&test_key(0)), SymbolHit::Hit(_)));
         cache.insert(test_key(4), fake_image(100));
         assert_eq!(cache.len(), 4);
         assert!(cache.contains(&test_key(0)), "touched entry stays hot");
@@ -943,7 +954,7 @@ mod tests {
         assert!(cache.total_bytes() < before_bytes);
 
         cache.insert(test_key(100), None);
-        assert_eq!(cache.get(&test_key(100)), Some(None));
+        assert_eq!(cache.get(&test_key(100)), SymbolHit::Hit(None));
         assert!(cache.total_bytes() <= 300);
     }
 }

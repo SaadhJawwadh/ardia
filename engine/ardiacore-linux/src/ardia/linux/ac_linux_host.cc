@@ -155,8 +155,12 @@
 #include "base/uuid.h"
 #include "base/unguessable_token.h"
 #include "base/values.h"
+#include "ardia/core/ac_hooks.h"
 #include "chrome/browser/ardia/ac_cli_console_ring.h"
+#include "chrome/browser/ardia/ac_cli_lean_mode.h"
+#include "chrome/browser/ardia/ac_cli_network_ring.h"
 #include "chrome/browser/ardia/ac_cli_owned_tabs.h"
+#include "chrome/browser/ardia/ac_cli_tab_interceptors.h"
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 #include "chrome/browser/ardia/public/ac_engine.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
@@ -9051,6 +9055,12 @@ void StartLinuxHost() {
   });
   ardia::SetLinuxOpenUrlsSink(std::move(open_urls));
   ardia::desktop::Platform().InstallReauth();
+  ardia::InstallCliTabInterceptors();
+  ardiacore::InstallLinuxAgentPermissionPrompts();
+  g_ardia_will_create_subresource_url_loader_factory =
+      &ardia::MaybeProxyLeanURLLoaderFactory;
+  g_ardia_linux_page_host_binder = &ardiacore::RegisterLinuxPageHostBinder;
+  ardia::InstallCliNetworkRing();
   if (ardiacore::StartLinuxAppHost()) return;
   ardia::InstallCliVisibleTabs();
   ardia::InstallCliConsoleRing();
@@ -9062,7 +9072,6 @@ void StartLinuxHost() {
     }
     return -1;
   };
-  g_ardia_linux_page_host_binder = &ardiacore::RegisterLinuxPageHostBinder;
   g_ardia_linux_auto_pip_requested = [](content::WebContents* contents) {
     for (const auto& [id, host] : Hosts()) host->NoteAutoPictureInPictureRequested(contents);
     ardia::linux_pip::NoteIntent(contents, ardia::linux_pip::Intent::kAutomatic);

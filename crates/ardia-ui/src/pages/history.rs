@@ -1293,7 +1293,7 @@ fn row_menu(ctx: &Ctx, menu: RowMenu) -> AnyElement {
                 })
                 .snap_to_window_with_margin(px(8.))
                 .child(
-                    popover("history-submenu", false, 200., &p)
+                    popover("history-submenu", p.glass, 200., &p)
                         .debug_selector(|| "history-submenu".into())
                         .occlude()
                         .child(
@@ -1345,7 +1345,7 @@ fn row_menu(ctx: &Ctx, menu: RowMenu) -> AnyElement {
                     .position(at)
                     .snap_to_window_with_margin(px(8.))
                     .child(
-                        popover("history-menu", false, MENU_WIDTH, &p)
+                        popover("history-menu", p.glass, MENU_WIDTH, &p)
                             .debug_selector(|| "history-menu".into())
                             .occlude()
                             .children(rows),
@@ -1391,7 +1391,7 @@ fn clear_dialog(
     };
     let range_rows = dialog.range_open.then(|| {
         div().absolute().top(px(28.)).left_0().child(
-            popover("clear-range-menu", false, RANGE_MIN_WIDTH + 20., &p)
+            popover("clear-range-menu", p.glass, RANGE_MIN_WIDTH + 20., &p)
                 .occlude()
                 .children(ClearRange::ALL.iter().map(|range| {
                     let pick = ctx.clone();
@@ -1455,7 +1455,7 @@ fn clear_dialog(
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .text_color(p.text)
-                        .child("Time range"),
+                        .child(crate::i18n::t("Time range")),
                 )
                 .child(
                     div()
@@ -1513,7 +1513,9 @@ fn clear_dialog(
                     .mt(px(10.))
                     .text_size(px(crate::primitives::tokens::type_size::caption()))
                     .text_color(p.destructive)
-                    .child("Some browsing data could not be cleared. Please try again."),
+                    .child(crate::i18n::t(
+                        "Some browsing data could not be cleared. Please try again.",
+                    )),
             )
         })
         .child(

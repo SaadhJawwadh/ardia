@@ -20,6 +20,7 @@
 #include "ardia/core/ac_contents_background.h"
 #include "ardia/core/ac_desktop_capture.h"
 #include "ardia/core/ac_fake_media.h"
+#include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_app_urls.h"
 #include "ardia/core/ac_page_channel.h"
 #import "ardia/core/ardiacore_internal.h"
@@ -202,6 +203,10 @@ void ACWebContentsDelegate::RunFileChooser(
     content::RenderFrameHost* render_frame_host,
     scoped_refptr<content::FileSelectListener> listener,
     const blink::mojom::FileChooserParams& params) {
+  if (g_ardia_agent_file_chooser &&
+      g_ardia_agent_file_chooser(render_frame_host, &listener, params)) {
+    return;
+  }
   if (AnswerFileChooserFromHost(render_frame_host, listener, params)) {
     return;
   }

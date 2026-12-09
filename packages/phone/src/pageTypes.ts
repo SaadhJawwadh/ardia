@@ -67,6 +67,7 @@ export type PageViewProps = ViewProps & {
   floatingBottomRoom?: number;
   summaryLook?: PageSummaryLook;
   obscuredInsets?: PageObscuredInsets;
+  fittedBottomInset?: number;
   obscuredColors?: PageObscuredColors;
   topClearance?: number;
   obscuresSafeTop?: boolean;

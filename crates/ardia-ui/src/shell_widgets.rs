@@ -313,27 +313,19 @@ impl NativeWidget for LiquidGlassWidget {
 #[derive(Default)]
 struct EchoGuard {
     sent: u64,
-    latest_edit: u64,
-    submit: Option<u64>,
+    answered: u64,
     last_value: Option<String>,
 }
 
 impl EchoGuard {
-    fn edited(&mut self, seq: u64) {
+    fn posted(&mut self, seq: u64) {
         self.sent = self.sent.max(seq);
-        self.latest_edit = self.latest_edit.max(seq);
-    }
-
-    fn submitted(&mut self, seq: u64) {
-        self.sent = self.sent.max(seq);
-        self.submit = Some(seq);
     }
 
     fn resolve(
         &mut self,
         value: Option<&str>,
         seen: u64,
-        origin: u64,
         text: &str,
         focused: bool,
     ) -> Option<String> {
@@ -341,26 +333,11 @@ impl EchoGuard {
         if seen < self.sent {
             return None;
         }
-        if origin != 0 && origin < self.latest_edit {
-            return None;
-        }
+        let answer = self.answered < self.sent;
+        self.answered = self.sent;
         let changed = self.last_value.as_deref() != Some(value);
         self.last_value = Some(value.to_owned());
-        let accepted_submit = self
-            .submit
-            .filter(|submit| origin == 0 || origin >= *submit);
-        if let Some(submit) = accepted_submit {
-            self.submit = None;
-            self.latest_edit = self.latest_edit.max(submit);
-        }
-        let confirmed_edit = self.latest_edit > 0 && origin >= self.latest_edit;
-        if accepted_submit.is_some() || confirmed_edit || !focused {
-            return (value != text).then(|| value.to_owned());
-        }
-        if value == text {
-            return None;
-        }
-        changed.then(|| value.to_owned())
+        (value != text && (answer || changed || !focused)).then(|| value.to_owned())
     }
 }
 
@@ -374,7 +351,11 @@ struct ShellInput {
 
 impl ShellInput {
     fn new(placeholder: SharedString, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextInput::new(placeholder.clone(), cx));
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(placeholder.clone(), cx);
+            input.set_verbatim_placeholder(true);
+            input
+        });
         let events = cx.subscribe(
             &input,
             |shell: &mut ShellInput, input, event: &InputEvent, cx| {
@@ -384,17 +365,12 @@ impl ShellInput {
                     _ => return,
                 };
                 let text = clip(input.read(cx).text(), MAX_INPUT_BYTES);
-                let Some(seq) = shell
+                if let Some(seq) = shell
                     .emitter
                     .as_ref()
                     .and_then(|emitter| emitter.emit_seq(name, &json!(text)))
-                else {
-                    return;
-                };
-                if name == "change" {
-                    shell.echoes.edited(seq);
-                } else {
-                    shell.echoes.submitted(seq);
+                {
+                    shell.echoes.posted(seq);
                 }
             },
         );
@@ -452,7 +428,6 @@ impl NativeWidget for TextInputWidget {
         };
         let emitter = cx.emitter.clone();
         let seen = emitter.event_seq();
-        let origin = emitter.origin_seq();
         let input = state.read(app).input.clone();
         let focused = input.read(app).is_focused(window);
         let current = input.read(app).text().to_owned();
@@ -462,7 +437,7 @@ impl NativeWidget for TextInputWidget {
             shell.placeholder = placeholder.clone();
             let apply = shell
                 .echoes
-                .resolve(value.as_deref(), seen, origin, &current, focused);
+                .resolve(value.as_deref(), seen, &current, focused);
             (stale, apply)
         });
         input.update(app, |input, icx| {
@@ -853,169 +828,102 @@ mod tests {
     }
 
     #[test]
-    fn a_late_echo_of_an_earlier_keystroke_never_overwrites_newer_typing() {
+    fn a_snapshot_from_before_the_worker_saw_the_latest_keystroke_never_overwrites_it() {
         let mut guard = EchoGuard::default();
-        assert_eq!(guard.resolve(Some(""), 0, 0, "", true), None);
-        guard.edited(1);
-        guard.edited(2);
+        assert_eq!(guard.resolve(Some(""), 0, "", true), None);
+        guard.posted(1);
+        guard.posted(2);
         assert_eq!(
-            guard.resolve(Some("a"), 1, 1, "ab", true),
+            guard.resolve(Some("a"), 1, "ab", true),
             None,
             "a snapshot rendered before the worker saw ab never touches the field"
         );
         assert_eq!(
-            guard.resolve(Some("a"), 2, 1, "ab", true),
+            guard.resolve(Some("ab"), 2, "ab", true),
             None,
-            "an earlier async handler finishing first after both started never overwrites ab"
+            "the echo of the latest keystroke matches the field"
         );
-        assert_eq!(guard.resolve(Some("ab"), 2, 2, "ab", true), None);
         assert_eq!(
-            guard.resolve(Some("a"), 2, 1, "ab", true),
+            guard.resolve(Some("ab"), 2, "ab", true),
             None,
-            "an async handler for a that settles after ab is a stale echo"
+            "a redraw of the same answer is a no-op"
         );
         assert_eq!(
-            guard.resolve(Some("a"), 2, 0, "ab", true),
-            Some("a".to_owned()),
-            "an intentional external reset to a immediately after rejecting stale a still applies"
-        );
-        assert_eq!(guard.resolve(Some("ab"), 2, 2, "ab", true), None);
-        assert_eq!(
-            guard.resolve(Some("a"), 2, 0, "ab", true),
-            Some("a".to_owned()),
-            "an intentional external reset to a after ab applies while focused"
-        );
-        assert_eq!(
-            guard.resolve(Some("AB"), 2, 0, "a", true),
+            guard.resolve(Some("AB"), 2, "ab", true),
             Some("AB".to_owned()),
             "a value the user never typed is an external update and applies while focused"
         );
-        guard.edited(3);
+        guard.posted(3);
         assert_eq!(
-            guard.resolve(Some("AB"), 2, 0, "ABc", true),
+            guard.resolve(Some("AB"), 2, "ABc", true),
             None,
             "a redraw from before the worker saw ABc keeps the newer typing"
         );
+        assert_eq!(guard.resolve(Some("ABc"), 3, "ABc", true), None);
         assert_eq!(
-            guard.resolve(Some("AB"), 3, 0, "ABc", false),
-            Some("AB".to_owned()),
+            guard.resolve(Some("ABc"), 3, "ABcd", false),
+            Some("ABc".to_owned()),
             "an unfocused field follows its value once the worker caught up"
-        );
-    }
-
-    #[test]
-    fn out_of_order_async_snapshots_keep_ab_and_a_submit_reset_clears_it() {
-        let mut guard = EchoGuard::default();
-        let mut field = String::new();
-        fn show(guard: &mut EchoGuard, value: &str, seen: u64, origin: u64, field: &mut String) {
-            if let Some(next) = guard.resolve(Some(value), seen, origin, field, true) {
-                *field = next;
-            }
-        }
-        show(&mut guard, "", 0, 0, &mut field);
-        field.push('a');
-        guard.edited(1);
-        field.push('b');
-        guard.edited(2);
-        show(&mut guard, "a", 2, 1, &mut field);
-        assert_eq!(field, "ab");
-        show(&mut guard, "ab", 2, 2, &mut field);
-        show(&mut guard, "a", 2, 1, &mut field);
-        assert_eq!(field, "ab");
-        guard.submitted(3);
-        show(&mut guard, "ab", 2, 2, &mut field);
-        assert_eq!(
-            field, "ab",
-            "nothing resets until the worker handled the submit"
-        );
-        show(&mut guard, "a", 3, 1, &mut field);
-        assert_eq!(
-            field, "ab",
-            "a stale edit settling after submit neither overwrites nor consumes the submit"
-        );
-        show(&mut guard, "", 3, 3, &mut field);
-        assert_eq!(
-            field, "",
-            "the reset applies once the worker handled the submit"
-        );
-        show(&mut guard, "a", 3, 1, &mut field);
-        assert_eq!(
-            field, "",
-            "a late edit echo arriving after a submit reset never restores the old text"
-        );
-        assert_eq!(
-            guard.resolve(Some("a"), 3, 1, &field, false),
-            None,
-            "a late edit echo never restores submitted text even after the field loses focus"
-        );
-        show(&mut guard, "external", 3, 0, &mut field);
-        assert_eq!(
-            field, "external",
-            "an external update still applies after a submit reset"
         );
     }
 
     #[test]
     fn a_submit_reset_applies_even_when_the_value_never_visibly_changed() {
         let mut guard = EchoGuard::default();
-        assert_eq!(guard.resolve(Some(""), 0, 0, "", true), None);
-        guard.edited(1);
-        guard.edited(2);
-        guard.submitted(3);
+        assert_eq!(guard.resolve(Some(""), 0, "", true), None);
+        guard.posted(1);
+        guard.posted(2);
+        guard.posted(3);
         assert_eq!(
-            guard.resolve(Some(""), 2, 2, "hi", true),
+            guard.resolve(Some(""), 2, "hi", true),
             None,
-            "nothing is reset until the worker answers"
+            "nothing is reset until the worker answers the submit"
         );
         assert_eq!(
-            guard.resolve(Some(""), 3, 3, "hi", true),
+            guard.resolve(Some(""), 3, "hi", true),
             Some(String::new()),
-            "the change and submit coalesced into one snapshot whose value is still empty"
+            "the edits and submit coalesced into one snapshot whose value is still empty"
         );
-        guard.edited(4);
-        assert_eq!(guard.resolve(Some(""), 3, 3, "x", true), None);
-        assert_eq!(guard.resolve(Some("x"), 4, 4, "x", true), None);
-        guard.submitted(5);
         assert_eq!(
-            guard.resolve(Some(""), 5, 5, "x", true),
+            guard.resolve(Some(""), 3, "x", true),
+            None,
+            "a later redraw of the same answer never wipes text typed before its event is posted"
+        );
+        guard.posted(4);
+        assert_eq!(guard.resolve(Some("x"), 4, "x", true), None);
+        guard.posted(5);
+        assert_eq!(
+            guard.resolve(Some(""), 5, "x", true),
             Some(String::new()),
             "a reset that changes the value applies too"
         );
-        guard.edited(6);
-        guard.submitted(7);
-        assert_eq!(guard.resolve(Some("y"), 7, 7, "y", true), None);
         assert_eq!(
-            guard.resolve(Some(""), 7, 7, "y", true),
-            Some(String::new()),
-            "an async reset that settles after the submit's own render still clears"
+            guard.resolve(Some("external"), 5, "", true),
+            Some("external".to_owned()),
+            "an external update still applies after a submit reset"
         );
     }
 
     #[test]
-    fn a_confirmed_edit_answer_applies_even_when_the_prop_text_did_not_change() {
+    fn a_rejected_keystroke_is_undone_even_when_the_value_did_not_change() {
         let mut guard = EchoGuard::default();
-        assert_eq!(guard.resolve(Some("A"), 0, 0, "A", true), None);
-        guard.edited(1);
+        assert_eq!(guard.resolve(Some("A"), 0, "A", true), None);
+        guard.posted(1);
         assert_eq!(
-            guard.resolve(Some("A"), 1, 1, "a", true),
+            guard.resolve(Some("A"), 1, "Ab", true),
             Some("A".to_owned()),
-            "a confirmed answer for the latest edit applies even when normalized back to the previous prop"
+            "the answer to the latest keystroke applies even when it equals the previous value"
         );
-        guard.edited(2);
+        guard.posted(2);
         assert_eq!(
-            guard.resolve(Some("A"), 2, 0, "ab", true),
+            guard.resolve(Some("A"), 1, "Ac", true),
             None,
-            "an unrelated redraw with unchanged prop text does not overwrite in-flight typing"
+            "a redraw from before the worker saw the keystroke keeps the typing"
         );
         assert_eq!(
-            guard.resolve(Some("A"), 2, 1, "ab", true),
-            None,
-            "an older edit answer is still rejected"
-        );
-        assert_eq!(
-            guard.resolve(Some("A"), 2, 2, "ab", true),
-            Some("A".to_owned()),
-            "the confirmed answer for the newer edit applies when it rejects the typed text"
+            guard.resolve(Some("AC"), 2, "Ac", true),
+            Some("AC".to_owned()),
+            "a normalized answer replaces the typed text"
         );
     }
 

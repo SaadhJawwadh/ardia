@@ -551,7 +551,7 @@ fn restart_missing_key_unusable_folder_and_missing_chain_recovery() {
         assert!(matches!(res, Err(TurnOnError::Folder(_))));
         assert!(unusable.engine.recovery_words().is_none() && !unusable.engine.enabled());
         let kc = TurnOnError::Keychain(super::SECRET_STORE.to_owned()).text();
-        assert!(kc.ends_with("in your Keychain."));
+        assert!(kc.ends_with(&format!("in {}.", super::SECRET_STORE)));
 
         let (folder, a) = (tmp(), mac("Mac A"));
         a.turn_on_dir(folder.path());
@@ -567,8 +567,11 @@ fn restart_missing_key_unusable_folder_and_missing_chain_recovery() {
         fs::remove_file(a.data.path().join(format!("sync-key-{dev}"))).unwrap();
         let locked = open_engine(a.data.path(), a.store.clone(), "Mac A");
         let st = locked.published().status;
-        let locked_msg = "Enter your recovery phrase to keep syncing on this Mac.";
-        assert!(st.state == SyncState::Locked && st.error.as_deref() == Some(locked_msg));
+        let locked_msg = format!(
+            "Enter your recovery phrase to keep syncing on this {}.",
+            super::COMPUTER
+        );
+        assert!(st.state == SyncState::Locked && st.error.as_deref() == Some(locked_msg.as_str()));
     }
 
     let _started = crate::telemetry::test_client::start(true);
@@ -580,8 +583,11 @@ fn restart_missing_key_unusable_folder_and_missing_chain_recovery() {
     b.cycles(2);
     let view = b.engine.published();
     assert_eq!(view.status.state, SyncState::Stalled);
-    let msg = "This device is out of sync. Sync may have been reset from another device, or the sync folder hasn’t finished syncing. Everything on this Mac is kept, and sync carries on once its data is back. To set sync up again, choose Stop Syncing.";
-    assert_eq!(view.status.error.as_deref(), Some(msg));
+    let msg = format!(
+        "This device is out of sync. Sync may have been reset from another device, or the sync folder hasn’t finished syncing. Everything on this {} is kept, and sync carries on once its data is back. To set sync up again, choose Stop Syncing.",
+        super::COMPUTER
+    );
+    assert_eq!(view.status.error.as_deref(), Some(msg.as_str()));
     assert!(view.enabled && view.view.data_missing && !chain.exists());
     assert!(b.engine.recovery_words() == words && view.view.devices.len() == 2);
     assert_eq!(counted("sync_chain_missing_cycles"), 1);
@@ -1153,4 +1159,204 @@ fn a_send_checks_its_request_and_its_page_only_once_it_holds_the_document() {
 
     let doc = e.doc.clone();
     assert!(e.send_tab_if(&tab, &b_id, Some(url), || doc.try_lock().is_none()));
+}
+
+#[test]
+fn only_the_mac_defaults_to_an_icloud_drive_sync_folder() {
+    let home = tmp();
+    let default = super::vault::icloud_default_folder(home.path());
+    assert_eq!(super::vault::icloud_default_folder(Path::new("")), None);
+    if cfg!(target_os = "macos") {
+        let expected = super::vault::icloud_drive(home.path()).join(super::vault::FOLDER_NAME);
+        assert_eq!(default, Some(expected));
+    } else {
+        assert_eq!(default, None);
+        let machine = mac("Default Folder");
+        let chosen = home.path().join("Dropbox").join("Ardia Sync");
+        let info = machine.engine.folder_info(Some(&pstr(&chosen)));
+        assert!(!info.in_icloud && !info.path.is_empty());
+        assert!(!info.path.contains("com~apple~CloudDocs"));
+    }
+}
+
+#[test]
+fn a_pending_drive_cleanup_shows_only_where_google_drive_can_retry_it() {
+    use ardia_ui::sync_api::FolderInfo;
+    assert_eq!(super::folder_answer_with(None, false, true, false), None);
+    assert_eq!(super::folder_answer_with(None, true, false, false), None);
+    let cleanup = super::folder_answer_with(None, true, true, false).expect("a cleanup answer");
+    assert!(cleanup.drive_cleanup_pending && cleanup.path.is_empty() && !cleanup.exists);
+    let chosen = FolderInfo {
+        path: "/home/me/Dropbox/Ardia Sync".into(),
+        ..FolderInfo::default()
+    };
+    assert_eq!(
+        super::folder_answer_with(Some(chosen.clone()), true, false, false),
+        Some(chosen)
+    );
+    let machine = mac("Folder Answer");
+    let scratch = machine
+        .engine
+        .folder_answer(None)
+        .expect("the scratch default folder");
+    assert!(!scratch.path.is_empty());
+    assert!(!scratch.drive_cleanup_pending);
+    if !cfg!(target_os = "macos") {
+        assert!(!super::drive::configured());
+    }
+}
+
+#[test]
+fn an_enabled_sync_keeps_its_deleted_legacy_icloud_folder_so_settings_can_recreate_it() {
+    use ardia_ui::platform_copy::Platform;
+    let legacy = "/home/me/Library/Mobile Documents/com~apple~CloudDocs/Ardia Sync";
+    for platform in [Platform::Windows, Platform::Linux] {
+        assert_eq!(
+            super::answer_folder_path(platform, Some(legacy.into()), Some(legacy), |_| false),
+            Some(legacy.to_owned()),
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(platform, Some(legacy.into()), None, |_| false),
+            None,
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(
+                platform,
+                Some(legacy.into()),
+                Some("/home/me/Dropbox/Ardia Sync"),
+                |_| false
+            ),
+            None,
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(platform, Some(String::new()), Some(""), |_| false),
+            None,
+            "{platform:?}"
+        );
+        assert_eq!(
+            super::answer_folder_path(platform, Some("  ".into()), Some("  "), |_| false),
+            None,
+            "{platform:?}"
+        );
+        let trailing = format!("{legacy}/");
+        assert_eq!(
+            super::answer_folder_path(platform, Some(trailing.clone()), Some(legacy), |_| false),
+            Some(trailing),
+            "{platform:?}"
+        );
+    }
+    let windows_saved = "C:\\Users\\me\\Library\\Mobile Documents\\com~apple~CloudDocs\\Ardia Sync";
+    let windows_asked =
+        "c:\\users\\me\\Library\\Mobile Documents\\com~apple~CloudDocs/Ardia Sync\\";
+    assert_eq!(
+        super::answer_folder_path(
+            Platform::Windows,
+            Some(windows_asked.into()),
+            Some(windows_saved),
+            |_| false
+        ),
+        Some(windows_asked.to_owned())
+    );
+    assert_eq!(
+        super::answer_folder_path(
+            Platform::Linux,
+            Some(legacy.replacen("/home/me/", "/home/ME/", 1)),
+            Some(legacy),
+            |_| false
+        ),
+        None
+    );
+}
+
+#[test]
+fn windows_folder_matching_folds_unicode_case_and_keeps_root_meaning() {
+    use ardia_ui::platform_copy::Platform::{Linux, Windows};
+    let same = |a: &str, b: &str| super::folder_key(Windows, a) == super::folder_key(Windows, b);
+    assert!(same(
+        "C:\\Users\\Élodie\\Ardia Sync",
+        "c:/users/élodie/Ardia Sync/"
+    ));
+    assert!(same("C:\\", "C:/"));
+    assert!(same("C:\\", "c:\\\\"));
+    assert!(!same("C:\\", "C:"));
+    assert!(!same("C:/", "C:"));
+    assert!(same("\\\\server\\share\\", "\\\\server\\share"));
+    assert!(same("\\\\Server\\Share", "//server/share/"));
+    assert!(!same("\\\\server\\share", "\\\\server\\other"));
+    assert_eq!(super::folder_key(Windows, "C:\\"), "c:\\");
+    assert_eq!(super::folder_key(Windows, "C:"), "c:");
+    assert_eq!(super::folder_key(Windows, "\\\\"), "\\\\");
+    assert_eq!(super::folder_key(Linux, "/"), "/");
+    assert_eq!(super::folder_key(Linux, "//"), "/");
+    assert_eq!(super::folder_key(Linux, "/home/Élodie/"), "/home/Élodie");
+    assert_ne!(
+        super::folder_key(Linux, "/home/Élodie"),
+        super::folder_key(Linux, "/home/élodie")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_enabled_sync_reports_its_deleted_legacy_icloud_folder_as_missing() {
+    let root = tmp();
+    let folder = root
+        .path()
+        .join("Library/Mobile Documents/com~apple~CloudDocs")
+        .join(super::vault::FOLDER_NAME);
+    let machine = mac("Deleted Legacy Folder");
+    let path = machine.turn_on_dir(&folder);
+    let words = machine.words();
+    machine.engine.shutdown();
+    let dev = machine.engine.doc.lock().device_id.clone().unwrap();
+    fs::remove_file(machine.data.path().join(format!("sync-key-{dev}"))).unwrap();
+    let locked = open_engine(
+        machine.data.path(),
+        machine.store.clone(),
+        "Deleted Legacy Folder",
+    );
+    assert_eq!(locked.published().status.state, SyncState::Locked);
+    let aside = root.path().join("unplugged");
+    fs::rename(&folder, &aside).unwrap();
+    let info = locked
+        .folder_answer(Some(format!("{path}/")))
+        .expect("the enabled sync's folder");
+    assert_eq!(info.path, format!("{path}/"));
+    assert!(!info.exists && !info.has_sync_data);
+    assert_eq!(
+        locked.enter_phrase(&path, &words),
+        Err(PhraseProblem::FolderMissing)
+    );
+    fs::rename(&aside, &folder).unwrap();
+    locked.enter_phrase(&path, &words).unwrap();
+    assert!(locked.enabled());
+}
+
+#[test]
+fn a_legacy_icloud_folder_counts_as_chosen_only_when_it_holds_sync_data() {
+    let root = tmp();
+    let machine = mac("Legacy Folder");
+    for name in [super::vault::FOLDER_NAME, super::vault::LEGACY_FOLDER_NAME] {
+        let legacy = root
+            .path()
+            .join("Library/Mobile Documents/com~apple~CloudDocs")
+            .join(name);
+        let path = pstr(&legacy);
+        let empty = machine
+            .engine
+            .folder_answer(Some(path.clone()))
+            .expect("a folder");
+        assert_eq!(empty.path == path, cfg!(target_os = "macos"), "{name}");
+        let (keys, _) = vault_at(&legacy, 7);
+        fs::create_dir_all(legacy.join(keys.chain_tag())).unwrap();
+        assert!(super::vault::has_sync_data(&legacy), "{name}");
+        let populated = machine
+            .engine
+            .folder_answer(Some(path.clone()))
+            .expect("a folder");
+        assert_eq!(populated.path, path, "{name}");
+        assert!(populated.has_sync_data, "{name}");
+    }
 }

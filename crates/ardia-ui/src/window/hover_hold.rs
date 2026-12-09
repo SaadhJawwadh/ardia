@@ -65,6 +65,8 @@ thread_local! {
     static HELD: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     static FIELD_BOUNDS: RefCell<HashMap<String, FieldBounds>> = RefCell::new(HashMap::new());
     static NATIVE_MENUS: Cell<usize> = const { Cell::new(0) };
+    static NATIVE_MENU_WINDOWS: RefCell<HashMap<gpui::WindowId, usize>> =
+        RefCell::new(HashMap::new());
 }
 
 pub(crate) fn forget_window(window: &str) {
@@ -191,11 +193,7 @@ pub fn address_field_held(c: &Chrome) -> bool {
         }
         _ => false,
     };
-    let sidebar_overlay = sidebar
-        && (c.host.extension_popup(&c.window.id).is_some()
-            || c.host
-                .plugins()
-                .is_some_and(|plugins| plugins.popover(&c.window.id).is_some()));
+    let sidebar_overlay = sidebar && c.host.extension_popup(&c.window.id).is_some();
     popover_held || menu_held || sidebar_overlay
 }
 
@@ -213,6 +211,38 @@ pub fn native_menu_closed() {
 
 pub fn native_menu_shown() -> bool {
     NATIVE_MENUS.with(Cell::get) > 0
+}
+
+pub fn native_menu_shown_in(window: gpui::WindowId) -> bool {
+    NATIVE_MENU_WINDOWS.with(|windows| windows.borrow().contains_key(&window))
+}
+
+pub struct NativeMenuHold {
+    window: gpui::WindowId,
+}
+
+impl Drop for NativeMenuHold {
+    fn drop(&mut self) {
+        native_menu_closed();
+        NATIVE_MENU_WINDOWS.with(|windows| {
+            let mut windows = windows.borrow_mut();
+            if let Some(count) = windows.get_mut(&self.window) {
+                if *count <= 1 {
+                    windows.remove(&self.window);
+                } else {
+                    *count -= 1;
+                }
+            }
+        });
+    }
+}
+
+pub fn native_menu_hold(window: gpui::WindowId) -> NativeMenuHold {
+    native_menu_opened();
+    NATIVE_MENU_WINDOWS.with(|windows| {
+        *windows.borrow_mut().entry(window).or_insert(0) += 1;
+    });
+    NativeMenuHold { window }
 }
 
 pub fn holders_of(c: &Chrome) -> Holders {
@@ -236,9 +266,14 @@ pub fn holders_of(c: &Chrome) -> Holders {
     }
 }
 
-pub fn note(c: &Chrome) {
+pub fn note(c: &Chrome) -> bool {
     let held = holders_of(c).hold_hover();
-    HELD.with(|h| h.borrow_mut().insert(c.window.id.as_str().to_owned(), held));
+    let prev = HELD.with(|h| {
+        h.borrow_mut()
+            .insert(c.window.id.as_str().to_owned(), held)
+            .unwrap_or(false)
+    });
+    !prev && held
 }
 
 pub fn set(window: &str, held: bool) {

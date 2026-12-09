@@ -379,7 +379,7 @@ mod tests {
                 assert_eq!(title, "Renamed");
                 assert_eq!(url, "https://new.example/");
             }
-            other => panic!("{other:?}"),
+            other @ BookmarkNode::Folder { .. } => panic!("{other:?}"),
         }
     }
 

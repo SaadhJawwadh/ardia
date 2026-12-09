@@ -22,3 +22,11 @@ export function compareVersions(a: string, b: string) {
 export const sendsDailyCount = (version: string) => compareVersions(version, DAILY_COUNT_SINCE) >= 0;
 
 export const newestFirst = (a: string, b: string) => compareVersions(b, a);
+
+const RELEASE_VERSION = /^\d+\.\d+\.\d+(-nightly\.\d+)?$/;
+
+export function newestVersion(versions: unknown): string {
+  if (!Array.isArray(versions)) return "";
+  const known = versions.map((v) => (v == null ? "" : String(v))).filter((v) => RELEASE_VERSION.test(v));
+  return known.sort((a, b) => compareVersions(b, a))[0] ?? "";
+}

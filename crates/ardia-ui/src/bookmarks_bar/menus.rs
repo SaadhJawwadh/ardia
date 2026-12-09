@@ -313,21 +313,20 @@ fn menu_row(
 ) -> Option<AnyElement> {
     let p = ctx.p;
     let node = tree.get(id.as_str())?;
-    let folder = matches!(node, BookmarkNode::Folder { .. });
-    let url = match node {
-        BookmarkNode::Url { url, .. } => Some(url.clone()),
-        _ => None,
-    };
     let title = node.label().to_owned();
-    let favicon = match node {
-        BookmarkNode::Url { url, favicon, .. } => Some(super::bookmark_favicon(
-            ctx.host.as_ref(),
-            &ctx.profile,
-            url,
-            favicon.as_deref(),
-            &title,
-        )),
-        _ => None,
+    let (folder, url, favicon) = match node {
+        BookmarkNode::Url { url, favicon, .. } => (
+            false,
+            Some(url.clone()),
+            Some(super::bookmark_favicon(
+                ctx.host.as_ref(),
+                &ctx.profile,
+                url,
+                favicon.as_deref(),
+                &title,
+            )),
+        ),
+        BookmarkNode::Folder { .. } => (true, None, None),
     };
     let level = panel.level;
     let key = row_key(level, id);
@@ -548,7 +547,7 @@ fn menu_material(p: &crate::look::Palette) -> [AnyElement; 2] {
     ]
 }
 
-pub const MENU_SCALE_FROM: f32 = 0.94;
+pub const MENU_SCALE_FROM: f32 = crate::primitives::appear::SHRUNK;
 
 pub fn menu_scale(progress: f32) -> f32 {
     MENU_SCALE_FROM + (1.0 - MENU_SCALE_FROM) * progress
@@ -815,7 +814,7 @@ pub fn render_panels(
                 .items_center()
                 .text_size(px(crate::primitives::tokens::type_size::body()))
                 .text_color(p.text_tertiary)
-                .child("Empty")
+                .child(crate::i18n::t("Empty"))
         });
         let footer = has_links.then(|| {
             let makes = super::groups::makes_group(tree, &panel.parent);
@@ -922,7 +921,7 @@ pub fn render_panels(
                     .child(
                         crate::primitives::controls::popover(
                             SharedString::from(format!("bookmark-folder-menu-{}", panel.level)),
-                            false,
+                            p.glass,
                             fit::MENU_WIDTH,
                             &p,
                         )
@@ -930,7 +929,7 @@ pub fn render_panels(
                         .py(px(0.))
                         .opacity(progress)
                         .scale(menu_scale(progress))
-                        .children(menu_material(&p))
+                        .when(!p.glass, |this| this.children(menu_material(&p)))
                         .when(!*fading, |this| {
                             let panel_hover = ctx.clone();
                             let panel_level = panel.level;

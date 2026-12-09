@@ -264,11 +264,14 @@ fn updates_rows_follow_the_old_unconfigured_build(cx: &mut TestAppContext) {
     send(cx, handle, "settings:updates:channel:stable");
     assert!(!host.calls().iter().any(|call| matches!(
         call,
-        HostCall::AutomaticUpdates(_) | HostCall::UpdateChannel(_)
+        HostCall::Update(
+            crate::host::UpdateCommand::SetAutomatic(_) | crate::host::UpdateCommand::SetChannel(_)
+        )
     )));
     send(cx, handle, "settings:updates:check");
     assert_eq!(
-        host.calls().contains(&HostCall::CheckForUpdates),
+        host.calls()
+            .contains(&HostCall::Update(crate::host::UpdateCommand::Check)),
         crate::settings::updates::EXPLAINS_NOT_SET_UP
     );
 }
@@ -288,8 +291,16 @@ fn configured_updates_write_through_the_host(cx: &mut TestAppContext) {
     send(cx, handle, "settings:updates:auto:false");
     send(cx, handle, "settings:updates:channel:stable");
     let calls = host.calls();
-    assert!(calls.contains(&HostCall::AutomaticUpdates(false)));
-    assert!(calls.contains(&HostCall::UpdateChannel(UpdateChannel::Stable)));
+    assert!(
+        calls.contains(&HostCall::Update(crate::host::UpdateCommand::SetAutomatic(
+            false
+        )))
+    );
+    assert!(
+        calls.contains(&HostCall::Update(crate::host::UpdateCommand::SetChannel(
+            UpdateChannel::Stable
+        )))
+    );
 }
 
 fn click_segment(
@@ -393,7 +404,9 @@ fn a_configured_channel_click_switches_in_an_enabled_picker(cx: &mut TestAppCont
     click_segment(cx, handle.into(), "choice:updateChannel", 1, 2);
     assert!(
         host.calls()
-            .contains(&HostCall::UpdateChannel(UpdateChannel::Nightly))
+            .contains(&HostCall::Update(crate::host::UpdateCommand::SetChannel(
+                UpdateChannel::Nightly
+            )))
     );
 }
 

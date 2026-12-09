@@ -4226,7 +4226,7 @@
   "name": "permissions.respond",
   "area": "permissions",
   "mutates": true,
-  "description": "Refused for now: answering a permission prompt waits for engine support that reports what the answer did. permissions.prompts lists them",
+  "description": "Refused for now: answering a permission prompt waits for engine support that reports what the answer did. permissions.prompts lists them. Until then the person answers it by clicking the prompt on screen, or, on a Mac, asks an agent to click it with `ardia computer` (run `ardia computer setup` once first).",
   "params": {
    "type": "object",
    "properties": {
@@ -4270,7 +4270,7 @@
   "name": "passwords.respond",
   "area": "passwords",
   "mutates": true,
-  "description": "Refused for now: answering a password prompt waits for engine support that names the offer and reports the result. passwords.prompts lists them",
+  "description": "Refused for now: answering a password prompt waits for engine support that names the offer and reports the result. passwords.prompts lists them. Until then the person answers it by clicking the prompt on screen, or, on a Mac, asks an agent to click it with `ardia computer` (run `ardia computer setup` once first).",
   "params": {
    "type": "object",
    "properties": {
@@ -5077,6 +5077,18 @@
     "occlusion": {
      "type": "boolean",
      "description": "Hit-test elements in view to find covered ones (default true)"
+    },
+    "sinceGen": {
+     "type": "integer",
+     "description": "Return an incremental diff since this snapshotGen when available, falling back to a full snapshot when stale or oversized",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "maxDeltaBytes": {
+     "type": "integer",
+     "description": "Fall back to a full snapshot if the incremental diff would exceed this many bytes (default 262144)",
+     "minimum": 4096,
+     "maximum": 262144
     }
    },
    "required": [
@@ -5084,7 +5096,7 @@
    ],
    "additionalProperties": false
   },
-  "result": "{tab, generation, viewport, scope, modal?, focused?, refs, truncated, counts, occlusion}"
+  "result": "{tab, generation, snapshotGen, frameId?, mainNavSeq, viewport, scope, modal?, focused?, refs?, added?, removed?, changed?, unchanged?, fullRequired?, truncated?, counts?, occlusion?}"
  },
  {
   "name": "tabs.waitSettled",
@@ -5311,6 +5323,20 @@
     "freshFrame": {
      "type": "boolean",
      "description": "Ask the page for a fresh compositor frame before copying a visible tab; false reuses the active surface only when a frame has already committed for the current frame tree (default true)"
+    },
+    "ref": {
+     "type": "string",
+     "pattern": "^@?e[0-9]{1,9}$",
+     "description": "Crop directly on the GPU to this ref's box from tabs.snapshot (mutually exclusive with clip)"
+    },
+    "marks": {
+     "type": "boolean",
+     "description": "Draw numbered Set-of-Marks boxes onto the copied bitmap with Skia without touching the page DOM, and return their output-scaled boxes"
+    },
+    "ifHashMatches": {
+     "type": "string",
+     "pattern": "^[0-9a-fA-F]{1,64}$",
+     "description": "Skip encoding and return unchanged: true when the post-scale/post-overlay bitmapHash matches this hash"
     }
    },
    "required": [
@@ -5318,6 +5344,6 @@
    ],
    "additionalProperties": false
   },
-  "result": "{tab, data, format, width, height, hidden, freshFrame}"
+  "result": "{tab, data?, format?, unchanged?, bitmapHash?, hash?, boxes?, width, height, hidden, freshFrame}"
  }
 ]

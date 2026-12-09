@@ -53,6 +53,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
     zwp_primary_selection_source_v1,
 };
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
@@ -86,11 +87,12 @@ use super::{
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
+use crate::fast::click_count::ClickCount;
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
-    capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
-    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
+    LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES, capslock_from_xkb,
+    cursor_style_to_icon_names, get_xkb_compose_state, keystroke_from_xkb,
+    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -252,6 +254,8 @@ pub struct Globals {
     pub shm: wl_shm::WlShm,
     pub seat: wl_seat::WlSeat,
     pub viewporter: Option<wp_viewporter::WpViewporter>,
+    pub single_pixel_buffer:
+        Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
     pub subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     pub fractional_scale_manager:
         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -306,6 +310,7 @@ impl Globals {
                 .bind(&qh, 1..=6, ())
                 .context("Wayland compositor does not provide xdg_wm_base")?,
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+            single_pixel_buffer: globals.bind(&qh, 1..=1, ()).ok(),
             subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             fast_subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -394,7 +399,7 @@ pub(crate) struct WaylandClientState {
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
-    click: ClickState,
+    click: ClickCount,
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
@@ -409,6 +414,8 @@ pub(crate) struct WaylandClientState {
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+    pending_keyboard_leave: Option<WaylandWindowStatePtr>,
+    last_active_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
@@ -424,9 +431,13 @@ pub(crate) struct WaylandClientState {
     pub common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
     text_input_entered: bool,
+    text_input_entered_surface: Option<ObjectId>,
+    ime_release_wait_generation: u64,
+    ime_waiting_for_host_release: bool,
     keyboard_moved_in_batch: bool,
     host: Option<HostDisplay>,
     pointer_native_view: Option<(Rc<super::WaylandNativeViews>, gpui::NativeViewId)>,
+    pointer_native_location: Option<Point<Pixels>>,
 }
 
 type HostQueue = Rc<RefCell<wayland_client::EventQueue<WaylandClientStatePtr>>>;
@@ -445,6 +456,7 @@ fn dispatch_host_queue(queue: &HostQueue, client: &WaylandClientStatePtr) {
     client.set_keyboard_moved_in_batch(false);
     let mut dispatching = client.clone();
     queue.dispatch_pending(&mut dispatching).log_err();
+    client.flush_pending_keyboard_leave();
     client.set_keyboard_moved_in_batch(false);
 }
 
@@ -511,19 +523,33 @@ fn arm_flush_retry(
     }
 }
 
+fn flush_state_host(state: &WaylandClientState) {
+    if let Some(host) = &state.host {
+        flush_host(&host.host, &host.connection, &host.flush_retry);
+    }
+}
+
 pub(crate) fn ime_waits_for_host_turn(host_attached: bool) -> bool {
     host_attached
 }
 
-pub(crate) fn reenables_ime(text_input_entered: bool, focused_page_has_keyboard: bool) -> bool {
-    text_input_entered && !focused_page_has_keyboard
+pub(crate) fn should_sync_ime_for_window(
+    window_active: bool,
+    page_has_keyboard: bool,
+    waiting_for_host_release: bool,
+    text_input_entered: bool,
+) -> bool {
+    window_active && !page_has_keyboard && !waiting_for_host_release && text_input_entered
 }
 
-pub(crate) fn enables_ime_on_text_input_enter(
-    entered_surface_is_gpui_window: bool,
-    entered_window_page_has_keyboard: bool,
+fn text_input_leave_matches<T: PartialEq>(
+    entered_surface: Option<&T>,
+    leaving_surface: Option<&T>,
 ) -> bool {
-    entered_surface_is_gpui_window && !entered_window_page_has_keyboard
+    match (entered_surface, leaving_surface) {
+        (Some(entered), Some(leaving)) => entered == leaving,
+        _ => true,
+    }
 }
 
 pub(crate) fn claims_key(
@@ -735,11 +761,10 @@ fn file_uri_list(paths: &FileDragPaths) -> String {
         })
 }
 
-pub struct ClickState {
-    last_mouse_button: Option<MouseButton>,
-    last_click: Instant,
-    last_location: Point<Pixels>,
-    current_count: usize,
+fn note_raw_press(clicks: &mut ClickCount, over_gpui: bool, button_state: wl_pointer::ButtonState) {
+    if !over_gpui && button_state == wl_pointer::ButtonState::Pressed {
+        clicks.interrupt();
+    }
 }
 
 pub(crate) struct KeyRepeat {
@@ -927,6 +952,14 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    fn floating_parent(&self) -> Option<WaylandWindowStatePtr> {
+        crate::linux::toplevel_role::floating_parent(
+            self.keyboard_focused_window.clone(),
+            self.last_active_window.clone(),
+            |window| window.is_floating() || window.toplevel().is_none(),
+        )
+    }
+
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
@@ -944,6 +977,17 @@ impl WaylandClientState {
 pub struct WaylandClientStatePtr(Weak<RefCell<WaylandClientState>>);
 
 impl WaylandClientStatePtr {
+    pub(crate) fn floating_parent_for(
+        &self,
+        floating: &WaylandWindowStatePtr,
+    ) -> Option<WaylandWindowStatePtr> {
+        let client = self.0.upgrade()?;
+        let state = client.borrow();
+        state
+            .floating_parent()
+            .filter(|parent| !parent.ptr_eq(floating))
+    }
+
     pub fn get_client(&self) -> Rc<RefCell<WaylandClientState>> {
         self.0
             .upgrade()
@@ -1103,16 +1147,19 @@ impl WaylandClientStatePtr {
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
+        flush_state_host(&state);
     }
 
     pub fn disable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
+        let was_enabled = state.ime_enabled == Some(true);
         state.ime_enabled = Some(false);
         state.composing = false;
-        if let Some(text_input) = &state.text_input {
+        if was_enabled && let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();
+            flush_state_host(&state);
         }
     }
 
@@ -1123,6 +1170,8 @@ impl WaylandClientStatePtr {
         let Ok(mut state) = client.try_borrow_mut() else {
             return;
         };
+        state.ime_release_wait_generation = state.ime_release_wait_generation.wrapping_add(1);
+        state.ime_waiting_for_host_release = false;
         state.repeat.current_id += 1;
         state.repeat.current_keycode = None;
         if let Some(compose) = state.compose_state.as_mut() {
@@ -1136,6 +1185,7 @@ impl WaylandClientStatePtr {
             if let Some(text_input) = &state.text_input {
                 text_input.disable();
                 text_input.commit();
+                flush_state_host(&state);
             }
         }
     }
@@ -1242,35 +1292,101 @@ impl WaylandClientStatePtr {
         if ime_waits_for_host_turn(host.is_some())
             && let Some(host) = host
         {
+            let generation = self.0.upgrade().and_then(|client| {
+                client.try_borrow_mut().ok().map(|mut state| {
+                    state.ime_release_wait_generation =
+                        state.ime_release_wait_generation.wrapping_add(1);
+                    state.ime_waiting_for_host_release = true;
+                    state.ime_release_wait_generation
+                })
+            });
+            let Some(generation) = generation else {
+                return;
+            };
             let client = self.clone();
             host.post_task(
                 Duration::ZERO,
-                Box::new(move || client.reenable_ime_if_wanted()),
+                Box::new(move || client.finish_ime_host_release_wait(generation)),
             );
             return;
         }
-        self.reenable_ime_if_wanted();
+        self.sync_ime_for_focused_window();
     }
 
-    fn reenable_ime_if_wanted(&self) {
-        let reenable = self
+    fn finish_ime_host_release_wait(&self, generation: u64) {
+        let matched = self
             .0
             .upgrade()
             .and_then(|client| {
-                client.try_borrow_mut().ok().map(|state| {
-                    reenables_ime(
-                        state.text_input_entered,
-                        state
-                            .keyboard_focused_window
-                            .as_ref()
-                            .is_some_and(|window| window.native_keyboard()),
-                    )
+                client.try_borrow_mut().ok().map(|mut state| {
+                    if state.ime_release_wait_generation != generation {
+                        return false;
+                    }
+                    state.ime_waiting_for_host_release = false;
+                    true
                 })
             })
             .unwrap_or(false);
-        if reenable {
-            self.enable_ime();
+        if matched {
+            self.sync_ime_for_focused_window();
         }
+    }
+
+    fn sync_ime_for_focused_window(&self) {
+        let window = self.0.upgrade().and_then(|client| {
+            client
+                .try_borrow()
+                .ok()
+                .and_then(|state| state.keyboard_focused_window.clone())
+        });
+        if let Some(window) = window {
+            window.update_ime_enabled();
+        }
+    }
+
+    pub(crate) fn flush_pending_keyboard_leave(&self) {
+        let Some(client) = self.0.upgrade() else {
+            return;
+        };
+        let leaving = {
+            let Ok(mut state) = client.try_borrow_mut() else {
+                return;
+            };
+            let Some(window) = state.pending_keyboard_leave.take() else {
+                return;
+            };
+            if let Some(ref mut compose) = state.compose_state {
+                compose.reset();
+            }
+            state.pre_edit_text.take();
+            window
+        };
+        leaving.handle_ime(ImeInput::DeleteText);
+        leaving.set_focused(false);
+    }
+
+    pub(crate) fn ime_waiting_for_host_release(&self) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|client| {
+                client
+                    .try_borrow()
+                    .ok()
+                    .map(|state| state.ime_waiting_for_host_release)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn text_input_entered(&self) -> bool {
+        self.0
+            .upgrade()
+            .and_then(|client| {
+                client
+                    .try_borrow()
+                    .ok()
+                    .map(|state| state.text_input_entered)
+            })
+            .unwrap_or(false)
     }
 
     pub fn ime_enabled(&self) -> Option<bool> {
@@ -1281,13 +1397,20 @@ impl WaylandClientStatePtr {
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        if state.pre_edit_text.is_some() {
+        if state.pre_edit_text.is_some()
+            || state.ime_enabled != Some(true)
+            || state.ime_waiting_for_host_release
+        {
             return;
         }
         let Some(text_input) = state.text_input.clone() else {
             return;
         };
+        let before = state.last_ime_cursor_rectangle;
         update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds);
+        if state.last_ime_cursor_rectangle != before {
+            flush_state_host(&state);
+        }
     }
 
     pub fn handle_keyboard_layout_change(&self) {
@@ -1349,6 +1472,11 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.cursor_hidden_window = Some(window);
+        }
+        if let Some(window) = state.last_active_window.take()
+            && !window.ptr_eq(&closed_window)
+        {
+            state.last_active_window = Some(window);
         }
         drop(state);
         crate::fast::popup_host::wayland::window_closed(&closed_window);
@@ -1675,12 +1803,7 @@ impl WaylandConnection {
                 uri_read_generation: 0,
             },
             external_drag: None,
-            click: ClickState {
-                last_click: Instant::now(),
-                last_mouse_button: None,
-                last_location: Point::default(),
-                current_count: 0,
-            },
+            click: ClickCount::new(Instant::now()),
             repeat: KeyRepeat {
                 characters_per_second: 16,
                 delay: Duration::from_millis(500),
@@ -1706,6 +1829,8 @@ impl WaylandConnection {
             button_pressed: None,
             mouse_focused_window: None,
             keyboard_focused_window: None,
+            pending_keyboard_leave: None,
+            last_active_window: None,
             loop_handle: handle.clone(),
             enter_token: None,
             cursor_style: None,
@@ -1722,9 +1847,13 @@ impl WaylandConnection {
             registrations: Vec::new(),
             ime_enabled: None,
             text_input_entered: false,
+            text_input_entered_surface: None,
+            ime_release_wait_generation: 0,
+            ime_waiting_for_host_release: false,
             keyboard_moved_in_batch: false,
             host: None,
             pointer_native_view: None,
+            pointer_native_location: None,
         }));
 
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -1812,6 +1941,7 @@ impl WaylandConnection {
             .roundtrip(&mut pointer)
             .context("failed to receive initial Wayland state")
             .log_err();
+        pointer.flush_pending_keyboard_leave();
 
         if let Some(host) = host {
             let queue: HostQueue = Rc::new(RefCell::new(event_queue));
@@ -1840,7 +1970,13 @@ impl WaylandConnection {
         }
 
         client.register_source(
-            crate::fast::wayland_connection::insert_source(&handle, conn, event_queue, pointer),
+            crate::fast::wayland_connection::insert_source(
+                &handle,
+                conn,
+                event_queue,
+                pointer,
+                |client| client.flush_pending_keyboard_leave(),
+            ),
             "failed to register Wayland connection source",
         )?;
 
@@ -1962,7 +2098,15 @@ impl WaylandConnection {
                 });
                 (Some(parent), popup_grab.flatten())
             }
-            _ => (state.keyboard_focused_window.clone(), None),
+            kind => (
+                crate::linux::toplevel_role::opening_parent(
+                    crate::linux::toplevel_role::ToplevelRole::of(kind),
+                    state.keyboard_focused_window.clone(),
+                    state.last_active_window.clone(),
+                    |window| window.is_floating() || window.toplevel().is_none(),
+                ),
+                None,
+            ),
         };
 
         let target_output = params.display_id.and_then(|display_id| {
@@ -2328,6 +2472,7 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextI
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
+delegate_noop!(WaylandClientStatePtr: ignore wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 
 impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     fn event(
@@ -2373,6 +2518,16 @@ pub(crate) fn get_window(
     surface_id: &ObjectId,
 ) -> Option<WaylandWindowStatePtr> {
     state.windows.get(surface_id).cloned()
+}
+
+fn get_keyboard_window(
+    state: &mut RefMut<WaylandClientState>,
+    surface_id: &ObjectId,
+) -> Option<WaylandWindowStatePtr> {
+    crate::fast::composition::wayland::get_pointer_window(state, surface_id).or_else(|| {
+        let (views, _) = super::native_view_of_surface(surface_id)?;
+        get_window(state, &views.parent_surface())
+    })
 }
 
 impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
@@ -2631,6 +2786,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     state.ime_pre_edit = None;
                     state.composing = false;
                 }
+                state.ime_enabled = None;
+                state.text_input_entered = false;
+                state.text_input_entered_surface = None;
+                state.last_ime_cursor_rectangle = None;
 
                 state.text_input = state
                     .globals
@@ -2728,30 +2887,46 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
-                state.keyboard_focused_window = get_window(&mut state, &surface.id());
-                state.enter_token = Some(());
-
-                if let Some(window) = state.keyboard_focused_window.clone() {
-                    drop(state);
-                    window.set_focused(true);
+                let entered = get_keyboard_window(&mut state, &surface.id());
+                let previous = state.pending_keyboard_leave.take();
+                let same_window = matches!(
+                    (&previous, &entered),
+                    (Some(previous), Some(entered)) if previous.ptr_eq(entered)
+                );
+                state.keyboard_focused_window = entered.clone();
+                if let Some(window) = entered.as_ref()
+                    && window.toplevel().is_some()
+                    && !window.is_floating()
+                {
+                    state.last_active_window = Some(window.clone());
                 }
-            }
-            wl_keyboard::Event::Leave { surface, .. } => {
-                let keyboard_focused_window = get_window(&mut state, &surface.id());
-                state.keyboard_focused_window = None;
-                state.enter_token.take();
-                // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
-                state.repeat.current_id += 1;
-                state.restore_cursor_after_hide();
-
-                if let Some(window) = keyboard_focused_window {
+                if previous.is_some() {
                     if let Some(ref mut compose) = state.compose_state {
                         compose.reset();
                     }
                     state.pre_edit_text.take();
-                    drop(state);
-                    window.handle_ime(ImeInput::DeleteText);
-                    window.set_focused(false);
+                }
+                if !same_window && entered.is_some() {
+                    state.enter_token = Some(());
+                }
+                drop(state);
+                if let Some(previous) = previous {
+                    previous.handle_ime(ImeInput::DeleteText);
+                    if !same_window {
+                        previous.set_focused(false);
+                    }
+                }
+                if !same_window && let Some(window) = entered {
+                    window.set_focused(true);
+                }
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                let keyboard_focused_window = state.keyboard_focused_window.take();
+                state.enter_token.take();
+                state.repeat.current_id += 1;
+                state.restore_cursor_after_hide();
+                if keyboard_focused_window.is_some() {
+                    state.pending_keyboard_leave = keyboard_focused_window;
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -2966,21 +3141,25 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             zwp_text_input_v3::Event::Enter { surface } => {
-                let entered_window = get_window(&mut state, &surface.id());
+                let surface_id = surface.id();
+                let entered_window = get_keyboard_window(&mut state, &surface_id);
                 state.text_input_entered = entered_window.is_some();
-                let enable = enables_ime_on_text_input_enter(
-                    entered_window.is_some(),
-                    entered_window
-                        .as_ref()
-                        .is_some_and(|window| window.native_keyboard()),
-                );
+                state.text_input_entered_surface = entered_window.is_some().then_some(surface_id);
                 drop(state);
-                if enable {
-                    this.enable_ime();
+                if let Some(window) = entered_window {
+                    window.update_ime_enabled();
                 }
             }
-            zwp_text_input_v3::Event::Leave { .. } => {
+            zwp_text_input_v3::Event::Leave { surface } => {
+                let leaving_surface = surface.is_alive().then(|| surface.id());
+                if !text_input_leave_matches(
+                    state.text_input_entered_surface.as_ref(),
+                    leaving_surface.as_ref(),
+                ) {
+                    return;
+                }
                 state.text_input_entered = false;
+                state.text_input_entered_surface = None;
                 drop(state);
                 this.disable_ime();
             }
@@ -3103,6 +3282,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.button_pressed = None;
 
                 state.pointer_native_view = super::native_view_of_surface(&surface.id());
+                state.pointer_native_location = state
+                    .pointer_native_view
+                    .is_some()
+                    .then(|| point(px(surface_x as f32), px(surface_y as f32)));
                 if let Some(window) =
                     crate::fast::composition::wayland::get_pointer_window(&mut state, &surface.id())
                 {
@@ -3137,6 +3320,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_native_view = None;
+                state.pointer_native_location = None;
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -3159,6 +3343,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 ..
             } => {
                 if state.mouse_focused_window.is_none() {
+                    if state.pointer_native_view.is_some() {
+                        state.pointer_native_location =
+                            Some(point(px(surface_x as f32), px(surface_y as f32)));
+                    }
                     return;
                 }
                 state.mouse_location = Some(crate::fast::composition::wayland::pointer_position(
@@ -3229,14 +3417,41 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         focused_surface,
                     );
                 }
+                let over_gpui = state.mouse_focused_window.is_some();
+                note_raw_press(&mut state.click, over_gpui, button_state);
                 let button = linux_button_to_gpui(button);
                 let Some(button) = button else { return };
                 if state.mouse_focused_window.is_none() {
                     if button_state == wl_pointer::ButtonState::Pressed
                         && let Some((views, id)) = state.pointer_native_view.clone()
                     {
+                        let caught = state
+                            .pointer_native_location
+                            .and_then(|local| views.window_position(id, local))
+                            .and_then(|position| {
+                                let window = get_window(&mut state, &views.parent_surface())?;
+                                window
+                                    .catches_page_click(position)
+                                    .then_some((window, position))
+                            });
+                        let modifiers = state.modifiers;
                         drop(state);
                         views.notify_focused(id);
+                        if let Some((window, position)) = caught {
+                            window.handle_input(PlatformInput::MouseDown(MouseDownEvent {
+                                button,
+                                position,
+                                modifiers,
+                                click_count: 1,
+                                first_mouse: false,
+                            }));
+                            window.handle_input(PlatformInput::MouseUp(MouseUpEvent {
+                                button,
+                                position,
+                                modifiers,
+                                click_count: 1,
+                            }));
+                        }
                     }
                     return;
                 }
@@ -3266,26 +3481,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 state = client.borrow_mut();
                             }
                         }
-                        let click_elapsed = state.click.last_click.elapsed();
-
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .click
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(
-                                state.click.last_location,
-                                state.mouse_location.unwrap(),
-                            )
-                        {
-                            state.click.current_count += 1;
-                        } else {
-                            state.click.current_count = 1;
-                        }
-
-                        state.click.last_click = Instant::now();
-                        state.click.last_mouse_button = Some(button);
-                        state.click.last_location = state.mouse_location.unwrap();
+                        let location = state.mouse_location.unwrap();
+                        state.click.press(button, location, Instant::now());
 
                         state.button_pressed = Some(button);
 
@@ -3294,7 +3491,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 button,
                                 position: state.mouse_location.unwrap(),
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count: state.click.current(),
                                 first_mouse: state.enter_token.take().is_some(),
                             });
                             drop(state);
@@ -3309,7 +3506,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 button,
                                 position: state.mouse_location.unwrap(),
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count: state.click.current(),
                             });
                             drop(state);
                             window.handle_input(input);
@@ -3931,6 +4128,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn any_raw_press_outside_gpui_breaks_the_click_sequence_even_with_an_unmapped_button() {
+        const BTN_TASK: u32 = 0x117;
+        assert_eq!(linux_button_to_gpui(BTN_TASK), None);
+        let start = Instant::now();
+        let at = point(px(40.0), px(10.0));
+        let soon = start + Duration::from_millis(100);
+        let mut clicks = ClickCount::new(start);
+        assert_eq!(clicks.press(MouseButton::Left, at, start), 1);
+        note_raw_press(&mut clicks, false, wl_pointer::ButtonState::Released);
+        note_raw_press(&mut clicks, true, wl_pointer::ButtonState::Pressed);
+        assert_eq!(clicks.press(MouseButton::Left, at, soon), 2);
+        let mut clicks = ClickCount::new(start);
+        assert_eq!(clicks.press(MouseButton::Left, at, start), 1);
+        note_raw_press(&mut clicks, false, wl_pointer::ButtonState::Pressed);
+        assert_eq!(clicks.press(MouseButton::Left, at, soon), 1);
+    }
+
     fn repeat_of(keycode: u32, target: RepeatTarget) -> (KeyRepeat, u64, xkb::Keycode) {
         let keycode = xkb::Keycode::from(keycode);
         let mut repeat = KeyRepeat {
@@ -4296,19 +4511,20 @@ mod tests {
     }
 
     #[test]
-    fn text_input_entering_a_chromium_owned_surface_leaves_its_composition_alone() {
-        assert!(enables_ime_on_text_input_enter(true, false));
-        assert!(!enables_ime_on_text_input_enter(true, true));
-        assert!(!enables_ime_on_text_input_enter(false, false));
-        assert!(!enables_ime_on_text_input_enter(false, true));
+    fn ime_sync_waits_for_active_entered_window_without_page_or_pending_release() {
+        assert!(should_sync_ime_for_window(true, false, false, true));
+        assert!(!should_sync_ime_for_window(false, false, false, true));
+        assert!(!should_sync_ime_for_window(true, true, false, true));
+        assert!(!should_sync_ime_for_window(true, false, true, true));
+        assert!(!should_sync_ime_for_window(true, false, false, false));
     }
 
     #[test]
-    fn a_page_giving_back_the_keyboard_never_enables_ime_over_another_window_s_page() {
-        assert!(reenables_ime(true, false));
-        assert!(!reenables_ime(true, true));
-        assert!(!reenables_ime(false, false));
-        assert!(!reenables_ime(false, true));
+    fn text_input_leave_ignores_a_stale_surface_but_honors_a_destroyed_one() {
+        assert!(text_input_leave_matches(None, Some(&1u32)));
+        assert!(text_input_leave_matches(Some(&1u32), Some(&1u32)));
+        assert!(!text_input_leave_matches(Some(&2u32), Some(&1u32)));
+        assert!(text_input_leave_matches(Some(&2u32), None));
     }
 
     #[test]

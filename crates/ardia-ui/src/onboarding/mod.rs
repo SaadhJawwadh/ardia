@@ -127,6 +127,7 @@ pub struct OnboardingWindowView {
     pub(crate) intro_started: Instant,
     pub(crate) intro_skipped: Option<Instant>,
     pub(crate) look_baseline: Option<LookBaseline>,
+    pub(crate) official_plugins: Option<Vec<crate::host::OfficialPlugin>>,
     pub(crate) plugins_step: plugins_step::PluginsStep,
     pager: SectionPager,
     before_height: Rc<std::cell::Cell<f32>>,
@@ -170,7 +171,7 @@ impl OnboardingWindowView {
             Self::on_host_change,
         );
         if !cfg!(target_os = "macos") {
-            host.refresh_import_browsers();
+            host.import_command(crate::host::ImportCommand::RefreshBrowsers);
         }
         let target = state.main_window_for(None).cloned();
         let record = host.onboarding_record();
@@ -195,6 +196,7 @@ impl OnboardingWindowView {
         })
         .detach();
         let system = host.onboarding_system();
+        let official_plugins = host.official_plugins();
         let mut view = OnboardingWindowView {
             host,
             state,
@@ -227,6 +229,7 @@ impl OnboardingWindowView {
             intro_started: crate::sidebar::motion_clock::now(),
             intro_skipped: None,
             look_baseline: None,
+            official_plugins,
             plugins_step: plugins_step::PluginsStep::default(),
             pager: SectionPager::default(),
             before_height: Rc::new(std::cell::Cell::new(0.0)),
@@ -276,7 +279,7 @@ impl OnboardingWindowView {
     pub(crate) fn context(&self) -> FlowContext {
         let mut cx = FlowContext::of(&self.state, self.target.as_ref().map(WindowId::as_str));
         cx.glass = crate::look::liquid_glass_available();
-        cx.plugins_offered = plugins_step::shown(self.host.official_plugins().as_deref());
+        cx.plugins_offered = plugins_step::shown(self.official_plugins.as_deref());
         cx
     }
 
@@ -284,20 +287,15 @@ impl OnboardingWindowView {
         self.focus.clone()
     }
 
-    pub(crate) fn section_key(&self, id: QuestionId) -> String {
-        let cx = self.context();
+    pub(crate) fn section_key_in(&self, cx: &FlowContext, id: QuestionId) -> String {
         self.flow
-            .sections(&cx)
+            .sections(cx)
             .into_iter()
             .find(|(_, _, q)| *q == id)
             .map_or_else(
                 || format!("{id:?}"),
                 |(step, _, q)| format!("{}.{q:?}", step.key()),
             )
-    }
-
-    pub(crate) fn active_question(&self) -> Option<QuestionId> {
-        self.flow.current(&self.context())
     }
 
     pub(crate) fn ink(&self) -> Ink {
@@ -668,7 +666,8 @@ impl OnboardingWindowView {
     pub(crate) fn skip_intro(&mut self, cx: &mut Context<Self>) {
         if self.flow.step == Step::Intro && self.intro_skipped.is_none() {
             self.intro_skipped = Some(crate::sidebar::motion_clock::now());
-            self.host.stop_intro_music(0.35);
+            self.host
+                .intro_music(crate::host::IntroMusicCommand::Stop { fade: 0.35 });
             cx.notify();
         }
     }
@@ -789,6 +788,9 @@ impl OnboardingWindowView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if topics.contains(crate::host_data::HostTopics::PLUGINS) {
+            self.official_plugins = self.host.official_plugins();
+        }
         if !cfg!(target_os = "macos") && topics.contains(crate::host_data::HostTopics::IMPORT) {
             self.refresh_tiles();
         }
@@ -1067,13 +1069,17 @@ impl OnboardingWindowView {
         if !self.intro_music_started {
             self.intro_music_started = true;
             self.intro_muted = self.host.intro_music_muted();
-            self.host.play_intro_music(self.intro_muted);
+            self.host.intro_music(crate::host::IntroMusicCommand::Play {
+                muted: self.intro_muted,
+            });
         }
         let muted = self.intro_muted;
         let mute = self.listen(cx, move |this, _, cx| {
             this.intro_muted = !muted;
-            this.host.set_intro_music_muted(!muted);
-            this.host.save_intro_music_muted(!muted);
+            this.host
+                .intro_music(crate::host::IntroMusicCommand::SetMuted(!muted));
+            this.host
+                .intro_music(crate::host::IntroMusicCommand::SaveMuted(!muted));
             cx.notify();
         });
         let mute_label = if muted {
@@ -1201,9 +1207,12 @@ impl OnboardingWindowView {
     }
 
     fn stops(&self, window: &Window) -> Stops {
-        let flow_cx = self.context();
-        let count = self.flow.sections(&flow_cx).len();
-        let active = self.flow.section_index(&flow_cx);
+        self.stops_in(&self.context(), window)
+    }
+
+    fn stops_in(&self, flow_cx: &FlowContext, window: &Window) -> Stops {
+        let count = self.flow.sections(flow_cx).len();
+        let active = self.flow.section_index(flow_cx);
         let measured = |cell: &Rc<std::cell::Cell<f32>>| Some(cell.get()).filter(|h| *h > 0.0);
         Stops::of(
             Self::viewport_height(window),
@@ -1213,7 +1222,7 @@ impl OnboardingWindowView {
             (active > 0)
                 .then(|| measured(&self.before_height))
                 .flatten(),
-            (active + 1 < count && self.can_key_forward())
+            (active + 1 < count && self.can_key_forward_in(flow_cx))
                 .then(|| measured(&self.after_height))
                 .flatten(),
         )
@@ -1258,17 +1267,21 @@ impl OnboardingWindowView {
         }
     }
 
-    fn section_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn section_stack(
+        &mut self,
+        flow_cx: &FlowContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let now = crate::sidebar::motion_clock::now();
-        let flow_cx = self.context();
-        let sections = self.flow.sections(&flow_cx);
-        let active = self.flow.section_index(&flow_cx);
+        let sections = self.flow.sections(flow_cx);
+        let active = self.flow.section_index(flow_cx);
         let viewport = Self::viewport_height(window);
         self.pager.hold_still(cx.reduce_motion());
         if self.placed_section != Some(active) {
             self.reanchor(active, viewport, now);
         }
-        let stops = self.stops(window);
+        let stops = self.stops_in(flow_cx, window);
         if self.active_height.get() > 0.0 {
             match self.arriving.take() {
                 Some(0) => self.pager.place(stops.lo),
@@ -1312,7 +1325,7 @@ impl OnboardingWindowView {
                     cx: &mut Context<Self>|
          -> Option<AnyElement> {
             let (_, _, id) = *sections.get(index)?;
-            let body = this.section(id, cx);
+            let body = this.section(id, flow_cx, cx);
             let reachable = index == active + 1 || index < active;
             let go = this.listen(cx, move |this, window, cx| {
                 this.go_to_section(index, window, cx)
@@ -1347,7 +1360,7 @@ impl OnboardingWindowView {
         let current = sections
             .get(active)
             .copied()
-            .map(|(_, _, id)| self.section(id, cx));
+            .map(|(_, _, id)| self.section(id, flow_cx, cx));
         let active_opacity = 1.0 - lift;
         div()
             .id("onboarding-sections")
@@ -1409,7 +1422,7 @@ impl OnboardingWindowView {
                         .text_color(ink.subtitle)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cancel)
-                        .child("Cancel"),
+                        .child(crate::i18n::t("Cancel")),
                 )
             })
             .into_any_element()
@@ -1488,16 +1501,19 @@ impl OnboardingWindowView {
                 )
                 .child(intro);
         }
-        let active_key = self.active_question().map(|id| self.section_key(id));
+        let flow_cx = self.context();
+        let active_key = self
+            .flow
+            .current(&flow_cx)
+            .map(|id| self.section_key_in(&flow_cx, id));
         self.mock_focus.show(active_key);
         let header = self.header(cx);
-        let stack = self.section_stack(window, cx);
+        let stack = self.section_stack(&flow_cx, window, cx);
         if std::mem::take(&mut self.wants_frame) {
             window.request_animation_frame();
         }
-        let actions = self.actions(cx);
-        let plugin_consent = self.plugins_consent(window, cx);
-        let preview = show_preview.then(|| self.preview_stage(window, cx));
+        let actions = self.actions(&flow_cx, cx);
+        let preview = show_preview.then(|| self.preview_stage(&flow_cx, window, cx));
         let card = div()
             .id("onboarding-card")
             .debug_selector(|| "onboarding-card".into())
@@ -1538,7 +1554,7 @@ impl OnboardingWindowView {
                     ),
             )
             .children(preview);
-        root.child(card).children(plugin_consent)
+        root.child(card)
     }
 }
 

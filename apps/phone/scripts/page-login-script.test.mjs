@@ -34,7 +34,7 @@ const isSaveMessage = (message) =>
   typeof message === "string" &&
   (message.startsWith("loginSaveHello:") || message.startsWith("loginSubmit:") || message.startsWith("loginSubmitGone:"));
 
-function page({ protocol = "https:", bridgeIsEventTarget = false, subframe = false } = {}) {
+function page({ protocol = "https:", bridgeIsEventTarget = false, subframe = false, includePassword = true, usernameType = "text", usernameName = "username", usernameId = "", usernameAutocomplete = "", passwordAutocomplete = "", passwordVisible = true, extraInputs = [] } = {}) {
   const sent = [];
   const saveSent = [];
   const bridgeListeners = [];
@@ -82,7 +82,7 @@ function page({ protocol = "https:", bridgeIsEventTarget = false, subframe = fal
       return this.attributes[name] ?? null;
     }
     getClientRects() {
-      return [{}];
+      return this.hiddenRects ? [] : [{}];
     }
     compareDocumentPosition(other) {
       return inputs.indexOf(other) > inputs.indexOf(this) ? 4 : 2;
@@ -116,21 +116,29 @@ function page({ protocol = "https:", bridgeIsEventTarget = false, subframe = fal
     observe() {}
     disconnect() {}
   }
-  const username = new HTMLInputElement("text", "username");
-  const password = new HTMLInputElement("password", "password");
-  const inputs = [username, password];
-  const form = new HTMLFormElement("login", inputs);
-  username.form = form;
-  password.form = form;
+  const username = new HTMLInputElement(usernameType, usernameName);
+  if (usernameId) username.attributes.id = usernameId;
+  if (usernameAutocomplete) username.attributes.autocomplete = usernameAutocomplete;
+  const password = includePassword ? new HTMLInputElement("password", "password") : null;
+  if (password && passwordAutocomplete) password.attributes.autocomplete = passwordAutocomplete;
+  if (password && !passwordVisible) password.hiddenRects = true;
+  const extras = extraInputs.map(({ type = "text", name = "", inForm = true }) => {
+    const input = new HTMLInputElement(type, name);
+    input._inForm = inForm;
+    return input;
+  });
+  const formInputs = [username, ...(password ? [password] : []), ...extras.filter((el) => el._inForm)];
+  const inputs = [username, ...(password ? [password] : []), ...extras];
+  const form = new HTMLFormElement("login", formInputs);
+  for (const el of formInputs) el.form = form;
   const document = {
     activeElement: null,
     readyState: "complete",
     documentElement: {},
-    querySelector: (selector) => (selector.includes("password") ? password : inputs[0]),
-    querySelectorAll: (selector) => (selector.includes("password") ? [password] : inputs),
+    querySelector: (selector) => (selector.includes("password") ? inputs.find((el) => el.type === "password") ?? null : inputs[0] ?? null),
+    querySelectorAll: (selector) => (selector.includes("password") ? inputs.filter((el) => el.type === "password") : inputs),
   };
-  username.ownerDocument = document;
-  password.ownerDocument = document;
+  for (const el of inputs) el.ownerDocument = document;
   const recordSent = (message) => {
     if (isSaveMessage(message)) saveSent.push(message);
     else sent.push(message);
@@ -179,10 +187,60 @@ function page({ protocol = "https:", bridgeIsEventTarget = false, subframe = fal
     for (const [type, listener] of bridgeListeners) if (type === "message") listener({ data });
     if (bridgeIsEventTarget) bridge.dispatchEvent(new Event("message", { data }));
   };
-  return { sent, saveSent, username, password, form, window, focus, deliver, bridgeListeners, document };
+  const blur = (element, next = null, isTrusted = true) => {
+    document.activeElement = next;
+    window.dispatchEvent(new Event("focusout", { target: element, isTrusted }));
+  };
+  return { sent, saveSent, username, password, form, window, focus, blur, deliver, bridgeListeners, document, HTMLInputElement, inputs };
 }
 
 const reportOf = (message) => JSON.parse(message.slice("loginField:".length));
+
+test("android script supports 2-step username-only login forms while ignoring generic text and multi-field forms", () => {
+  const step1 = page({ includePassword: false, usernameType: "email", usernameName: "email", usernameAutocomplete: "username" });
+  step1.focus(step1.username);
+  assert.equal(step1.sent.length, 1);
+  assert.match(step1.sent[0], /^loginField:\{"t":"[0-9a-f]{32}","f":"[0-9a-f]{32}","p":false,"u":true\}$/);
+  const { t: token, f: field } = reportOf(step1.sent[0]);
+  step1.deliver(`loginFill:${JSON.stringify({ t: token, f: field, u: "ada@shop.example", p: "s3cret" })}`);
+  assert.equal(step1.username.value, "");
+  assert.equal(step1.sent.at(-1), `loginFillRefused:${JSON.stringify({ t: token, f: field })}`);
+
+  step1.focus(step1.username);
+  const { t: token2, f: field2 } = reportOf(step1.sent.at(-1));
+  const heard = [];
+  for (const type of ["input", "change"]) step1.username.addEventListener(type, (event) => heard.push(`${event.type} ${event.bubbles}`));
+  step1.deliver(`loginFillUsername:${JSON.stringify({ t: token2, f: field2, u: "ada@shop.example" })}`);
+  assert.equal(step1.username.value, "ada@shop.example");
+  assert.deepEqual(heard, ["input true", "change true"]);
+  assert.equal(step1.sent.at(-1), `loginFilled:${JSON.stringify({ t: token2, f: field2 })}`);
+
+  step1.blur(step1.username, null);
+  assert.equal(step1.sent.at(-1), "loginField:hide");
+
+  const hiddenPassword = page({ includePassword: true, passwordVisible: false, usernameType: "text", usernameName: "identifier" });
+  hiddenPassword.focus(hiddenPassword.username);
+  assert.match(hiddenPassword.sent[0], /^loginField:\{"t":"[0-9a-f]{32}","f":"[0-9a-f]{32}","p":false,"u":true\}$/);
+
+  const generic = page({ includePassword: false, usernameType: "text", usernameName: "q" });
+  generic.focus(generic.username);
+  assert.deepEqual(generic.sent, []);
+
+  const multiField = page({ includePassword: false, usernameType: "email", usernameName: "email", extraInputs: [{ type: "text", name: "first_name" }] });
+  multiField.focus(multiField.username);
+  assert.deepEqual(multiField.sent, []);
+
+  const signup = page({ includePassword: true, passwordAutocomplete: "new-password", usernameType: "email", usernameName: "email" });
+  signup.focus(signup.username);
+  assert.deepEqual(signup.sent, []);
+
+  const paired = page();
+  paired.focus(paired.username);
+  const { t: pt, f: pf } = reportOf(paired.sent[0]);
+  paired.deliver(`loginFillUsername:${JSON.stringify({ t: pt, f: pf, u: "ada" })}`);
+  assert.equal(paired.username.value, "");
+  assert.equal(paired.sent.at(-1), `loginFillRefused:${JSON.stringify({ t: pt, f: pf })}`);
+});
 
 test("a trusted focus on a login field reports only its token, a fresh field id and its kind, and a fill with them fills both fields", () => {
   const p = page();
@@ -490,7 +548,7 @@ function iosTrackerEnv({ protocol = "https:", origin = "https://shop.example", a
       return { width: 120, height: 32 };
     }
     getClientRects() {
-      return [{}];
+      return this.hiddenRects ? [] : [{}];
     }
     cloneNode() {
       const copy = new HTMLInputElement(this.type);

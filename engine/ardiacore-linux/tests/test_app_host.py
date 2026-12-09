@@ -369,6 +369,39 @@ Log("stop_fn_(now)", 'x', 1'000);
         replace = host[host.index('void ReplaceTabContents('):host.index('void OnTabStripModelChanged(')]
         self.assertIn('} else if (ShownByHost(old_contents) == false) {\n      NoteTabShownByHost(new_contents, false);\n    }', replace)
 
+    def test_a_hosted_page_draws_no_contents_separator_above_its_page(self):
+        patch = (REPO / 'engine/patches/chromium-linux-hosted-browser-windows.patch').read_text()
+        self.assertNotIn(
+            'browser_view_tabbed_layout_impl.cc',
+            patch,
+            'the series base archive has no copy of the tabbed layout, so the fix stays in files it holds',
+        )
+        view = re.search(
+            r'(?ms)^\+\+\+ b/chrome/browser/ui/views/frame/browser_view\.cc\n(.*?)(?=^--- |\Z)',
+            patch,
+        )
+        self.assertIsNotNone(view, 'the hosted-window patch changes BrowserView')
+        hunk = view.group(1)
+        added = '\n'.join(line[1:] for line in hunk.splitlines() if line.startswith('+'))
+        self.assertIn('extern bool g_ardia_linux_hosts_normal_windows;', added)
+        self.assertIn(
+            '  void OnViewLayoutInvalidated(views::View* observed_view) override {\n'
+            '    view_->SetShouldShowTopSeparator(false);\n'
+            '  }',
+            added,
+            'the separator is turned off in the same invalidation that turned it on, before the view lays out',
+        )
+        self.assertIn(
+            '  multi_contents_view_ = AddChildView(std::move(multi_contents_view));\n'
+            '+#if BUILDFLAG(IS_LINUX)\n'
+            '+  if (g_ardia_linux_hosts_normal_windows && GetIsNormalType()) {\n'
+            '+    new ArdiaLinuxHostedSeparatorSuppressor(multi_contents_view_);\n'
+            '+  }',
+            hunk,
+            'only app-hosted normal windows watch their multi-contents view',
+        )
+        self.assertNotIn('DeprecatedLayoutImmediately', added, 'no second layout per pass')
+
     def test_app_host_wires_v2_api_never_dlcloses_and_hooks_lifecycle(self):
         host = (LINUX / 'ac_linux_app_host.cc').read_text()
         self.assertIn('dlopen(library_path.value().c_str(), RTLD_NOW | RTLD_LOCAL)', host)

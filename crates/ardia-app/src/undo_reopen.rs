@@ -22,8 +22,12 @@ pub fn front_window_edits_text(state: &BrowserState, field_is_idle: bool) -> boo
         return true;
     }
     let tab = state.active_tab(front.id.as_str());
+    let peek = state
+        .shown_peek(front.id.as_str())
+        .and_then(|card| state.tab(card.tab_id.as_str()));
     let idle_new_tab_box = field_is_idle && tab.is_some_and(|t| is_new_tab_url(&t.url));
-    tab.is_some_and(|t| t.live.find.open) || (front.chrome.command_bar.open && !idle_new_tab_box)
+    let finds = tab.into_iter().chain(peek).any(|t| t.live.find.open);
+    finds || (front.chrome.command_bar.open && !idle_new_tab_box)
 }
 
 fn focused_field_is_idle(has_step: fn(&FieldEditState) -> bool) -> bool {
@@ -410,6 +414,58 @@ mod tests {
             },
         );
         (state, ids)
+    }
+
+    #[test]
+    fn an_open_find_bar_in_a_peek_keeps_undo_and_redo_off_the_tabs() {
+        let (mut state, ids) = browser();
+        act(
+            &mut state,
+            &ids,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set("undoReopensClosedTab", true),
+                from_sync: false,
+            },
+        );
+        let window = state.window_order[0].clone();
+        let source = state
+            .active_tab(window.as_str())
+            .map(|tab| tab.id.clone())
+            .expect("a tab under the peek");
+        let peek = state
+            .apply(
+                Action::OpenPeek {
+                    window: window.clone(),
+                    url: "https://peek.example/".into(),
+                    source: Some(source.clone()),
+                },
+                2,
+                &ids,
+            )
+            .expect("peek")
+            .tab
+            .expect("a peek tab");
+        assert!(state.shown_peek(window.as_str()).is_some());
+        assert!(history_key_acts_on_tabs(&state, false, true, true));
+        act(
+            &mut state,
+            &ids,
+            Action::SetFind {
+                tab: peek,
+                find: ardia_state::tabs::FindState {
+                    open: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(
+            state
+                .tab(source.as_str())
+                .is_some_and(|tab| !tab.live.find.open),
+            "the tab under the peek has no Find bar"
+        );
+        assert!(!history_key_acts_on_tabs(&state, false, true, true));
+        assert!(!history_key_acts_on_tabs(&state, false, false, true));
     }
 
     #[test]

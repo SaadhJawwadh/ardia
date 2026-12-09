@@ -10,6 +10,99 @@ use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
 
+#[derive(Default)]
+pub(crate) struct ActionRefresh {
+    state: ActionRefreshState,
+    generation: u64,
+}
+
+#[derive(Default)]
+enum ActionRefreshState {
+    #[default]
+    Never,
+    Idle {
+        last_at: std::time::Instant,
+    },
+    Scheduled {
+        last_at: std::time::Instant,
+        generation: u64,
+    },
+}
+
+pub(crate) enum ActionRefreshPlan {
+    Immediate,
+    Coalesced,
+    Schedule {
+        wait: std::time::Duration,
+        generation: u64,
+    },
+}
+
+impl ActionRefresh {
+    pub(crate) fn mark_refreshed(&mut self, now: std::time::Instant) {
+        self.generation = self.generation.wrapping_add(1);
+        self.state = ActionRefreshState::Idle { last_at: now };
+    }
+
+    pub(crate) fn request(
+        &mut self,
+        now: std::time::Instant,
+        coalesce: std::time::Duration,
+    ) -> ActionRefreshPlan {
+        match self.state {
+            ActionRefreshState::Scheduled { last_at, .. }
+                if now.saturating_duration_since(last_at) < coalesce =>
+            {
+                ActionRefreshPlan::Coalesced
+            }
+            ActionRefreshState::Idle { last_at }
+                if now.saturating_duration_since(last_at) < coalesce =>
+            {
+                let elapsed = now.saturating_duration_since(last_at);
+                self.generation = self.generation.wrapping_add(1);
+                let generation = self.generation;
+                self.state = ActionRefreshState::Scheduled {
+                    last_at,
+                    generation,
+                };
+                ActionRefreshPlan::Schedule {
+                    wait: coalesce.saturating_sub(elapsed),
+                    generation,
+                }
+            }
+            ActionRefreshState::Never
+            | ActionRefreshState::Idle { .. }
+            | ActionRefreshState::Scheduled { .. } => {
+                self.mark_refreshed(now);
+                ActionRefreshPlan::Immediate
+            }
+        }
+    }
+
+    pub(crate) fn take_scheduled(&mut self, generation: u64, now: std::time::Instant) -> bool {
+        if matches!(
+            self.state,
+            ActionRefreshState::Scheduled {
+                generation: pending,
+                ..
+            } if pending == generation
+        ) {
+            self.state = ActionRefreshState::Idle { last_at: now };
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scheduled_generation(&self) -> Option<u64> {
+        match self.state {
+            ActionRefreshState::Scheduled { generation, .. } => Some(generation),
+            ActionRefreshState::Never | ActionRefreshState::Idle { .. } => None,
+        }
+    }
+}
+
 pub(crate) type ExtensionInstallNotices = std::collections::HashMap<
     String,
     std::collections::VecDeque<crate::counted::Counted<ExtensionInstallNotice>>,
@@ -1047,9 +1140,9 @@ impl AppCoordinator {
         let profiles = {
             let mut bridge = self.bridge.lock();
             bridge.action_states.clear();
-            bridge.action_refresh_pending = false;
-            bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-            bridge.action_refresh_at = Some(std::time::Instant::now());
+            bridge
+                .action_refresh
+                .mark_refreshed(std::time::Instant::now());
             let profiles: std::collections::HashSet<_> = bridge
                 .extension_loads
                 .keys()
@@ -1271,57 +1364,42 @@ impl AppCoordinator {
 
     fn extension_actions_changed_at(&self, now: std::time::Instant) {
         let coalesce = std::time::Duration::from_millis(150);
-        let schedule = {
+        let plan = {
             let mut bridge = self.bridge.lock();
             bridge.action_states.clear();
             if bridge.toolbar_snapshots.is_empty() {
                 return;
             }
-            if let Some(last) = bridge.action_refresh_at {
-                let elapsed = now.saturating_duration_since(last);
-                if elapsed < coalesce {
-                    if bridge.action_refresh_pending {
-                        return;
-                    }
-                    bridge.action_refresh_pending = true;
-                    bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-                    Some((coalesce.saturating_sub(elapsed), bridge.action_refresh_gen))
-                } else {
-                    bridge.action_refresh_at = Some(now);
-                    bridge.action_refresh_pending = false;
-                    bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-                    None
-                }
-            } else {
-                bridge.action_refresh_at = Some(now);
-                bridge.action_refresh_pending = false;
-                bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
-                None
-            }
+            bridge.action_refresh.request(now, coalesce)
         };
-        if let Some((wait, generation)) = schedule {
-            if !self.later_under(
-                "ardia-extension-actions",
-                crate::counted::token(),
-                wait,
-                move |me| me.flush_extension_actions_changed(generation),
-            ) {
-                self.flush_extension_actions_changed(generation);
+        match plan {
+            ActionRefreshPlan::Coalesced => {}
+            ActionRefreshPlan::Schedule { wait, generation } => {
+                if !self.later_under(
+                    "ardia-extension-actions",
+                    crate::counted::token(),
+                    wait,
+                    move |me| me.flush_extension_actions_changed(generation),
+                ) {
+                    self.flush_extension_actions_changed(generation);
+                }
             }
-            return;
+            ActionRefreshPlan::Immediate => {
+                ardia_telemetry::counts::count("extension_action_refreshes");
+                self.refresh_snapshots();
+            }
         }
-        ardia_telemetry::counts::count("extension_action_refreshes");
-        self.refresh_snapshots();
     }
 
     fn flush_extension_actions_changed(&self, generation: u64) {
         let should_refresh = {
             let mut bridge = self.bridge.lock();
-            if !bridge.action_refresh_pending || bridge.action_refresh_gen != generation {
+            if !bridge
+                .action_refresh
+                .take_scheduled(generation, std::time::Instant::now())
+            {
                 return;
             }
-            bridge.action_refresh_pending = false;
-            bridge.action_refresh_at = Some(std::time::Instant::now());
             bridge.action_states.clear();
             !bridge.toolbar_snapshots.is_empty()
         };
@@ -3660,10 +3738,16 @@ mod tests {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
         assert_eq!(immediate, 1);
-        let current_gen = app.bridge.lock().action_refresh_gen;
+        let current_gen = app
+            .bridge
+            .lock()
+            .action_refresh
+            .scheduled_generation()
+            .expect("coalesced burst should schedule a trailing refresh");
         app.flush_extension_actions_changed(current_gen.wrapping_sub(1));
-        assert!(
-            app.bridge.lock().action_refresh_pending,
+        assert_eq!(
+            app.bridge.lock().action_refresh.scheduled_generation(),
+            Some(current_gen),
             "a stale timer callback must not consume a newer burst"
         );
         app.flush_extension_actions_changed(current_gen);

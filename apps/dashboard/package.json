@@ -6,7 +6,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "start": "node server.mjs",
-    "test": "node --experimental-strip-types --no-warnings=ExperimentalWarning --test 'src/**/*.test.ts'",
+    "test": "node --experimental-strip-types --no-warnings=ExperimentalWarning --import ./test-resolve.mjs --test 'src/**/*.test.ts'",
     "typecheck": "tsrs --noEmit"
   },
   "dependencies": {

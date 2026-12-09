@@ -105,7 +105,7 @@ impl Shape {
     /// Tests the geometric intersection independently of
     /// antialiasing. Check every corner: an unusually thick opposite border
     /// can cut through a corner's quarter ellipse.
-    fn contains(&self, position: crate::Point<ScaledPixels>) -> bool {
+    pub(crate) fn contains(&self, position: crate::Point<ScaledPixels>) -> bool {
         let b = self.bounds;
         if b.is_empty() || !b.contains(&position) {
             return false;
@@ -142,6 +142,27 @@ pub(crate) fn hit_native_view(
         .iter()
         .find(|view| view.hitbox_id == hitbox)?;
     within_rounded_clips(scene, hitbox, position).then_some(view.id)
+}
+
+pub(crate) fn rounded_clips_around(scene: &Scene, hitbox: crate::HitboxId) -> Vec<Shape> {
+    if scene.fast_rounded_clip.native_batches.is_none() {
+        return Vec::new();
+    }
+    let Some(index) = scene.paint_operations.iter().position(|op| {
+        matches!(op,
+            crate::scene::PaintOperation::Primitive(crate::Primitive::NativeView(painted))
+                if painted.hitbox_id == hitbox
+        )
+    }) else {
+        return Vec::new();
+    };
+    scene
+        .fast_rounded_clip
+        .scopes
+        .iter()
+        .filter(|scope| scope.operations.contains(&index))
+        .map(|scope| scope.shape)
+        .collect()
 }
 
 pub(crate) fn within_rounded_clips(

@@ -29,6 +29,7 @@
 #include "chrome/browser/chrome_browser_main_extra_parts.h"
 #include "chrome/browser/ardia/ac_cli_console_ring.h"
 #include "chrome/browser/ardia/ac_cli_lean_mode.h"
+#include "chrome/browser/ardia/ac_cli_network_ring.h"
 #include "chrome/browser/ardia/ac_scripts_policy.h"
 #include "chrome/browser/chrome_content_browser_client.h"
 #include "chrome/common/chrome_paths.h"
@@ -166,6 +167,7 @@ class ACBrowserMainExtraParts : public ChromeBrowserMainExtraParts {
         KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
     StartLifetimeObservers();
     ardia::InstallCliConsoleRing();
+    ardia::InstallCliNetworkRing();
   }
   void PostBrowserStart() override {
     g_browser_started = true;

@@ -298,261 +298,10 @@ const modules = new Map();
 const loads = new Map();
 const dirty = new Set();
 let current = null;
-const NO_ORIGIN = Object.freeze({ seq: 0, path: null });
-let origin = NO_ORIGIN;
-const promiseOrigins = new WeakMap();
-const promiseStack = [];
-const NativePromise = Promise;
-const nativeThen = NativePromise.prototype.then;
-const nativeResolve = NativePromise.resolve.bind(NativePromise);
-const nativeReject = NativePromise.reject.bind(NativePromise);
+const PromiseCtor = Promise;
+const promiseThen = Promise.prototype.then;
+const promiseResolve = Promise.resolve.bind(Promise);
 const isObjectLike = (value) => value !== null && (typeof value === "object" || typeof value === "function");
-const isNativePromise = (value) => (N && typeof N.isPromise === "function" ? N.isPromise(value) : value instanceof NativePromise);
-const withOrigin = (captured, run) => {
-  const previous = origin;
-  origin = captured;
-  try { return run(); } finally { origin = previous; }
-};
-const wrappedThen = function then(onFulfilled, onRejected) {
-  const captured = origin;
-  if (captured === NO_ORIGIN) return nativeThen.call(this, onFulfilled, onRejected);
-  const bind = (callback) => typeof callback === "function" ? (value) => withOrigin(captured, () => callback(value)) : callback;
-  return nativeThen.call(this, bind(onFulfilled), bind(onRejected));
-};
-const resolveBoxed = (value, captured) => new NativePromise((resolve, reject) => {
-  const step = (val) => {
-    if (!isObjectLike(val)) { resolve([val]); return; }
-    let native = false;
-    try { native = isNativePromise(val); } catch (error) { reject(error); return; }
-    let then;
-    try { then = withOrigin(captured, () => val.then); } catch (error) { reject(error); return; }
-    if (typeof then !== "function") { resolve([val]); return; }
-    nativeThen.call(nativeResolve(), () => {
-      let settled = false;
-      const onReject = (error) => { if (!settled) { settled = true; reject(error); } };
-      const onResolve = (next) => {
-        if (settled) return;
-        settled = true;
-        if (native && (then === wrappedThen || then === nativeThen)) resolve([next]);
-        else step(next);
-      };
-      try { withOrigin(captured, () => Reflect.apply(then, val, [onResolve, onReject])); } catch (error) { onReject(error); }
-    });
-  };
-  step(value);
-});
-const thenAssimilate = (value, captured, onFulfilled, onRejected) => {
-  let native = false;
-  try { native = isNativePromise(value); } catch (error) {
-    return nativeThen.call(nativeReject(error), onFulfilled, onRejected);
-  }
-  if (native || !isObjectLike(value)) {
-    try {
-      const resolved = native ? withOrigin(captured, () => nativeResolve(value)) : nativeResolve(value);
-      return nativeThen.call(resolved, onFulfilled, onRejected);
-    } catch (error) {
-      return nativeThen.call(nativeReject(error), onFulfilled, onRejected);
-    }
-  }
-  return nativeThen.call(
-    resolveBoxed(value, captured),
-    onFulfilled ? ([resolved]) => onFulfilled(resolved) : undefined,
-    onRejected,
-  );
-};
-NativePromise.prototype.then = wrappedThen;
-const asyncToGenerator = (body) => function (...args) {
-  const captured = origin;
-  return new NativePromise((resolve, reject) => {
-    const gen = body.apply(this, args);
-    const step = (key, arg) => {
-      let result;
-      try { result = withOrigin(captured, () => gen[key](arg)); } catch (error) { reject(error); return; }
-      if (result.done) withOrigin(captured, () => resolve(result.value));
-      else thenAssimilate(result.value, captured, (value) => step("next", value), (error) => step("throw", error));
-    };
-    step("next", undefined);
-  });
-};
-function OverloadYield(value, kind) { this.v = value; this.k = kind; }
-function AsyncGenerator(gen, captured) {
-  const queue = [];
-  const settle = (failed, outcome) => {
-    const request = queue.shift();
-    if (failed) request.reject(outcome); else request.resolve(outcome);
-    if (queue.length > 0) start(queue[0]);
-  };
-  const resume = (key, arg, passthrough) => {
-    let result;
-    try { result = withOrigin(captured, () => gen[key](arg)); } catch (error) { settle(true, error); return; }
-    const value = result.value;
-    if (value instanceof OverloadYield) {
-      const delegated = value.k === 1;
-      const nextKey = delegated && key === "return" ? "return" : "next";
-      thenAssimilate(
-        value.v,
-        captured,
-        (inner) => resume(nextKey, inner, delegated ? inner : undefined),
-        (error) => resume("throw", error),
-      );
-    } else if (result === passthrough) {
-      settle(false, { value, done: false });
-    } else {
-      thenAssimilate(
-        value,
-        captured,
-        (resolved) => settle(false, { value: resolved, done: result.done }),
-        (error) => result.done ? settle(true, error) : resume("throw", error),
-      );
-    }
-  };
-  const start = ({ key, arg }) => {
-    if (key !== "return") { resume(key, arg); return; }
-    thenAssimilate(arg, captured, (value) => resume("return", value), (error) => resume("throw", error));
-  };
-  this._invoke = (key, arg) => new NativePromise((resolve, reject) => {
-    queue.push({ key, arg, resolve, reject });
-    if (queue.length === 1) start(queue[0]);
-  });
-}
-AsyncGenerator.prototype[Symbol.asyncIterator] = function () { return this; };
-for (const key of ["next", "throw", "return"]) {
-  AsyncGenerator.prototype[key] = function (arg) { return this._invoke(key, arg); };
-}
-const wrapAsyncGenerator = (body) => function (...args) {
-  return new AsyncGenerator(body.apply(this, args), origin);
-};
-const awaitAsyncGenerator = (value) => new OverloadYield(value, 0);
-const notAnIteratorResult = () => new TypeError("Iterator result is not an object");
-const asyncFromSyncIterator = (iterator) => {
-  const nextMethod = iterator.next;
-  const continueWith = (method, arg, closeOnRejection) => {
-    try {
-      const result = Reflect.apply(method, iterator, [arg]);
-      if (!isObjectLike(result)) throw notAnIteratorResult();
-      const done = Boolean(result.done);
-      return thenAssimilate(
-        result.value,
-        origin,
-        (value) => ({ value, done }),
-        (error) => {
-          if (closeOnRejection && !done) {
-            try { const close = iterator.return; if (close != null) Reflect.apply(close, iterator, []); } catch {}
-          }
-          throw error;
-        },
-      );
-    } catch (error) {
-      return nativeReject(error);
-    }
-  };
-  const wrapper = {
-    next: (arg) => continueWith(nextMethod, arg, true),
-    return: (arg) => {
-      const close = iterator.return;
-      return close == null ? nativeResolve({ value: arg, done: true }) : continueWith(close, arg, false);
-    },
-    throw: (arg) => {
-      const raise = iterator.throw;
-      if (raise != null) return continueWith(raise, arg, true);
-      try {
-        const close = iterator.return;
-        if (close != null && !isObjectLike(Reflect.apply(close, iterator, []))) throw notAnIteratorResult();
-      } catch (error) {
-        return nativeReject(error);
-      }
-      return nativeReject(new TypeError("The iterator does not provide a 'throw' method"));
-    },
-    [Symbol.asyncIterator]: () => wrapper,
-  };
-  return wrapper;
-};
-const asyncIterator = (iterable) => {
-  const asyncMethod = iterable[Symbol.asyncIterator];
-  if (asyncMethod != null) return Reflect.apply(asyncMethod, iterable, []);
-  const syncMethod = iterable[Symbol.iterator];
-  if (syncMethod != null) return asyncFromSyncIterator(Reflect.apply(syncMethod, iterable, []));
-  throw new TypeError("Object is not async iterable");
-};
-const asyncGeneratorDelegate = (inner) => {
-  let waiting = false;
-  const pump = (key, value) => {
-    waiting = true;
-    let next;
-    try { next = Reflect.apply(inner[key], inner, [value]); } catch (error) { next = nativeReject(error); }
-    return { done: false, value: new OverloadYield(next, 1) };
-  };
-  const delegate = {
-    [Symbol.iterator]: () => delegate,
-    next: (value) => {
-      if (!waiting) return pump("next", value);
-      waiting = false;
-      return value;
-    },
-    throw: (value) => {
-      if (waiting) {
-        waiting = false;
-        throw value;
-      }
-      let raise;
-      try { raise = inner.throw; } catch (error) {
-        waiting = true;
-        return { done: false, value: new OverloadYield(nativeReject(error), 1) };
-      }
-      if (raise != null) {
-        waiting = true;
-        let next;
-        try { next = Reflect.apply(raise, inner, [value]); } catch (error) { next = nativeReject(error); }
-        return { done: false, value: new OverloadYield(next, 1) };
-      }
-      waiting = true;
-      let closing;
-      try {
-        const close = inner.return;
-        if (close == null) {
-          closing = nativeReject(new TypeError("The iterator does not provide a 'throw' method"));
-        } else {
-          closing = thenAssimilate(Reflect.apply(close, inner, []), origin, (res) => {
-            if (!isObjectLike(res)) throw notAnIteratorResult();
-            throw new TypeError("The iterator does not provide a 'throw' method");
-          });
-        }
-      } catch (error) {
-        closing = nativeReject(error);
-      }
-      return { done: false, value: new OverloadYield(closing, 1) };
-    },
-    return: (value) => {
-      if (waiting) {
-        waiting = false;
-        return value;
-      }
-      let close;
-      try { close = inner.return; } catch (error) {
-        waiting = true;
-        return { done: false, value: new OverloadYield(nativeReject(error), 1) };
-      }
-      if (close == null) return { done: true, value };
-      waiting = true;
-      let next;
-      try { next = Reflect.apply(close, inner, [value]); } catch (error) { next = nativeReject(error); }
-      return { done: false, value: new OverloadYield(next, 1) };
-    },
-  };
-  return delegate;
-};
-Object.defineProperty(G, "babelHelpers", {
-  value: Object.freeze({
-    asyncToGenerator,
-    wrapAsyncGenerator,
-    awaitAsyncGenerator,
-    asyncIterator,
-    asyncGeneratorDelegate,
-  }),
-  writable: false,
-  configurable: false,
-  enumerable: false,
-});
 const flat = (value) => String(value).trim().replace(/\s+/g, "_");
 const tokenish = /^[a-z][a-z0-9-]*(\/[0-9]+)?$/;
 const formatValue = (kind, value) => {
@@ -686,134 +435,44 @@ const jsx = (type, props, key) => {
   if (key != null) node.key(key);
   return node;
 };
-const isTextCarrier = (value) => typeof value === "string" || (value !== null && typeof value === "object");
-const oldestOrigin = (origins) => {
-  let oldest = null;
-  for (const seq of origins) {
-    if (oldest === null || (seq > 0 && (oldest === 0 || seq < oldest))) oldest = seq;
-  }
-  return oldest;
-};
-const markChanged = (view) => {
-  view.originSeq = origin.seq;
-  view.changedOrigins.add(origin.seq);
-  dirty.add(view.id);
-};
 const makeCx = (view) => ({
   get viewId() { return view.id; },
   get props() { return view.props; },
-  notify() {
-    if (origin.path !== null) view.notifiedByPath.set(origin.path, origin.seq);
-    markChanged(view);
-  },
+  notify() { dirty.add(view.id); },
   useState(initial) {
     const index = view.hook++;
-    if (index >= view.hooks.length) {
-      view.hooks.push(typeof initial === "function" ? initial() : initial);
-      view.hookOrigins.push(0);
-    }
+    if (index >= view.hooks.length) view.hooks.push(typeof initial === "function" ? initial() : initial);
     const set = (next) => {
       const value = typeof next === "function" ? next(view.hooks[index]) : next;
-      if (Object.is(value, view.hooks[index]) && origin.seq === view.hookOrigins[index]) return;
+      if (Object.is(value, view.hooks[index]) && !view.pendingAnswer) return;
       view.hooks[index] = value;
-      view.hookOrigins[index] = origin.seq;
-      view.changedHooks.add(index);
-      if (origin.path !== null && isTextCarrier(value)) {
-        let bound = view.pathHooks.get(origin.path);
-        if (!bound) { bound = new Set(); view.pathHooks.set(origin.path, bound); }
-        bound.add(index);
-      }
-      markChanged(view);
+      dirty.add(view.id);
     };
     return [view.hooks[index], set];
   },
   useRef(initial) {
     const index = view.hook++;
-    if (index >= view.hooks.length) {
-      view.hooks.push({ current: initial });
-      view.hookOrigins.push(0);
-    }
+    if (index >= view.hooks.length) view.hooks.push({ current: initial });
     return view.hooks[index];
   },
 });
-const MAX_CONTAINS_VISITS = 64;
-const MAX_CONTAINS_DEPTH = 6;
-const mayContainValue = (root, target) => {
-  if (Object.is(root, target)) return true;
-  const seen = new Set();
-  const stack = [[root, 0]];
-  let truncated = false;
-  while (stack.length > 0 && seen.size < MAX_CONTAINS_VISITS) {
-    const [item, depth] = stack.pop();
-    if (!item || typeof item !== "object" || seen.has(item)) continue;
-    seen.add(item);
-    try {
-      for (const key of Object.keys(item)) {
-        const desc = Object.getOwnPropertyDescriptor(item, key);
-        if (!desc || !("value" in desc)) continue;
-        const child = desc.value;
-        if (Object.is(child, target)) return true;
-        if (child && typeof child === "object") {
-          if (depth < MAX_CONTAINS_DEPTH) stack.push([child, depth + 1]);
-          else truncated = true;
-        }
-      }
-    } catch {
-      truncated = true;
-    }
-  }
-  return truncated || stack.length > 0;
-};
-const resolveValueOrigin = (view, path, value) => {
-  const bound = [...(view.pathHooks.get(path) ?? [])].filter((index) => view.changedHooks.has(index));
-  if (bound.length > 0) {
-    const matching = bound.filter((index) => mayContainValue(view.hooks[index], value));
-    const writers = matching.length > 0 ? matching : bound;
-    return oldestOrigin(writers.map((index) => view.hookOrigins[index]));
-  }
-  const notified = view.notifiedByPath.get(path);
-  if (notified !== undefined) return notified;
-  const previous = view.widgetOrigins.get(path);
-  if (previous && previous.value === value) return previous.origin;
-  if (view.changedHooks.size > 0) return oldestOrigin([...view.changedHooks].map((index) => view.hookOrigins[index]));
-  return oldestOrigin(view.changedOrigins) ?? 0;
-};
 const flatten = (root, view) => {
   const out = [];
-  const vo = [];
-  const nextWidgetOrigins = new Map();
-  const widgetPaths = new Set();
-  const stack = [[root, "0"]];
+  const stack = [root];
   while (stack.length) {
     if (out.length >= MAX_NODES) throw new RangeError("ardia/ui: the view has more than " + MAX_NODES + " nodes");
-    const [node, path] = stack.pop();
+    const node = stack.pop();
     if (!(node instanceof El)) { out.push([1, null, String(node), null, 0, null, null]); continue; }
     let handlers = null;
     if (node.$h) {
       handlers = {};
-      for (const name of Object.keys(node.$h)) { handlers[name] = view.handlers.length; view.handlers.push([node.$h[name], path]); }
+      for (const name of Object.keys(node.$h)) { handlers[name] = view.handlers.length; view.handlers.push(node.$h[name]); }
     }
     const children = node.$c;
-    const nodeIndex = out.length;
-    if (node.$k === "widget") widgetPaths.add(path);
-    if (node.$k === "widget" && node.$p && typeof node.$p.value === "string") {
-      const valueOrigin = resolveValueOrigin(view, path, node.$p.value);
-      nextWidgetOrigins.set(path, { value: node.$p.value, origin: valueOrigin });
-      if (valueOrigin > 0) vo.push([nodeIndex, valueOrigin]);
-    }
     out.push([KIND[node.$k] ?? 0, node.$s || null, node.$x, handlers, children.length, node.$p, node.$kv]);
-    for (let index = children.length - 1; index >= 0; index--) {
-      const child = children[index];
-      const seg = child instanceof El && child.$kv != null ? "k:" + child.$kv.length + ":" + child.$kv : "i:" + index;
-      stack.push([child, path + "/" + seg]);
-    }
+    for (let index = children.length - 1; index >= 0; index--) stack.push(children[index]);
   }
-  view.widgetOrigins = nextWidgetOrigins;
-  for (const path of view.pathHooks.keys()) if (!widgetPaths.has(path)) view.pathHooks.delete(path);
-  view.changedHooks.clear();
-  view.changedOrigins.clear();
-  view.notifiedByPath.clear();
-  return jsonStringify({ g: view.gen, o: view.originSeq, vo, n: out });
+  return jsonStringify({ g: view.gen, n: out });
 };
 const releaseView = (view) => {
   for (const off of [...view.subs]) off();
@@ -843,7 +502,7 @@ const ui = Object.freeze({
     if (typeof target !== "function") throw new TypeError("ardia/ui: " + spec + " has no view export named " + exportName);
     const props = jsonParse(propsJson);
     const gen = Number.isFinite(generationBase) && generationBase > 0 ? generationBase : 0;
-    const view = { id, hooks: [], hookOrigins: [], changedHooks: new Set(), pathHooks: new Map(), changedOrigins: new Set(), notifiedByPath: new Map(), widgetOrigins: new Map(), hook: 0, handlers: [], gen, originSeq: 0, props, cx: null, render: null, hasAsyncError: false, asyncError: null, subs: new Set() };
+    const view = { id, hooks: [], hook: 0, handlers: [], gen, props, cx: null, render: null, hasAsyncError: false, asyncError: null, pendingAnswer: false, subs: new Set() };
     view.cx = makeCx(view);
     views.set(id, view);
     if (target.prototype && typeof target.prototype.render === "function") {
@@ -870,6 +529,7 @@ const ui = Object.freeze({
     if (view.hasAsyncError) { const error = view.asyncError; view.hasAsyncError = false; view.asyncError = null; throw error; }
     view.handlers = [];
     view.hook = 0;
+    view.pendingAnswer = false;
     view.gen++;
     const previous = current;
     current = view;
@@ -881,40 +541,27 @@ const ui = Object.freeze({
       current = previous;
     }
   },
-  dispatch(id, gen, handler, payloadJson, seq) {
+  dispatch(id, gen, handler, payloadJson) {
     const view = views.get(id);
     if (!view || view.gen !== gen) return false;
-    const entry = view.handlers[handler];
-    if (!entry) return false;
-    const [callback, path] = entry;
+    const callback = view.handlers[handler];
+    if (!callback) return false;
     const previous = current;
     current = view;
+    view.pendingAnswer = true;
+    let result;
     try {
-      withOrigin(seq > 0 ? { seq, path } : NO_ORIGIN, () => {
-        const result = callback(jsonParse(payloadJson), view.cx);
-        if (isObjectLike(result)) {
-          const onError = (error) => {
-            view.hasAsyncError = true;
-            view.asyncError = error === undefined ? new Error("async handler rejected") : error;
-            dirty.add(view.id);
-          };
-          let native = false;
-          try { native = isNativePromise(result); } catch (error) { onError(error); return; }
-          if (native) {
-            try {
-              const then = result.then;
-              if (typeof then === "function") Reflect.apply(then, result, [() => {}, onError]);
-              else nativeThen.call(result, () => {}, onError);
-            } catch (error) {
-              onError(error);
-            }
-            return;
-          }
-          thenAssimilate(result, origin, () => {}, onError);
-        }
-      });
+      result = callback(jsonParse(payloadJson), view.cx);
     } finally {
       current = previous;
+    }
+    if (isObjectLike(result)) {
+      const onError = (error) => {
+        view.hasAsyncError = true;
+        view.asyncError = error === undefined ? new Error("async handler rejected") : error;
+        dirty.add(view.id);
+      };
+      try { promiseThen.call(promiseResolve(result), undefined, onError); } catch (error) { onError(error); }
     }
     return true;
   },
@@ -931,7 +578,7 @@ const host = Object.freeze({
   },
   callAsync(module, name, args) {
     const id = nextCall++;
-    return new NativePromise((resolve, reject) => {
+    return new PromiseCtor((resolve, reject) => {
       pending.set(id, [resolve, reject]);
       N.callAsync(id, module, name, jsonStringify(args));
     });
@@ -941,20 +588,6 @@ const host = Object.freeze({
     if (!entry) return;
     pending.delete(id);
     if (ok) entry[0](jsonParse(payload)); else entry[1](new Error(payload));
-  },
-  promiseInit(promise) {
-    if (origin !== NO_ORIGIN && isObjectLike(promise)) promiseOrigins.set(promise, origin);
-  },
-  promiseBefore(promise) {
-    promiseStack.push(origin);
-    origin = (isObjectLike(promise) && promiseOrigins.get(promise)) || NO_ORIGIN;
-  },
-  promiseAfter() {
-    origin = promiseStack.pop() ?? NO_ORIGIN;
-  },
-  endTurn() {
-    promiseStack.length = 0;
-    origin = NO_ORIGIN;
   },
   event(module, name) {
     const key = module + "\u0000" + name;

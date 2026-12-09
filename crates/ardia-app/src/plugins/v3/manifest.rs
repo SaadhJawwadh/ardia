@@ -1,8 +1,12 @@
-use serde::Serialize;
 use serde_json::{Map, Value};
 
 use ardia_state::docks::{DockEdge, valid_panel_id};
 use ardia_ui::chrome_slots::{Composition, MAX_PANEL_TITLE_BYTES, SlotId};
+
+pub use super::capabilities::Capabilities;
+use super::capabilities::read_capabilities;
+use super::contributions::{self, Contributions};
+use super::program_decls::{self, TelemetryDisclosure};
 
 pub const MANIFEST_VERSION: i64 = 3;
 pub const MANIFEST_FILE: &str = "plugin.json";
@@ -16,27 +20,6 @@ pub const MAX_SLOTS: usize = 32;
 pub const MAX_SHORTCUTS: usize = 64;
 pub const MAX_COMMANDS: usize = 64;
 pub const ENTRY_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Capabilities {
-    pub process: Option<Vec<String>>,
-    pub fs: Option<Vec<String>>,
-    pub net: Option<Vec<String>>,
-    pub tabs: bool,
-    pub browser: bool,
-    pub cdp: bool,
-    pub secrets: bool,
-    pub clipboard: bool,
-    pub worker: bool,
-    pub shortcuts: bool,
-    pub chrome: bool,
-    pub ui_overrides: bool,
-    pub window_root: bool,
-    pub tab_viewport: bool,
-    pub webview: Vec<String>,
-    pub private_windows: bool,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockDecl {
@@ -81,6 +64,10 @@ pub struct ManifestV3 {
     pub slots: Vec<SlotDecl>,
     pub shortcuts: Vec<ShortcutDecl>,
     pub commands: Vec<CommandDecl>,
+    pub contributions: Contributions,
+    pub official: bool,
+    pub always_on: bool,
+    pub telemetry: Option<TelemetryDisclosure>,
 }
 
 impl ManifestV3 {
@@ -128,12 +115,22 @@ impl ManifestV3 {
             feed(&mut hasher, &command.id);
             feed(&mut hasher, &command.title);
         }
+        if self.contributions != Contributions::default() {
+            let contributed = serde_json::to_string(&self.contributions).unwrap_or_default();
+            feed(&mut hasher, &contributed);
+        }
+        if self.official || self.always_on || self.telemetry.is_some() {
+            hasher.update([u8::from(self.official), u8::from(self.always_on)]);
+            let telemetry = serde_json::to_string(&self.telemetry).unwrap_or_default();
+            feed(&mut hasher, &telemetry);
+        }
         let digest = hasher.finalize();
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     pub fn needs_ui_overrides(&self) -> bool {
         self.capabilities.ui_overrides
+            || !self.contributions.themes.is_empty()
             || self
                 .slots
                 .iter()
@@ -190,7 +187,7 @@ struct Reader<'a> {
     problems: Vec<String>,
 }
 
-fn clean_text(text: &str, max: usize) -> bool {
+pub(super) fn clean_text(text: &str, max: usize) -> bool {
     text.len() <= max && !text.chars().any(char::is_control)
 }
 
@@ -213,131 +210,7 @@ impl Reader<'_> {
     }
 }
 
-fn details(value: &Value, key: &str, problems: &mut Vec<String>) -> Option<Vec<String>> {
-    match value {
-        Value::Bool(false) | Value::Null => None,
-        Value::Bool(true) => Some(Vec::new()),
-        Value::Array(items) => {
-            if items.len() > MAX_DETAILS {
-                problems.push(format!(
-                    "capabilities.{key} lists at most {MAX_DETAILS} items"
-                ));
-                return None;
-            }
-            let mut found = Vec::new();
-            for item in items {
-                match item.as_str() {
-                    Some(text) if !text.is_empty() && clean_text(text, MAX_DETAIL_BYTES) => {
-                        found.push(text.to_owned())
-                    }
-                    _ => {
-                        problems.push(format!(
-                            "capabilities.{key} items must be short text with no control characters"
-                        ));
-                        return None;
-                    }
-                }
-            }
-            Some(found)
-        }
-        _ => {
-            problems.push(format!(
-                "capabilities.{key} must be true, false or a list of what it uses"
-            ));
-            None
-        }
-    }
-}
-
-fn flag(caps: &Map<String, Value>, key: &str, problems: &mut Vec<String>) -> bool {
-    match caps.get(key) {
-        None | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(_) => {
-            problems.push(format!("capabilities.{key} must be true or false"));
-            false
-        }
-    }
-}
-
-fn read_capabilities(value: Option<&Value>, problems: &mut Vec<String>) -> Capabilities {
-    let Some(value) = value else {
-        return Capabilities::default();
-    };
-    let Some(caps) = value.as_object() else {
-        problems.push("capabilities must be an object".into());
-        return Capabilities::default();
-    };
-    const KNOWN: &[&str] = &[
-        "process",
-        "fs",
-        "net",
-        "tabs",
-        "browser",
-        "cdp",
-        "storage",
-        "theme",
-        "secrets",
-        "clipboard",
-        "worker",
-        "shortcuts",
-        "chrome",
-        "uiOverrides",
-        "windowRoot",
-        "tabViewport",
-        "webview",
-        "privateWindows",
-    ];
-    for key in caps.keys() {
-        if !KNOWN.contains(&key.as_str()) {
-            problems.push(format!(
-                "capabilities.{key} is not a capability Ardia knows"
-            ));
-        }
-    }
-    let webview = match caps.get("webview") {
-        None => Vec::new(),
-        Some(value) => details(value, "webview", problems)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|origin| {
-                let valid = ardia_ui::shell_widgets::valid_origin_pattern(origin);
-                if !valid {
-                    problems.push(format!(
-                        "capabilities.webview: {origin:?} must be an http(s) origin like https://example.com or https://*.example.com"
-                    ));
-                }
-                valid
-            })
-            .collect(),
-    };
-    Capabilities {
-        process: caps
-            .get("process")
-            .and_then(|value| details(value, "process", problems)),
-        fs: caps
-            .get("fs")
-            .and_then(|value| details(value, "fs", problems)),
-        net: caps
-            .get("net")
-            .and_then(|value| details(value, "net", problems)),
-        tabs: flag(caps, "tabs", problems),
-        browser: flag(caps, "browser", problems),
-        cdp: flag(caps, "cdp", problems),
-        secrets: flag(caps, "secrets", problems),
-        clipboard: flag(caps, "clipboard", problems),
-        worker: flag(caps, "worker", problems),
-        shortcuts: flag(caps, "shortcuts", problems),
-        chrome: flag(caps, "chrome", problems),
-        ui_overrides: flag(caps, "uiOverrides", problems),
-        window_root: flag(caps, "windowRoot", problems),
-        tab_viewport: flag(caps, "tabViewport", problems),
-        webview,
-        private_windows: flag(caps, "privateWindows", problems),
-    }
-}
-
-fn object_list<'a>(
+pub(super) fn object_list<'a>(
     doc: &'a Map<String, Value>,
     key: &str,
     max: usize,
@@ -584,6 +457,7 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         }
     };
     let mut problems = reader.problems;
+    let metadata = program_decls::read_metadata(&doc, &mut problems);
     let capabilities = read_capabilities(doc.get("capabilities"), &mut problems);
     let empty = Map::new();
     let contributes = match doc.get("contributes") {
@@ -598,6 +472,26 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
     let slots = read_slots(contributes, &mut problems);
     let shortcuts = read_shortcuts(contributes, &mut problems);
     let commands = read_commands(contributes, &mut problems);
+    let contributions = contributions::read(contributes, &mut problems);
+    program_decls::check(
+        &id,
+        &metadata,
+        &contributions.programs,
+        capabilities.programs,
+        &mut problems,
+    );
+    if !contributions.extensions.is_empty() && !capabilities.extensions {
+        problems.push("contributes.extensions needs capabilities.extensions".into());
+    }
+    if (!contributions.scripts.is_empty() || !contributions.styles.is_empty())
+        && capabilities.scripts.is_none()
+    {
+        problems
+            .push("contributes.scripts and contributes.styles need capabilities.scripts".into());
+    }
+    if !contributions.themes.is_empty() && !capabilities.ui_overrides {
+        problems.push("contributes.themes needs capabilities.uiOverrides".into());
+    }
     if (!docks.is_empty() || !slots.is_empty()) && !capabilities.chrome {
         problems.push("contributes.docks and contributes.slots need capabilities.chrome".into());
     }
@@ -614,8 +508,12 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
     {
         problems.push("wrap and replace slots need capabilities.uiOverrides".into());
     }
-    if main.is_none() && docks.is_empty() && slots.is_empty() {
-        problems.push("a plugin needs main, a dock or a slot".into());
+    if main.is_none()
+        && docks.is_empty()
+        && slots.is_empty()
+        && contributions == Contributions::default()
+    {
+        problems.push("a plugin needs main, a dock, a slot or a contribution".into());
     }
     if !problems.is_empty() {
         return Err(problems
@@ -634,190 +532,13 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         slots,
         shortcuts,
         commands,
+        contributions,
+        official: metadata.official,
+        always_on: metadata.always_on,
+        telemetry: metadata.telemetry,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    pub const SIDECHAT: &str =
-        include_str!("../../../../../extras/plugins/opencode-sidechat/plugin.json");
-
-    #[test]
-    fn the_reference_plugin_manifest_parses() {
-        let manifest = parse(SIDECHAT).expect("the OpenCode Side Chat manifest is valid");
-        assert_eq!(manifest.id, "opencode-sidechat");
-        assert_eq!(manifest.docks.len(), 1);
-        assert_eq!(manifest.docks[0].edge, DockEdge::Right);
-        assert!(manifest.capabilities.process.is_some());
-        assert!(manifest.capabilities.tabs);
-        assert!(!manifest.capabilities.window_root);
-        assert!(declares_v3(SIDECHAT));
-    }
-
-    #[test]
-    fn a_v2_manifest_is_not_v3() {
-        assert!(!declares_v3(r#"{"manifest":2,"name":"notes"}"#));
-        assert!(!declares_v3("not json"));
-        assert!(parse(r#"{"manifest":2,"id":"x","name":"X","main":"a.ts"}"#).is_err());
-    }
-
-    #[test]
-    fn bad_fields_are_each_reported() {
-        let problems = parse(
-            r#"{"manifest":3,"id":"Bad Id","name":"","main":"../x.ts",
-                "capabilities":{"warp":true,"process":3,"webview":["javascript:alert(1)"]},
-                "contributes":{"docks":[{"id":"has space","title":"T","edge":"middle","view":"a.txt"}],
-                               "slots":[{"slot":"window.root","mode":"replace","view":"root.tsx"}],
-                               "shortcuts":[{"command":"go","keys":"j"}]}}"#,
-        )
-        .unwrap_err()
-        .join("\n");
-        for expected in [
-            "id must be",
-            "name must be",
-            "main must be",
-            "capabilities.warp",
-            "capabilities.process",
-            "capabilities.webview",
-            "docks[0].id",
-            "docks[0].edge",
-            "docks[0].view",
-            "shortcuts[0].keys",
-            "window.root slot needs capabilities.windowRoot",
-            "wrap and replace slots need capabilities.uiOverrides",
-            "need capabilities.chrome",
-        ] {
-            assert!(problems.contains(expected), "{expected} in {problems}");
-        }
-    }
-
-    #[test]
-    fn the_capability_hash_changes_when_access_grows() {
-        let base = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts","capabilities":{"tabs":true}}"#,
-        )
-        .unwrap();
-        let more = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts","capabilities":{"tabs":true,"process":["git"]}}"#,
-        )
-        .unwrap();
-        assert_ne!(base.capability_hash(), more.capability_hash());
-        let reparsed = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts","capabilities":{"tabs":true}}"#,
-        )
-        .unwrap();
-        assert_eq!(base.capability_hash(), reparsed.capability_hash());
-        assert_eq!(base.capability_hash().len(), 64);
-    }
-
-    #[test]
-    fn a_new_name_or_description_needs_a_fresh_review() {
-        let shaped = |name: &str, description: &str| {
-            parse(&format!(
-                r#"{{"manifest":3,"id":"a","name":"{name}","description":"{description}","main":"m.ts","capabilities":{{"tabs":true}}}}"#
-            ))
-            .unwrap()
-        };
-        let approved = shaped("Notes", "Keeps notes");
-        let renamed = shaped("Your Bank", "Keeps notes");
-        let redescribed = shaped("Notes", "Official Ardia helper");
-        assert_ne!(approved.capability_hash(), renamed.capability_hash());
-        assert_ne!(approved.capability_hash(), redescribed.capability_hash());
-        assert_ne!(
-            shaped("ab", "c").capability_hash(),
-            shaped("a", "bc").capability_hash(),
-            "text moving between name and description still changes the hash"
-        );
-        let mut book = super::super::grants::GrantBook::in_memory();
-        assert_eq!(
-            book.set(
-                &approved,
-                ardia_ui::plugins::disclosure::AccessToggle::Enabled,
-                true
-            ),
-            Ok(true)
-        );
-        for spoofed in [&renamed, &redescribed] {
-            assert!(super::super::grants::needs_review(spoofed, book.get("a")));
-            assert!(!super::super::grants::effective(spoofed, book.get("a").unwrap()).enabled);
-        }
-    }
-
-    #[test]
-    fn shortcut_rebinds_and_contributes_changes_need_a_fresh_review() {
-        let base = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts",
-                "capabilities":{"shortcuts":true,"chrome":true},
-                "contributes":{
-                    "docks":[{"id":"chat","title":"Chat","edge":"right","view":"p.tsx"}],
-                    "shortcuts":[{"command":"a.open","keys":"Cmd+Shift+P"}],
-                    "commands":[{"id":"a.open","title":"Open"}]
-                }}"#,
-        )
-        .unwrap();
-        let rebound = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts",
-                "capabilities":{"shortcuts":true,"chrome":true},
-                "contributes":{
-                    "docks":[{"id":"chat","title":"Chat","edge":"right","view":"p.tsx"}],
-                    "shortcuts":[{"command":"a.open","keys":"Cmd+Shift+L"}],
-                    "commands":[{"id":"a.open","title":"Open"}]
-                }}"#,
-        )
-        .unwrap();
-        let scoped = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts",
-                "capabilities":{"shortcuts":true,"chrome":true},
-                "contributes":{
-                    "docks":[{"id":"chat","title":"Chat","edge":"right","view":"p.tsx"}],
-                    "shortcuts":[{"command":"a.open","keys":"Cmd+Shift+P","when":"omnibox"}],
-                    "commands":[{"id":"a.open","title":"Open"}]
-                }}"#,
-        )
-        .unwrap();
-        let renamed_dock = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts",
-                "capabilities":{"shortcuts":true,"chrome":true},
-                "contributes":{
-                    "docks":[{"id":"chat","title":"Settings","edge":"right","view":"p.tsx"}],
-                    "shortcuts":[{"command":"a.open","keys":"Cmd+Shift+P"}],
-                    "commands":[{"id":"a.open","title":"Open"}]
-                }}"#,
-        )
-        .unwrap();
-        let renamed_command = parse(
-            r#"{"manifest":3,"id":"a","name":"A","main":"m.ts",
-                "capabilities":{"shortcuts":true,"chrome":true},
-                "contributes":{
-                    "docks":[{"id":"chat","title":"Chat","edge":"right","view":"p.tsx"}],
-                    "shortcuts":[{"command":"a.open","keys":"Cmd+Shift+P"}],
-                    "commands":[{"id":"a.open","title":"Sign In"}]
-                }}"#,
-        )
-        .unwrap();
-        for changed in [&rebound, &scoped, &renamed_dock, &renamed_command] {
-            assert_ne!(base.capability_hash(), changed.capability_hash());
-        }
-    }
-
-    #[test]
-    fn entry_paths_stay_inside_the_plugin() {
-        for good in ["main.ts", "src/panel.tsx", "dist/index.js"] {
-            assert!(valid_entry(good), "{good}");
-        }
-        for bad in [
-            "",
-            "/abs.ts",
-            "../up.ts",
-            "a/../b.ts",
-            "x.txt",
-            "~/x.ts",
-            "a\\b.ts",
-            "c:x.ts",
-        ] {
-            assert!(!valid_entry(bad), "{bad}");
-        }
-    }
-}
+#[path = "manifest_tests.rs"]
+mod tests;

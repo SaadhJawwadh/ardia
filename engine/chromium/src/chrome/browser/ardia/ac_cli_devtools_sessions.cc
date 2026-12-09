@@ -3,6 +3,7 @@
 #include "chrome/browser/ardia/ac_cli_devtools_sessions.h"
 
 #include <array>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <string>
@@ -169,19 +170,36 @@ class CliSession : public content::WebContentsObserver {
     if (method == "Page.captureScreenshot" && CliAnyFrameRefused(contents)) {
       return out.Error("a frame in this tab can't be captured");
     }
-    if (method == "Page.captureScreenshot" && child.empty() && contents &&
-        !TabDrawsOnScreen(contents)) {
-      if (std::optional<ScreenshotOptions> options =
-              ScreenshotOptionsFromCdp(params)) {
-        options->owner = owner_;
-        options->max_encoded_bytes =
-            full_ ? kMaxSocketScreenshotBytes : options->max_encoded_bytes;
-        CaptureTabScreenshot(
-            contents, std::move(*options),
-            base::BindOnce(&CliSession::Captured, weak_factory_.GetWeakPtr(),
-                           method, std::move(params), child, timeout,
-                           std::move(out)));
-        return;
+    if (method == "Page.captureScreenshot" && child.empty() && contents) {
+      const bool custom_screenshot =
+          params.Find("ref") || params.Find("marks") ||
+          params.Find("ifHashMatches");
+      const bool malformed_screenshot =
+          (params.Find("clip") && !params.FindDict("clip")) ||
+          (params.Find("ref") && !params.FindString("ref")) ||
+          (params.Find("marks") && !params.FindBool("marks")) ||
+          (params.Find("ifHashMatches") && !params.FindString("ifHashMatches"));
+      if (malformed_screenshot) {
+        return out.Error("invalid screenshot parameters");
+      }
+      if (!TabDrawsOnScreen(contents) || custom_screenshot) {
+        if (std::optional<ScreenshotOptions> options =
+                ScreenshotOptionsFromCdp(params)) {
+          options->owner = owner_;
+          options->allow_file_pages = allow_file_pages_;
+          options->timeout = timeout;
+          options->max_encoded_bytes =
+              full_ ? kMaxSocketScreenshotBytes : options->max_encoded_bytes;
+          CaptureTabScreenshot(
+              contents, std::move(*options),
+              base::BindOnce(&CliSession::Captured, weak_factory_.GetWeakPtr(),
+                             method, std::move(params), child, timeout,
+                             custom_screenshot, std::move(out)));
+          return;
+        }
+        if (custom_screenshot) {
+          return out.Error("invalid screenshot parameters");
+        }
       }
     }
     Forward(method, std::move(params), child, timeout, std::move(out));
@@ -306,6 +324,7 @@ class CliSession : public content::WebContentsObserver {
                 base::DictValue params,
                 std::string child,
                 std::optional<base::TimeDelta> timeout,
+                bool custom_screenshot,
                 Reply out,
                 base::expected<base::DictValue, std::string> shot) {
     if (RefusedTarget(out)) {
@@ -317,16 +336,27 @@ class CliSession : public content::WebContentsObserver {
     if (!shot.has_value() && shot.error() == kScreenshotTooBig) {
       return RefuseTooLarge(std::move(out), shot.error());
     }
-    if (!shot.has_value() && ScreenshotFailureIsFinal(shot.error())) {
+    if (!shot.has_value() &&
+        (custom_screenshot || ScreenshotFailureIsFinal(shot.error()))) {
       return out.Error(shot.error());
     }
     if (shot.has_value()) {
+      const bool unchanged = shot->FindBool("unchanged").value_or(false);
       std::string* data = shot->FindString("data");
-      if (data) {
-        out.Send(base::DictValue()
-                     .Set("result", base::DictValue().Set("data",
-                                                          std::move(*data)))
-                     .Set("offscreen", true));
+      if (data || unchanged) {
+        base::DictValue result;
+        if (data) result.Set("data", std::move(*data));
+        if (unchanged) {
+          result.Set("unchanged", true);
+          if (auto w = shot->FindInt("width")) result.Set("width", *w);
+          if (auto h = shot->FindInt("height")) result.Set("height", *h);
+        }
+        if (std::string* hash = shot->FindString("bitmapHash")) {
+          result.Set("bitmapHash", *hash);
+          result.Set("hash", *hash);
+        }
+        if (auto* boxes = shot->FindList("boxes")) result.Set("boxes", std::move(*boxes));
+        out.Send(base::DictValue().Set("result", std::move(result)).Set("offscreen", true));
         return;
       }
     }
@@ -542,11 +572,16 @@ AC_ARGS_CALL(ac_cli_devtools_send) {
     return out.Error("bad sessionId");
   }
   std::optional<base::TimeDelta> timeout = ardia::kCdpStepDeadline;
-  if (std::optional<int> ms = call.args().FindInt("timeoutMs")) {
-    if (*ms < 1 || *ms > ardia::kMaxTimeoutMs) {
+  if (const base::Value* raw_ms = call.args().Find("timeoutMs")) {
+    if (!(raw_ms->is_int() || raw_ms->is_double())) {
       return out.Error("timeoutMs must be 1 to 120000");
     }
-    timeout = base::Milliseconds(*ms);
+    const double number = raw_ms->GetDouble();
+    if (!std::isfinite(number) || std::trunc(number) != number || number < 1 ||
+        number > ardia::kMaxTimeoutMs) {
+      return out.Error("timeoutMs must be 1 to 120000");
+    }
+    timeout = base::Milliseconds(static_cast<int>(number));
   }
   session->Send(method, params ? params->GetDict().Clone() : base::DictValue(),
                 child, timeout, std::move(out));
@@ -555,9 +590,7 @@ AC_ARGS_CALL(ac_cli_devtools_send) {
 AC_ARGS_CALL(ac_cli_devtools_close) {
   ardia::Reply out = call.TakeReply();
   const std::string owner = call.String("owner");
-  if (!ardia::ValidCliOwner(owner)) {
-    return out.Error("bad owner");
-  }
+  if (!ardia::ValidCliOwner(owner)) return out.Error("bad owner");
   std::string error;
   if (!ardia::SessionFor(call.args(), owner, &error)) {
     return out.Send(base::DictValue().Set("closed", false));

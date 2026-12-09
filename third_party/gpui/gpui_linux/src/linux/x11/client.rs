@@ -48,11 +48,12 @@ use super::{
     pressed_button_from_mask, xcb_flush,
 };
 
+use crate::fast::click_count::ClickCount;
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
+    keystroke_from_xkb, keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb,
+    new_xkb_context, open_uri_internal,
+    platform::SCROLL_LINES,
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
@@ -189,10 +190,8 @@ pub struct X11ClientState {
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
-    pub(crate) last_click: Instant,
-    pub(crate) last_mouse_button: Option<MouseButton>,
-    pub(crate) last_location: Point<Pixels>,
-    pub(crate) current_count: usize,
+    pub(crate) clicks: ClickCount,
+    pub(crate) fast_unseen_presses: crate::fast::x11_unseen_presses::UnseenPresses,
     pub(crate) pinch_scale: f32,
 
     pub(crate) gpu_context: GpuContext,
@@ -202,6 +201,7 @@ pub struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
+    render_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     pub(crate) x_root_index: usize,
@@ -210,6 +210,8 @@ pub struct X11ClientState {
     pub(crate) windows: HashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    last_active_window: Option<xproto::Window>,
+    floating_windows: HashSet<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -245,6 +247,22 @@ pub struct X11ClientState {
 #[derive(Clone)]
 pub struct X11ClientStatePtr(pub Weak<RefCell<X11ClientState>>);
 
+impl X11ClientState {
+    fn note_active(&mut self, window: xproto::Window) {
+        if !self.floating_windows.contains(&window) {
+            self.last_active_window = Some(window);
+        }
+    }
+
+    fn floating_parent(&self) -> Option<xproto::Window> {
+        crate::linux::toplevel_role::floating_parent(
+            self.keyboard_focused_window,
+            self.last_active_window,
+            |window| self.floating_windows.contains(window),
+        )
+    }
+}
+
 impl X11ClientStatePtr {
     pub fn get_client(&self) -> Option<X11Client> {
         self.0.upgrade().map(X11Client)
@@ -269,6 +287,10 @@ impl X11ClientStatePtr {
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
         }
+        if state.last_active_window == Some(x_window) {
+            state.last_active_window = None;
+        }
+        state.floating_windows.remove(&x_window);
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
         }
@@ -430,6 +452,7 @@ impl X11Connection {
             .context("Failed to get XCB atoms")?;
 
         let root = xcb_connection.setup().roots[0].root;
+        crate::fast::x11_unseen_presses::select(&xcb_connection, root).log_err();
         let compositor_present = check_compositor_present(&xcb_connection, root);
         let gtk_frame_extents_supported =
             check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
@@ -499,6 +522,15 @@ impl X11Connection {
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
 
         let xcb_connection = Rc::new(xcb_connection);
+        let render_connection = match XCBConnection::connect(Some(&display_name)) {
+            Ok((connection, _)) => Rc::new(connection),
+            Err(error) => {
+                log::warn!(
+                    "X11: no separate connection for rendering, so the renderer shares the event connection: {error}"
+                );
+                Rc::clone(&xcb_connection)
+            }
+        };
 
         let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
         let xim_handler = if ximc.is_some() {
@@ -522,10 +554,8 @@ impl X11Connection {
                 last_capslock_changed_event: Capslock::default(),
                 loop_handle: handle.clone(),
                 common,
-                last_click: Instant::now(),
-                last_mouse_button: None,
-                last_location: Point::new(px(0.0), px(0.0)),
-                current_count: 0,
+                clicks: ClickCount::new(Instant::now()),
+                fast_unseen_presses: Default::default(),
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
                 compositor_gpu,
@@ -533,6 +563,7 @@ impl X11Connection {
 
                 xkb_context,
                 xcb_connection,
+                render_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
                 x_root_index,
@@ -541,6 +572,8 @@ impl X11Connection {
                 windows: HashMap::default(),
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
+                last_active_window: None,
+                floating_windows: HashSet::default(),
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc,
@@ -907,6 +940,18 @@ impl X11Client {
         })
     }
 
+    pub(crate) fn floating_parent_for(
+        &self,
+        floating: xproto::Window,
+    ) -> Option<X11WindowStatePtr> {
+        let state = self.0.borrow();
+        state
+            .floating_parent()
+            .filter(|parent| *parent != floating)
+            .and_then(|parent| state.windows.get(&parent))
+            .map(|window_reference| window_reference.window.clone())
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
@@ -1118,12 +1163,14 @@ impl X11Client {
                 let Some(window) = self.get_window(event.event) else {
                     if let Some((window, id)) = self.native_view_owner(event.event) {
                         window.native_views.notify_focused(id);
+                        self.0.borrow_mut().note_active(window.x_window);
                     }
                     return Some(());
                 };
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
+                state.note_active(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
@@ -1301,9 +1348,11 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
             Event::XinputButtonPress(event) => {
-                let window = self
+                let target = self
                     .get_window(event.event)
-                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event));
+                note_xinput_press(&mut self.0.borrow_mut().clicks, target.is_some());
+                let window = target?;
                 if window.x_window == event.event {
                     window.note_origin_at_pointer_event(window_origin_at(&event));
                 }
@@ -1339,22 +1388,9 @@ impl X11Client {
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_elapsed = state.last_click.elapsed();
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(state.last_location, position)
-                        {
-                            state.current_count += 1;
-                        } else {
-                            state.current_count = 1;
-                        }
-
-                        state.last_click = Instant::now();
-                        state.last_mouse_button = Some(button);
-                        state.last_location = position;
-                        let current_count = state.current_count;
+                        let fields = &mut *state;
+                        fields.fast_unseen_presses.dispatching(&mut fields.clicks);
+                        let current_count = state.clicks.press(button, position, Instant::now());
 
                         drop(state);
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
@@ -1395,6 +1431,12 @@ impl X11Client {
                     }
                 }
             }
+            Event::XinputRawButtonPress(event) => {
+                self.0
+                    .borrow_mut()
+                    .fast_unseen_presses
+                    .raw_pressed(event.detail);
+            }
             Event::XinputButtonRelease(event) => {
                 let window = self
                     .get_window(event.event)
@@ -1419,7 +1461,7 @@ impl X11Client {
                 );
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_count = state.current_count;
+                        let click_count = state.clicks.current();
                         drop(state);
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,
@@ -1846,14 +1888,21 @@ impl X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
-        let parent_window = state
-            .keyboard_focused_window
-            .and_then(|focused_window| state.windows.get(&focused_window))
-            .map(|w| w.window.clone());
+        let parent_window = crate::linux::toplevel_role::opening_parent(
+            crate::linux::toplevel_role::ToplevelRole::of(&params.kind),
+            state.keyboard_focused_window,
+            state.last_active_window,
+            |window| state.floating_windows.contains(window),
+        )
+        .and_then(|parent| state.windows.get(&parent))
+        .map(|w| w.window.clone());
         let x_window = state
             .xcb_connection
             .generate_id()
             .context("X11: Failed to generate window ID")?;
+        if crate::linux::toplevel_role::ToplevelRole::of(&params.kind).parented {
+            state.floating_windows.insert(x_window);
+        }
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
@@ -1875,6 +1924,7 @@ impl X11Client {
             compositor_gpu,
             params,
             &xcb_connection,
+            &state.render_connection,
             client_side_decorations_supported,
             x_root_index,
             x_window,
@@ -3158,9 +3208,32 @@ fn apply_xkb_state(
     }
 }
 
+fn note_xinput_press(clicks: &mut ClickCount, over_gpui: bool) {
+    if !over_gpui {
+        clicks.interrupt();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_on_a_window_outside_gpui_breaks_the_x11_click_sequence() {
+        let start = Instant::now();
+        let bar = point(px(40.0), px(10.0));
+        let soon = start + Duration::from_millis(100);
+        let mut clicks = ClickCount::new(start);
+        note_xinput_press(&mut clicks, true);
+        assert_eq!(clicks.press(MouseButton::Left, bar, start), 1);
+        note_xinput_press(&mut clicks, true);
+        assert_eq!(clicks.press(MouseButton::Left, bar, soon), 2);
+        let mut clicks = ClickCount::new(start);
+        assert_eq!(clicks.press(MouseButton::Left, bar, start), 1);
+        note_xinput_press(&mut clicks, false);
+        note_xinput_press(&mut clicks, true);
+        assert_eq!(clicks.press(MouseButton::Left, bar, soon), 1);
+    }
 
     #[test]
     fn an_unfocused_state_change_still_switches_the_layout() {

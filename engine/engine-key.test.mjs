@@ -70,7 +70,7 @@ const series = `# fixture series
 chromium chromium-shared.patch
 chromium chromium-mac-only.patch mac
 chromium chromium-linux-only.patch linux
-chromium chromium-linux-taken.patch linux
+chromium chromium-linux-taken.patch linux,win
 chromium chromium-skipped-on-win.patch mac
 
 layer engine/chromium
@@ -166,6 +166,7 @@ const files = {
   'engine/ardiacore/src/ardia/core/ardiacore_engine.mm': 'mac engine\n',
   'engine/ardiacore/src/ardia/core/ac_content_hooks.h': 'content hooks\n',
   'engine/ardiacore/src/ardia/core/ac_host_visibility.h': 'host visibility\n',
+  'engine/ardiacore/src/ardia/core/ardia_page_snapshot.h': 'page snapshot\n',
   'engine/ardiacore/src/ardia/core/ac_launch_switches.cc': 'launch switches\n',
   'engine/ardiacore/src/ardia/core/ac_launch_switches.h': 'launch switches header\n',
   'engine/ardiacore/src/ardia/core/ac_mac_only.cc': 'not copied to windows\n',
@@ -204,10 +205,9 @@ const files = {
   'apps/browser/assets/offline-game/game.js': 'game\n',
   'apps/browser/assets/offline-game-pipeline/inline.py': 'inline\n',
   'packages/ardiacore/ios/page_script.js': 'page\n',
-  [`${win}/series-win`]: 'skip chromium-skipped-on-win.patch\ntake chromium-linux-taken.patch\nchromium chromium-win-own.patch\n',
+  [`${win}/series-win`]: 'chromium chromium-win-own.patch\n',
   [`${win}/patches/chromium-win-own.patch`]: 'windows\n',
   [`${win}/patches/chromium-win-unlisted.patch`]: 'not in series-win\n',
-  [`${win}/ardia-layer-win.patch`]: 'layer fixes\n',
   [`${win}/ardia_resources_win.txt`]: 'scripts/windows/engine/inputs/Ardia.ico chrome/app/theme/chromium/win/chromium.ico\n',
   [`${win}/accepted-patches.txt`]: 'chromium-shared.patch\n',
   [`${win}/env.sh`]: 'export AC_TARGET_OS=mac\n',
@@ -362,7 +362,7 @@ function declare(root, write, edit) {
 
 const cases = [
   ['a Linux-only patch', 'engine/patches/chromium-linux-only.patch', { macos: false, linux: true, win: false }],
-  ['a macOS-only patch', 'engine/patches/chromium-mac-only.patch', { macos: true, linux: false, win: true }],
+  ['a macOS-only patch', 'engine/patches/chromium-mac-only.patch', { macos: true, linux: false, win: false }],
   ['a shared patch', 'engine/patches/chromium-shared.patch', { macos: true, linux: true, win: true }],
   ['the Linux layer', 'engine/ardiacore-linux/src/ardia/linux/shell.cc', { macos: false, linux: true, win: false }],
   ['a Linux layer file the Windows WebUI shell compiles', 'engine/ardiacore-linux/src/ardia/linux/ac_linux_session.cc', { macos: false, linux: true, win: true }],
@@ -395,11 +395,10 @@ const cases = [
   ['engine-key.py', 'engine/engine-key.py', { macos: false, linux: false, win: false }],
   ['engine-key.test.mjs', 'engine/engine-key.test.mjs', { macos: false, linux: false, win: false }],
   ['a file outside the engine', 'README.md', { macos: false, linux: false, win: false }],
-  ['a patch only Windows skips', 'engine/patches/chromium-skipped-on-win.patch', { macos: true, linux: false, win: false }],
-  ['a linux patch series-win takes', 'engine/patches/chromium-linux-taken.patch', { macos: false, linux: true, win: true }],
+  ['another macOS-only patch', 'engine/patches/chromium-skipped-on-win.patch', { macos: true, linux: false, win: false }],
+  ['a linux,win patch', 'engine/patches/chromium-linux-taken.patch', { macos: false, linux: true, win: true }],
   ['a patch of series-win', `${win}/patches/chromium-win-own.patch`, { macos: false, linux: false, win: true }],
   ['a Windows patch series-win does not name', `${win}/patches/chromium-win-unlisted.patch`, { macos: false, linux: false, win: false }],
-  ['the Windows layer fixes', `${win}/ardia-layer-win.patch`, { macos: false, linux: false, win: true }],
   ['the Windows sources', `${win}/src/ardia/win/app.cc`, { macos: false, linux: false, win: true }],
   ['a Windows build script', `${win}/env.sh`, { macos: false, linux: false, win: true }],
   ['the Windows accepted patch list', `${win}/accepted-patches.txt`, { macos: false, linux: false, win: true }],
@@ -436,8 +435,8 @@ const dirtyCases = [
   ['an uncommitted edit to ac_external_apps_linux.cc', (fx) => appendFileSync(join(fx.root, ardia, 'ac_external_apps_linux.cc'), 'more\n'), { macos: false, linux: true, win: true }],
   ['an uncommitted edit to ac_external_apps.mm', (fx) => appendFileSync(join(fx.root, ardia, 'ac_external_apps.mm'), 'more\n'), { macos: true, linux: false, win: true }],
   ['an uncommitted edit to a Linux-only patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-linux-only.patch'), 'more\n'), { macos: false, linux: true, win: false }],
-  ['an uncommitted edit to a linux patch series-win takes', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-linux-taken.patch'), 'more\n'), { macos: false, linux: true, win: true }],
-  ['an uncommitted edit to a macOS-only patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-mac-only.patch'), 'more\n'), { macos: true, linux: false, win: true }],
+  ['an uncommitted edit to a linux,win patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-linux-taken.patch'), 'more\n'), { macos: false, linux: true, win: true }],
+  ['an uncommitted edit to a macOS-only patch', (fx) => appendFileSync(join(fx.root, 'engine/patches/chromium-mac-only.patch'), 'more\n'), { macos: true, linux: false, win: false }],
   ['a new untracked file in the Linux layer', (fx) => fx.write('engine/ardiacore-linux/src/ardia/linux/new.cc', 'new\n'), { macos: false, linux: true, win: false }],
   ['a new untracked file in the macOS layer', (fx) => fx.write('engine/ardiacore/src/ardia/core/new.mm', 'new\n'), { macos: true, linux: false, win: false }],
   ['an uncommitted edit to a header the Linux layer copies', (fx) => appendFileSync(join(fx.root, 'engine/ardiacore/src/ardia/core/ac_hooks.h'), 'more\n'), { macos: true, linux: true, win: true }],
@@ -470,9 +469,19 @@ function frozenScript() {
     assert.equal(source.split(anchor).length, 2, anchor)
     source = source.replace(anchor, frozen)
   }
+  const selectorAnchor = '        selector = fields[2] if len(fields) == 3 else "all"\n'
+  const platformSets =
+    selectorAnchor +
+    '        if "," in selector or selector == "win":\n' +
+    '            selector = "all" if platform in selector.split(",") else {"mac": "linux", "linux": "mac"}[platform]\n'
   for (const path of ['engine/patches/series.py', 'engine/patches/build/pathguard.py', 'engine/patches/build/target_config.py']) {
     mkdirSync(dirname(join(scratch, path)), { recursive: true })
-    writeFileSync(join(scratch, path), frozenFile(path))
+    let text = frozenFile(path)
+    if (path === 'engine/patches/series.py') {
+      assert.equal(text.split(selectorAnchor).length, 2, selectorAnchor)
+      text = text.replace(selectorAnchor, platformSets)
+    }
+    writeFileSync(join(scratch, path), text)
   }
   writeFileSync(join(scratch, 'engine-key.py'), source)
   return { script: join(scratch, 'engine-key.py'), cleanup: () => rmSync(scratch, { recursive: true, force: true }) }
@@ -603,7 +612,7 @@ describe('engine-key', { concurrency: true }, () => {
           'chromium chromium-mac-only.patch mac\nchromium chromium-mac-new.patch mac\n',
         ),
       )
-      assertKeys(linuxLine, macLine, { macos: true, linux: false, win: true })
+      assertKeys(linuxLine, macLine, { macos: true, linux: false, win: false })
 
       await git('reset', '--hard', '-q', base)
       await git('clean', '-fd', '-q')
@@ -1003,11 +1012,12 @@ describe('engine-key', { concurrency: true }, () => {
     assert.ok(!specs.includes('engine/ardiacore-linux/src/ardia/linux/ac_linux_host.cc'))
     assert.ok(!specs.includes('engine/patches/chromium-linux-window-state.patch'))
     assert.ok(!specs.includes('engine/patches/chromium-window-hosted-mac.patch'))
-    for (const line of readFileSync(join(repo, win, 'series-win'), 'utf8').split('\n')) {
-      const skip = line.match(/^skip (\S+)/)
-      if (skip) assert.ok(!specs.includes(`engine/patches/${skip[1]}`), `${skip[1]} is skipped on Windows`)
-      const take = line.match(/^take (\S+)/)
-      if (take) assert.ok(specs.includes(`engine/patches/${take[1]}`), `${take[1]} is taken on Windows`)
+    for (const line of readFileSync(join(repo, 'engine/patches/series'), 'utf8').split('\n')) {
+      const fields = line.split('#')[0].trim().split(/\s+/)
+      if (fields[0] !== 'chromium') continue
+      const platforms = (fields[2] ?? 'all').split(',')
+      const onWindows = platforms.includes('all') || platforms.includes('win')
+      assert.equal(specs.includes(`engine/patches/${fields[1]}`), onWindows, `${fields[1]} on Windows`)
     }
   })
 
@@ -1223,6 +1233,38 @@ describe('engine-key', { concurrency: true }, () => {
   })
 
   test(
+    'a revision whose series-win skips and takes keys Windows from the Mac set as it did then',
+    withFixture(async (fx) => {
+      declare(fx.root, fx.write, (declared) => {
+        declared.series_tags = ['all', 'mac', 'win']
+      })
+      fx.write('engine/patches/series', series.replace('chromium-linux-taken.patch linux,win', 'chromium-linux-taken.patch linux'))
+      fx.write(`${win}/series-win`, 'skip chromium-skipped-on-win.patch\ntake chromium-linux-taken.patch\nchromium chromium-win-own.patch\n')
+      const legacy = await fx.commit('the skip and take series-win')
+      const mac = await fx.change('engine/patches/chromium-mac-only.patch', 'mac, changed\n')
+      assertKeys(legacy, mac, { macos: true, linux: false, win: true })
+      const skipped = await fx.change('engine/patches/chromium-skipped-on-win.patch', 'skipped, changed\n')
+      assertKeys(mac, skipped, { macos: true, linux: false, win: false })
+      assertKeys(skipped, await fx.change('engine/patches/chromium-linux-taken.patch', 'taken, changed\n'), { macos: false, linux: true, win: true })
+    }),
+  )
+
+  test(
+    'a series-win of today refuses skip and take lines as series_win.py does, and keys nothing for Windows',
+    withFixture(async (fx) => {
+      for (const line of ['skip chromium-shared.patch', 'take chromium-linux-only.patch']) {
+        fx.write(`${win}/series-win`, `${line}\nchromium chromium-win-own.patch\n`)
+        await fx.commitOnly(`a series-win with ${line}`)
+        const refused = await fx.run(['--platform', 'win'])
+        assert.notEqual(refused.status, 0, line)
+        assert.match(refused.stderr, /series-win:1: expected a `chromium` or `layer` line/, line)
+        const mac = await fx.run(['--platform', 'macos'])
+        assert.equal(mac.status, 0, mac.stderr)
+      }
+    }),
+  )
+
+  test(
     'series multi-platform selectors, retagging, dirty --paths and invalid selectors',
     withFixture(async (fx) => {
       const base = await fx.git('rev-parse', 'HEAD')
@@ -1230,7 +1272,7 @@ describe('engine-key', { concurrency: true }, () => {
         ['linux,win', { macos: false, linux: true, win: true }],
         ['win', { macos: false, linux: false, win: true }],
         ['mac,win', { macos: true, linux: false, win: true }],
-        ['mac,linux', { macos: true, linux: true, win: true }],
+        ['mac,linux', { macos: true, linux: true, win: false }],
         ['mac,linux,win', { macos: true, linux: true, win: true }],
         ['win,linux', { macos: false, linux: true, win: true }],
       ]

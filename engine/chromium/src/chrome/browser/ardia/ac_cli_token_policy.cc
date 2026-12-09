@@ -36,9 +36,7 @@
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
 
-#if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ardia/ac_cli_lean_mode.h"
-#endif
 
 namespace ardia {
 namespace cli_token_policy_internal {
@@ -355,7 +353,6 @@ bool TokenClient::StartPageSignal(int id,
   const base::DictValue empty;
   const std::pair<std::string, int> key(session, id);
   outstanding_[key] = std::string();
-#if BUILDFLAG(IS_MAC)
   if (method == "Ardia.setLeanMode") {
     auto outcome = RunSetLeanMode(params ? *params : empty, contents);
     if (!outcome.has_value()) {
@@ -373,7 +370,6 @@ bool TokenClient::StartPageSignal(int id,
     PageSignalAnswered(id, session, std::move(out));
     return false;
   }
-#endif
   base::ScopedClosureRunner cancel = RunPageSignal(
       method, params ? *params : empty, contents,
       base::BindOnce(&TokenClient::PageSignalAnswered,

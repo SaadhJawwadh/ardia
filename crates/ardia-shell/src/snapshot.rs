@@ -46,7 +46,6 @@ pub struct WidgetNode {
     pub name: SharedString,
     pub props: JsonValue,
     pub events: Vec<(SharedString, HandlerId)>,
-    pub value_origin: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -92,7 +91,6 @@ pub struct SnapshotStats {
 pub struct Snapshot {
     pub generation: u64,
     pub event_seq: u64,
-    pub origin_seq: u64,
     pub nodes: Vec<Node>,
     pub styles: Vec<Arc<CompiledStyle>>,
     pub key_handlers: Vec<HandlerId>,
@@ -102,10 +100,6 @@ pub struct Snapshot {
 #[derive(Deserialize)]
 struct Wire {
     g: u64,
-    #[serde(default)]
-    o: u64,
-    #[serde(default)]
-    vo: Vec<(u32, u64)>,
     n: Vec<WireNode>,
 }
 
@@ -144,7 +138,6 @@ impl Snapshot {
         Self {
             generation,
             event_seq: 0,
-            origin_seq: 0,
             nodes: vec![Node::div()],
             styles: Vec::new(),
             key_handlers: Vec::new(),
@@ -176,7 +169,6 @@ impl Snapshot {
     }
 
     fn build(wire: Wire, cache: &mut StyleCache, max_nodes: usize) -> Self {
-        let mut value_origins: HashMap<u32, u64> = wire.vo.into_iter().collect();
         let mut nodes: Vec<Node> = Vec::with_capacity(wire.n.len().min(max_nodes));
         let mut styles: Vec<Arc<CompiledStyle>> = Vec::new();
         let mut style_index: HashMap<usize, u32> = HashMap::new();
@@ -249,7 +241,6 @@ impl Snapshot {
                     name: text.unwrap_or_default(),
                     props: props.unwrap_or(JsonValue::Null),
                     events,
-                    value_origin: value_origins.remove(&(position as u32)).unwrap_or(0),
                 })),
                 5 => NodeKind::Slot(text.unwrap_or_default()),
                 _ => NodeKind::Div,
@@ -299,7 +290,6 @@ impl Snapshot {
         Self {
             generation: wire.g,
             event_seq: 0,
-            origin_seq: wire.o,
             nodes,
             styles,
             key_handlers,

@@ -95,7 +95,7 @@ fn a_cold_sync_start_never_reads_the_sync_document_on_the_pumping_thread() {
     let started = Instant::now();
     let app = coordinator(dir.path());
     for _ in 0..5 {
-        app.refresh_sync_status();
+        app.sync_command(ardia_ui::host::SyncCommand::Refresh);
         app.pump();
     }
     let blocked_for = started.elapsed();
@@ -112,7 +112,7 @@ fn a_cold_sync_start_never_reads_the_sync_document_on_the_pumping_thread() {
         "shared folders are set up with the engine"
     );
     for _ in 0..5 {
-        app.refresh_sync_status();
+        app.sync_command(ardia_ui::host::SyncCommand::Refresh);
         app.pump();
     }
     assert!(Arc::ptr_eq(&first, &ui_bridge::running(&app).unwrap()));
@@ -194,7 +194,10 @@ fn quitting_while_sync_still_gets_ready_waits_for_it_before_the_fence() {
     .unwrap();
     let release = held_key(dir.path(), "dev");
     let app = coordinator(dir.path());
-    app.set_sync_type("history".into(), false);
+    app.sync_command(ardia_ui::host::SyncCommand::SetType {
+        data_type: "history".into(),
+        on: false,
+    });
     app.hold_for_quit();
     let held = ui_bridge::shutdown_by(&app, Instant::now() + Duration::from_millis(200));
     assert!(
@@ -220,7 +223,10 @@ fn a_cold_start_that_ends_after_held_choices_are_saved_still_finishes_the_drain(
     .unwrap();
     let release = held_key_for(dir.path(), "dev", Duration::from_secs(60));
     let app = coordinator(dir.path());
-    app.set_sync_type("history".into(), false);
+    app.sync_command(ardia_ui::host::SyncCommand::SetType {
+        data_type: "history".into(),
+        on: false,
+    });
     app.hold_for_quit();
     let watched = dir.path().to_path_buf();
     let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -274,7 +280,10 @@ fn a_second_drain_caller_waits_for_the_same_running_cold_start() {
     .unwrap();
     let release = held_key_for(dir.path(), "dev", Duration::from_secs(60));
     let app = coordinator(dir.path());
-    app.set_sync_type("history".into(), false);
+    app.sync_command(ardia_ui::host::SyncCommand::SetType {
+        data_type: "history".into(),
+        on: false,
+    });
     app.hold_for_quit();
     let first = {
         let app = app.clone();
@@ -305,7 +314,10 @@ fn a_sync_choice_made_while_sync_gets_ready_reaches_the_engine() {
     let release = held_key(dir.path(), "dev");
     let app = coordinator(dir.path());
     assert!(ui_bridge::running(&app).is_none());
-    app.set_sync_type("history".into(), false);
+    app.sync_command(ardia_ui::host::SyncCommand::SetType {
+        data_type: "history".into(),
+        on: false,
+    });
     drop(release);
     pump_until(&app, |app| ui_bridge::running(app).is_some());
     pump_until(&app, |app| {
@@ -370,7 +382,7 @@ fn an_enabled_cold_start_unlocks_and_loads_off_the_pumping_thread() {
             released.take();
         }
         let pumped = Instant::now();
-        app.refresh_sync_status();
+        app.sync_command(ardia_ui::host::SyncCommand::Refresh);
         app.pump();
         longest = longest.max(pumped.elapsed());
         std::thread::sleep(Duration::from_millis(5));
@@ -398,7 +410,10 @@ fn a_sync_choice_made_while_sync_gets_ready_is_saved_when_ardia_quits() {
     .unwrap();
     let release = held_key(dir.path(), "dev");
     let app = coordinator(dir.path());
-    app.set_sync_type("history".into(), false);
+    app.sync_command(ardia_ui::host::SyncCommand::SetType {
+        data_type: "history".into(),
+        on: false,
+    });
     assert_eq!(
         app.sync_status().data_types.get("history"),
         Some(&false),
@@ -429,10 +444,10 @@ fn turning_off_all_open_tabs_while_sync_gets_ready_marks_the_tabs_for_retirement
     .unwrap();
     let release = held_key(dir.path(), "dev");
     let app = coordinator(dir.path());
-    app.refresh_sync_status();
+    app.sync_command(ardia_ui::host::SyncCommand::Refresh);
     pump_until(&app, |app| !app.sync_status().profiles.is_empty());
     assert!(ui_bridge::running(&app).is_none());
-    app.set_open_tabs_synced(false);
+    app.sync_command(ardia_ui::host::SyncCommand::SetOpenTabs(false));
     drop(release);
     pump_until(&app, |app| ui_bridge::running(app).is_some());
     pump_until(&app, |_| {

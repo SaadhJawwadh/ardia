@@ -538,13 +538,19 @@ pub fn deliver_queued(
 
 #[derive(Debug)]
 pub struct InstanceLock {
-    _file: File,
+    file: File,
     path: PathBuf,
 }
 
 impl InstanceLock {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -608,7 +614,7 @@ pub fn claim(data_dir: &Path) -> io::Result<Claim> {
             file.flush()?;
             #[cfg(windows)]
             write_pid_beside(&path);
-            Ok(Claim::Ours(InstanceLock { _file: file, path }))
+            Ok(Claim::Ours(InstanceLock { file, path }))
         }
         Err(TryLockError::WouldBlock) => {
             let mut text = String::new();
@@ -1375,6 +1381,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_folder_frees_up_while_a_spawned_child_still_holds_a_copy_of_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let Claim::Ours(first) = claim(dir.path()).unwrap() else {
+            panic!("an empty folder is free");
+        };
+        let spawned_child_copy = first.file.try_clone().unwrap();
+        drop(first);
+        assert!(
+            matches!(claim(dir.path()).unwrap(), Claim::Ours(_)),
+            "the folder frees up on exit even while a forked child hasn't exec'd yet"
+        );
+        drop(spawned_child_copy);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_linked_lock_file_is_refused_and_its_target_kept() {
@@ -1649,6 +1670,7 @@ mod tests {
             force_release_notes: false,
             kept_engine_dir: None,
             tab_freezing: true,
+            safe_mode: false,
         };
         assert_eq!(
             leave_for_later(&config(&["https://example.com/a"]), Some(&queue), "Ardia"),

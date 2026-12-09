@@ -856,7 +856,7 @@ mod mac {
 
             #[unsafe(method(ardiaSaveHistory))]
             fn save_history(&self) {
-                save_history_now(self);
+                run_scheduled_history_save(self);
             }
 
             #[unsafe(method(ardiaLoadUrl:))]
@@ -1004,10 +1004,12 @@ mod mac {
                     if let Some(web) = self.web() {
                         let state: isize = unsafe { msg_send![&*web, fullscreenState] };
                         let on = matches!(state, 1 | 2);
-                        if let Some(moved) = ardia_ui::window::native_views::set_held_elsewhere(
-                            handle_of(&web),
-                            state != 0,
-                        ) {
+                        if let ardia_ui::window::native_views::HeldRelease::Deferred(moved) =
+                            ardia_ui::window::native_views::set_held_elsewhere(
+                                handle_of(&web),
+                                state != 0,
+                            )
+                        {
                             crate::webkit::telemetry::note_webkit_count_for(
                                 moved.as_ref(),
                                 "fullscreenMovedWithTab",
@@ -1761,6 +1763,7 @@ mod mac {
                 &NSString::from_str("ardia"),
             );
             crate::webkit::content_rules::attach(&controller);
+            crate::webkit::plugin_scripts::attach(&controller, private);
             crate::webkit::services::install(&controller);
             config.setUserContentController(&controller);
             config.setApplicationNameForUserAgent(Some(&NSString::from_str(&application_name(
@@ -1792,6 +1795,7 @@ mod mac {
             }
         }
         delegate.watch(web);
+        crate::webkit::plugin_scripts::attach_view(web);
         stamp_history(delegate);
     }
 
@@ -2804,6 +2808,76 @@ mod mac {
         }
     }
 
+    pub fn drain_on_exit() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let pending_popups: Vec<PopupDecision> = DECIDING
+            .try_with(|deciding| {
+                std::mem::take(&mut *deciding.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for decision in pending_popups {
+            decision.answer.give(None);
+        }
+        let pages: Vec<Page> = PAGES
+            .try_with(|pages| {
+                std::mem::take(&mut *pages.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let held: Vec<Page> = HELD
+            .try_with(|held| {
+                std::mem::take(&mut *held.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let retiring: Vec<Page> = RETIRING
+            .try_with(|retiring| {
+                std::mem::take(&mut *retiring.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for page in pages.into_iter().chain(held).chain(retiring) {
+            retire(page);
+        }
+        let leftover_safety: Vec<Safety> = SAFETY
+            .try_with(|safety| {
+                std::mem::take(&mut *safety.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for mut entry in leftover_safety {
+            if let Some(panel) = entry.file_panel.take() {
+                panel.answer.give(None);
+                if let Some(dialog) = &panel.panel {
+                    crate::webkit::file_panel::mac::dismiss(dialog);
+                }
+            }
+            for request in entry.waiting.drain(..) {
+                (request.cancelled)();
+            }
+            if let Some(shown) = entry.shown.take() {
+                dismiss_shade(&shown.views.shade);
+                (shown.cancelled)();
+            }
+            drop(entry.retired_dialog.take());
+        }
+        let _ = PENDING_EXTERNAL.try_with(|pending| pending.borrow_mut().clear());
+        let _ = SCHEDULED_HISTORY_SAVES.try_with(|saves| saves.borrow_mut().clear());
+        let _ = PLAIN_ESCAPE_PENDING.try_with(|pending| pending.borrow_mut().clear());
+        let _ = COUNTED_OVERLAYS.try_with(|counted| counted.borrow_mut().clear());
+        crate::webkit::site_gate::drain_on_exit();
+        crate::webkit::permissions::drain_on_exit();
+        crate::webkit::retiring::drain_on_exit();
+    }
+
     pub fn hold_retiring(tab: &TabId) -> Option<NativeViewHandle> {
         let page = PAGES.with(|pages| pages.borrow_mut().remove(tab))?;
         retire_dialogs(&page.delegate);
@@ -3656,8 +3730,9 @@ pub use stub::*;
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    capture_history, close_main_pump, copy_history, flush_history, forget_external_asks,
-    history_saved_by, keep_copied_history, open_blocked, resolve_external, set_history_dir,
+    capture_history, close_main_pump, copy_history, drain_on_exit, flush_history,
+    forget_external_asks, history_save_scheduled, history_saved_by, keep_copied_history,
+    open_blocked, resolve_external, set_history_dir,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3693,6 +3768,11 @@ pub fn keep_copied_history(_: impl Fn(&TabId) -> bool) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn close_main_pump() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn history_save_scheduled(_: &TabId) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn history_saved_by(_: std::time::Instant) -> ardia_state::settled::Settled {

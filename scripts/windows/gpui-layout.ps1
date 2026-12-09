@@ -6,7 +6,6 @@ $GpuiLayout = @{
   BuildIdentity = "Ardia.build.json"
   UpdateVerifier = "ardia-update-verify.exe"
   UpdateKey = "windows-update.pem"
-  PluginHost = "ardia-plugin-host.exe"
   TestMarker = "Ardia.test-build"
   LegacyUiFolder = "ardia-ui"
   LegacyUiEntry = "ardia-ui\index.html"
@@ -31,7 +30,6 @@ $GpuiKeptFiles = @(
   "Ardia.build.json",
   "ardia-update-verify.exe",
   "windows-update.pem",
-  "ardia-plugin-host.exe",
   "chrome.dll",
   "chrome_elf.dll",
   "locales\",
@@ -41,6 +39,7 @@ $GpuiKeptFiles = @(
 )
 
 $RetiredLegacyFiles = @(
+  "ardia-plugin-host.exe",
   "ardia-ui\index.html",
   "ardia-webui-migrate.exe",
   "ardia-webui-files.txt",
@@ -162,6 +161,41 @@ function Find-TestMarkers([string]$root) {
   return @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -Filter $GpuiLayout.TestMarker -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 }
 
+function Test-PathInside([string]$Path, [string]$Root) {
+  $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+  $base = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  return $full.Equals($base, [StringComparison]::OrdinalIgnoreCase) -or $full.StartsWith($base + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or $full.StartsWith($base + "/", [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Remove-GpuiTestCopy([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  if (-not (Test-Path -LiteralPath (Join-Path $Path $GpuiLayout.TestMarker) -PathType Leaf)) { throw "'$Path' isn't a test copy (no $($GpuiLayout.TestMarker)), so it stays" }
+  Remove-Item -LiteralPath $Path -Recurse -Force
+}
+
+function New-GpuiTestCopy([string]$Source, [string]$Destination, [switch]$Replace) {
+  $sourceRoot = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\', '/')
+  if (Test-PathInside $Destination $sourceRoot) { throw "'$Destination' is inside '$sourceRoot', so a test marker would land in the build it copies" }
+  if ($Replace) { Remove-GpuiTestCopy $Destination }
+  if (Test-Path -LiteralPath $Destination) { throw "'$Destination' already exists, so it can't become a fresh test copy" }
+  New-Item -ItemType Directory -Path $Destination | Out-Null
+  $copyRoot = (Resolve-Path -LiteralPath $Destination).Path.TrimEnd('\', '/')
+  foreach ($folder in Get-ChildItem -LiteralPath $sourceRoot -Recurse -Directory -Force) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $copyRoot $folder.FullName.Substring($sourceRoot.Length).TrimStart('\', '/')) | Out-Null
+  }
+  foreach ($file in Get-ChildItem -LiteralPath $sourceRoot -Recurse -File -Force) {
+    if ($file.Name -eq $GpuiLayout.TestMarker) { continue }
+    $target = Join-Path $copyRoot $file.FullName.Substring($sourceRoot.Length).TrimStart('\', '/')
+    try {
+      New-Item -ItemType HardLink -Path $target -Target $file.FullName -ErrorAction Stop | Out-Null
+    } catch {
+      Copy-Item -LiteralPath $file.FullName -Destination $target
+    }
+  }
+  [System.IO.File]::WriteAllText((Join-Path $copyRoot $GpuiLayout.TestMarker), "")
+  return $copyRoot
+}
+
 function Get-GpuiInstalledFiles {
   return @(
     $GpuiLayout.Launcher,
@@ -171,7 +205,6 @@ function Get-GpuiInstalledFiles {
     $GpuiLayout.BuildIdentity,
     $GpuiLayout.UpdateVerifier,
     $GpuiLayout.UpdateKey,
-    $GpuiLayout.PluginHost,
     "unins000.exe",
     $GpuiLayout.Manifest
   )
@@ -190,9 +223,6 @@ function Get-GpuiLayoutProblems([string]$root, [switch]$AllowTestBuild) {
     if (-not (Test-Path -LiteralPath (Join-Path $root $name) -PathType Leaf)) {
       $problems += "it has no $name, so it can't verify the updates it downloads"
     }
-  }
-  if (-not (Test-Path -LiteralPath (Join-Path $root $GpuiLayout.PluginHost) -PathType Leaf)) {
-    $problems += "it has no $($GpuiLayout.PluginHost), so plugins can't run"
   }
   if (Test-Path -LiteralPath (Join-Path $root $GpuiLayout.EngineLauncher)) {
     $problems += "it still holds $($GpuiLayout.EngineLauncher) beside $($GpuiLayout.Launcher)"

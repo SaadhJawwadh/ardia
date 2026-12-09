@@ -11,7 +11,6 @@ use gpui::{
 use crate::host_data::ago;
 use crate::look::{Look, Palette};
 use crate::msg::{Emit, Msg};
-use crate::primitives::controls::{panel_shadows, popover_material};
 use crate::primitives::favicon::{Favicon, render_favicon};
 use crate::primitives::glass_states::{
     GLASS_CONTROL_GROUP, GlassBacking, GlassStates, stateful_glass,
@@ -417,21 +416,14 @@ impl Render for GroupPanel {
                 panel_height(self.all.len()) + 2.0 * BORDER,
             )
         };
-        div()
-            .id("group-panel")
+        crate::primitives::controls::glass_panel("group-panel", p.glass, panel::RADIUS, &p)
             .debug_selector(|| "group-panel".into())
             .w(px(WIDTH))
             .h(px(panel_h))
-            .rounded(px(panel::RADIUS))
-            .bg(p.popover_fill)
-            .border(px(BORDER))
-            .border_color(p.popover_border)
-            .shadow(panel_shadows(&p))
             .overflow_hidden()
             .flex()
             .flex_col()
             .text_color(p.text)
-            .children(popover_material(panel::RADIUS, &p))
             .capture_any_mouse_down(cx.listener(|panel, _: &gpui::MouseDownEvent, _, cx| {
                 if !panel.card_shown() {
                     cx.stop_propagation();

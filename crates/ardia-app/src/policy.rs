@@ -24,7 +24,17 @@ pub fn page_full_screen_chords() -> Vec<KeyChord> {
         KeyChord::new("q", Modifiers::COMMAND),
         KeyChord::new("f", Modifiers::COMMAND | Modifiers::CONTROL),
         KeyChord::new("f", Modifiers::FUNCTION),
+        mac_safe_mode_chord(),
     ]
+}
+
+pub fn safe_mode_page_keys(keys: &[String], little_ardia: bool) -> bool {
+    let chord = ardia_ui::keybindings::safe_mode_keys_on(ardia_state::shortcuts::Platform::Linux);
+    !little_ardia && keys.iter().any(|key| key.eq_ignore_ascii_case(chord))
+}
+
+pub fn page_key_reaches_ardia(page_full_screen: bool, safe_mode_keys: bool) -> bool {
+    safe_mode_keys || !page_full_screen
 }
 
 impl std::fmt::Debug for AppPolicy {
@@ -89,9 +99,10 @@ impl HostPolicy for AppPolicy {
     }
 
     fn pre_handle_key(&self, window: EngineWindowId, event: &ardia_engine::KeyEvent) -> bool {
-        self.coordinator
-            .upgrade()
-            .is_some_and(|coordinator| coordinator.take_linux_page_shortcut(window, event))
+        self.coordinator.upgrade().is_some_and(|coordinator| {
+            coordinator.take_mac_safe_mode_key(window, event)
+                || coordinator.take_linux_page_shortcut(window, event)
+        })
     }
 
     fn handle_key(&self, window: EngineWindowId, event: &ardia_engine::KeyEvent) -> bool {
@@ -229,11 +240,51 @@ fn is_unmodified_escape(
     event.key_code == escape_key_code(backend) || event.characters_ignoring_modifiers == "\u{1b}"
 }
 
+pub fn mac_safe_mode_chord() -> KeyChord {
+    use ardia_engine::Modifiers;
+    KeyChord::new(
+        "r",
+        Modifiers::COMMAND | Modifiers::OPTION | Modifiers::SHIFT,
+    )
+    .normalized()
+}
+
+pub fn is_mac_safe_mode_key(event: &ardia_engine::KeyEvent) -> bool {
+    event.kind == ardia_engine::KeyEventKind::Down
+        && !event.is_repeat
+        && event.chord() == mac_safe_mode_chord()
+}
+
 pub fn popups_open_as_tabs_in(enabled: bool, front: Option<WindowKind>) -> bool {
     enabled && front != Some(WindowKind::LittleArdia)
 }
 
 impl AppCoordinator {
+    pub fn take_mac_safe_mode_key(
+        &self,
+        engine_window: EngineWindowId,
+        event: &ardia_engine::KeyEvent,
+    ) -> bool {
+        if self.backend() != ardia_engine::EngineBackend::Mac || !is_mac_safe_mode_key(event) {
+            return false;
+        }
+        let Some(window) = self
+            .bridge
+            .try_lock()
+            .and_then(|bridge| bridge.windows.by_right(&engine_window).cloned())
+        else {
+            return false;
+        };
+        ardia_telemetry::counts::count("mac_page_safe_mode_taken");
+        self.effect(crate::coordinator::ShellEffect::RunCommand {
+            window,
+            window_number: None,
+            command: ardia_ui::keybindings::SAFE_MODE_COMMAND.to_owned(),
+            mouse_flags: None,
+        });
+        true
+    }
+
     pub fn take_linux_page_shortcut(
         &self,
         engine_window: EngineWindowId,
@@ -283,7 +334,7 @@ impl AppCoordinator {
         keys: Vec<String>,
         reach: ardia_ui::keybindings::PageKeyReach,
     ) -> bool {
-        if self.focused_page_full_screen() || keys.is_empty() {
+        if keys.is_empty() {
             return false;
         }
         let Some(window) = self
@@ -297,11 +348,18 @@ impl AppCoordinator {
         let Some(kind) = state.window(window.as_str()).map(|shown| shown.kind) else {
             return false;
         };
+        let little_ardia = kind == WindowKind::LittleArdia;
+        if !page_key_reaches_ardia(
+            self.focused_page_full_screen(),
+            safe_mode_page_keys(&keys, little_ardia),
+        ) {
+            return false;
+        }
         let Some(command) = ardia_ui::keybindings::page_command_for_keys_on(
             ardia_state::shortcuts::Platform::Linux,
             &state,
             &keys,
-            kind == WindowKind::LittleArdia,
+            little_ardia,
             reach,
         )
         .filter(|command| {
@@ -313,11 +371,6 @@ impl AppCoordinator {
         let Some(mut bridge) = self.bridge.try_lock() else {
             return false;
         };
-        if command == ardia_ui::keybindings::SAFE_MODE_COMMAND
-            && !bridge.chrome_recoverable.contains(&window)
-        {
-            return false;
-        }
         let hold = bridge.linux_page_holds.take(event.modifiers);
         drop(bridge);
         ardia_telemetry::counts::count(match reach {
@@ -386,19 +439,6 @@ impl AppCoordinator {
         }
         if browser.chrome.command_bar.open {
             return false;
-        }
-        if let Some(token) = self
-            .plugin_service()
-            .and_then(|service| service.popover_token(&state_window))
-        {
-            self.post(move |coordinator| {
-                if let Some(plugins) = coordinator.plugin_service()
-                    && plugins.close_popover_if(&state_window, token)
-                {
-                    ardia_telemetry::counts::count("plugin_popover_escape_closes");
-                }
-            });
-            return true;
         }
         if has_popup {
             self.post(move |coordinator| coordinator.close_popup(&state_window));
@@ -596,6 +636,11 @@ impl AppCoordinator {
             | "forceReload" | "stop" | "copyUrl" | "copyUrlAsMarkdown" | "share" | "toggleMute"
             | "findInPage" | "zoomIn" | "zoomOut" | "zoomReset" | "devTools" | "toggleDevTools"
             | "viewSource" | "print" | "savePage" => tab.is_some(),
+            "installPageAsApp" => tab.is_some_and(|t| {
+                !t.profile_id.is_incognito()
+                    && self.internal_page_of(&t.id).is_none()
+                    && (t.url.starts_with("http://") || t.url.starts_with("https://"))
+            }),
             "capture" | "captureVisiblePage" | "captureFullPage" => tab.is_some_and(|t| {
                 crate::capture::captures_page(&t.url) && self.engine_tab(&t.id).is_some()
             }),
@@ -637,6 +682,7 @@ pub fn reserved_chords(bar: &ardia_engine::macos::menu::MenuBar) -> Vec<KeyChord
                 ardia_engine::Modifiers(shortcut.modifiers),
             ))
         })
+        .chain(std::iter::once(mac_safe_mode_chord()))
         .collect()
 }
 
@@ -663,12 +709,49 @@ mod reserved_tests {
                 KeyChord::new("a", Modifiers::SHIFT | Modifiers::COMMAND),
                 "⇧⌘A",
             ),
+            (mac_safe_mode_chord(), "⌥⇧⌘R"),
         ] {
             assert!(
                 reserved.contains(&chord),
                 "{what} isn't reserved: {reserved:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod safe_mode_key_tests {
+    use super::*;
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|key| (*key).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_safe_mode_chord_reaches_ardia_over_a_full_screen_page_with_no_plugin_chrome() {
+        let chord = keys(&["ctrl-alt-shift-r"]);
+        assert!(safe_mode_page_keys(&chord, false));
+        assert!(safe_mode_page_keys(&keys(&["CTRL-ALT-SHIFT-R"]), false));
+        assert!(page_key_reaches_ardia(
+            true,
+            safe_mode_page_keys(&chord, false)
+        ));
+        assert!(page_key_reaches_ardia(
+            false,
+            safe_mode_page_keys(&chord, false)
+        ));
+        let other = keys(&["ctrl-t"]);
+        assert!(!safe_mode_page_keys(&other, false));
+        assert!(
+            !page_key_reaches_ardia(true, safe_mode_page_keys(&other, false)),
+            "every other shortcut still belongs to a full screen page"
+        );
+        assert!(page_key_reaches_ardia(false, false));
+        assert!(
+            !safe_mode_page_keys(&chord, true),
+            "Little Ardia has no plugin chrome to recover"
+        );
+        assert!(page_full_screen_chords().contains(&mac_safe_mode_chord()));
     }
 }
 
@@ -683,90 +766,6 @@ mod popup_tests {
         assert!(popups_open_as_tabs_in(true, None));
         assert!(popups_open_as_tabs_in(true, Some(WindowKind::Incognito)));
         assert!(!popups_open_as_tabs_in(true, Some(WindowKind::LittleArdia)));
-    }
-
-    #[test]
-    fn unclaimed_escape_closes_plugin_popover_before_other_overlays() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::from_session(
-                ardia_state::persistence::session::SessionData::fresh(
-                    ardia_state::persistence::session::LoadOptions::default(),
-                ),
-                1_795_000_000_000,
-            ),
-            ardia_state::ids::IdGen::with_launch("plugin-esc"),
-        ));
-        let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =
-            std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
-        app.set_waker(|| {});
-        app.start();
-        for _ in 0..8 {
-            if app.pump().rounds == 0 {
-                break;
-            }
-        }
-        let service = crate::plugins::PluginService::new(
-            crate::plugins::PluginFolders::new(dir.path().to_path_buf(), dir.path().join("config")),
-            std::sync::Arc::new(crate::plugins::CoordinatorEnv::new(app.weak())),
-        );
-        let window = app
-            .store()
-            .snapshot()
-            .window_order
-            .first()
-            .cloned()
-            .expect("window");
-        let _ = service.insert_test_popover(window.clone());
-        *app.plugins.lock() = Some(service.clone());
-        app.dispatch_action(ardia_state::Action::SetPopover {
-            window: window.clone(),
-            popover: Some(ardia_state::windows::Popover::Downloads),
-        })
-        .unwrap();
-        app.pump();
-        let engine_window = app.engine_window(&window).expect("engine window");
-        service.with_state_locked(|| {
-            assert!(
-                ardia_ui::plugins::PluginHost::popover(service.as_ref(), &window).is_some(),
-                "GPUI popover read must not block while PluginService::state is held"
-            );
-            assert!(app.handle_unclaimed_escape(engine_window));
-            app.pump();
-            assert!(
-                service.popover_token(&window).is_none(),
-                "unclaimed escape must close the plugin popover without waiting on PluginService::state"
-            );
-        });
-        assert_eq!(
-            app.store()
-                .snapshot()
-                .window(window.as_str())
-                .unwrap()
-                .chrome
-                .popover,
-            Some(ardia_state::windows::Popover::Downloads),
-            "state popover stays open until the next Escape"
-        );
-
-        let first = service.insert_test_popover(window.clone());
-        assert!(app.handle_unclaimed_escape(engine_window));
-        let replacement = service.insert_test_popover(window.clone());
-        assert_ne!(first, replacement);
-        app.pump();
-        assert_eq!(
-            service.popover_token(&window),
-            Some(replacement),
-            "a stale Escape close must not dismiss a replacement popover"
-        );
-        service.with_state_locked(|| {
-            ardia_ui::plugins::PluginHost::close_popover(service.as_ref(), &window);
-            assert!(
-                ardia_ui::plugins::PluginHost::popover(service.as_ref(), &window).is_none(),
-                "GPUI close_popover must not block while PluginService::state is held"
-            );
-        });
     }
 }
 
@@ -967,5 +966,91 @@ mod tests {
             "returnToPinnedUrl",
             None,
         ));
+    }
+
+    #[test]
+    fn install_page_as_app_policy_matches_installable_pages() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("install-policy"),
+        ));
+        let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =
+            std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        app.set_waker(|| {});
+        app.start();
+        let window = app
+            .store()
+            .snapshot()
+            .window_order
+            .first()
+            .cloned()
+            .expect("window");
+        let marks = crate::menu_marks::MenuMarks::default();
+        let web = app
+            .dispatch_action(ardia_state::Action::NewTab {
+                window: window.clone(),
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://example.com".into()),
+                    ..ardia_state::actions::NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .expect("web tab");
+        assert!(app.command_enabled_in(
+            &app.store().snapshot(),
+            Some(&window),
+            &marks,
+            "installPageAsApp",
+            None,
+        ));
+        app.dispatch_action(ardia_state::Action::Navigate {
+            tab: web,
+            input: "ardia://history".into(),
+        })
+        .unwrap();
+        assert!(!app.command_enabled_in(
+            &app.store().snapshot(),
+            Some(&window),
+            &marks,
+            "installPageAsApp",
+            None,
+        ));
+        let incognito = app
+            .dispatch_action(ardia_state::Action::OpenWindow {
+                kind: ardia_state::windows::WindowKind::Incognito,
+                profile: None,
+                url: Some("https://example.com".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("incognito window");
+        assert!(!app.command_enabled_in(
+            &app.store().snapshot(),
+            Some(&incognito),
+            &marks,
+            "installPageAsApp",
+            None,
+        ));
+        let incognito_tab = app
+            .store()
+            .snapshot()
+            .tabs
+            .values()
+            .find(|t| t.window_id == incognito)
+            .map(|t| t.id.clone())
+            .expect("incognito tab");
+        assert!(
+            app.run_page_command(&incognito_tab, ardia_ui::PageCommand::InstallPageAsApp)
+                .is_err()
+        );
     }
 }

@@ -1995,6 +1995,7 @@ impl AppCoordinator {
             return Ok(Box::pin(async { (0, Vec::new()) }));
         }
         let (engine, dir) = self.import_services(profile).ok_or(NOT_OPEN)?;
+        let consent = ardia_telemetry::counts::consent_in_scope();
         let cancel = Arc::clone(cancel);
         Ok(Box::pin(async move {
             let (mut landed, mut problems) = (0, Vec::new());
@@ -2009,8 +2010,13 @@ impl AppCoordinator {
                 );
                 match reply.await {
                     Ok(reply) => {
-                        landed +=
-                            reply.get("imported").and_then(Value::as_u64).unwrap_or(0) as usize
+                        let count = |key: &str| reply.get(key).and_then(Value::as_u64).unwrap_or(0);
+                        landed += count("imported") as usize;
+                        ardia_telemetry::counts::add_for(
+                            consent.as_ref(),
+                            "import_cookies_rejected",
+                            count("rejected"),
+                        );
                     }
                     Err(problem) => {
                         log::warn!("cookies didn't import: {problem}");

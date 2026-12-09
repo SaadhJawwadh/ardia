@@ -26,6 +26,7 @@ pub fn note_scrolled(window: &str, at: Instant) {
     SCROLLED_AT.with(|map| {
         map.borrow_mut().insert(window.to_owned(), at);
     });
+    let _ = crate::sidebar::hover_card::interrupt_deferred(window);
 }
 
 pub fn settle_left(window: &str, now: Instant) -> Duration {

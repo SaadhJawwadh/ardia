@@ -15,10 +15,16 @@ use crate::scale::px;
 
 pub const FILE_DRAG_ICON: f32 = 32.0;
 
+enum FileCheck {
+    Pending,
+    Verified,
+    Rejected,
+}
+
 struct Gesture {
     serial: u64,
     path: PathBuf,
-    checked: Option<Option<FileIdentity>>,
+    checked: FileCheck,
 }
 
 thread_local! {
@@ -106,7 +112,7 @@ pub fn begin_check(path: &Path) -> u64 {
         *gesture.borrow_mut() = Some(Gesture {
             serial,
             path: path.to_path_buf(),
-            checked: None,
+            checked: FileCheck::Pending,
         })
     });
     serial
@@ -118,8 +124,12 @@ pub fn finish_check(serial: u64, found: Option<FileIdentity>) -> bool {
         let current = gesture
             .as_mut()
             .filter(|current| current.serial == serial)?;
-        current.checked = Some(found);
-        Some(found.is_none().then(|| current.path.clone()))
+        current.checked = if found.is_some() {
+            FileCheck::Verified
+        } else {
+            FileCheck::Rejected
+        };
+        Some(matches!(current.checked, FileCheck::Rejected).then(|| current.path.clone()))
     });
     let Some(rejected_path) = rejected_path else {
         return false;
@@ -132,10 +142,9 @@ pub fn finish_check(serial: u64, found: Option<FileIdentity>) -> bool {
 
 pub fn outbound(path: &Path) -> Option<FileDragPaths> {
     let verified = GESTURE.with(|gesture| {
-        gesture
-            .borrow()
-            .as_ref()
-            .is_some_and(|current| current.path == path && matches!(current.checked, Some(Some(_))))
+        gesture.borrow().as_ref().is_some_and(|current| {
+            current.path == path && matches!(current.checked, FileCheck::Verified)
+        })
     });
     if !verified {
         return None;

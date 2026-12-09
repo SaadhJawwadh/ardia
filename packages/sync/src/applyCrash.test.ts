@@ -90,6 +90,7 @@ class Mac {
           if (this.mode.landsBeforeFailing) records.landed(key);
         }
         if (this.mode.writesThenFails) return false;
+        return;
       },
     };
   }

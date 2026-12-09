@@ -273,6 +273,25 @@ pub fn drop_tab(tab: &TabId) -> Vec<String> {
         .collect()
 }
 
+pub fn drain_on_exit() {
+    let book = BOOK
+        .try_with(|book| std::mem::take(&mut *book.borrow_mut()))
+        .unwrap_or_default();
+    for displays in book.displays.into_values() {
+        for decide in displays {
+            decide(DISPLAY_DENY);
+        }
+    }
+    for asked in book.asking.into_values() {
+        (asked.decide)(false);
+    }
+    for pending in book.pending.into_values() {
+        for decide in pending.decisions {
+            decide(false);
+        }
+    }
+}
+
 pub fn hold_display(tab: &TabId, decide: DecideDisplay) -> Result<(), DecideDisplay> {
     with_book(|book| {
         let held = book.displays.entry(tab.clone()).or_default();

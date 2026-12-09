@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "base/functional/callback.h"
+#include "base/time/time.h"
 #include "base/types/expected.h"
 #include "base/values.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -28,6 +29,7 @@ inline constexpr char kScreenshotTooBig[] =
 inline constexpr char kScreenshotQueueFull[] = "too many screenshots in flight";
 inline constexpr char kScreenshotQueueTimedOut[] =
     "timed out waiting for a screenshot slot";
+inline constexpr char kScreenshotTimedOut[] = "timed out";
 inline constexpr char kScreenshotCancelled[] = "cancelled";
 
 inline constexpr int64_t kMaxScreenshotPixels = 40'000'000;
@@ -45,11 +47,16 @@ struct ScreenshotOptions {
   ScreenshotFormat format = ScreenshotFormat::kJpeg;
   int quality = 80;
   std::optional<gfx::RectF> clip;
+  std::string ref;
   bool clip_in_dips = false;
   double scale = 1.0;
   int max_edge = 0;
   bool fresh_frame = true;
+  bool marks = false;
+  std::string if_hash_matches;
   std::string owner;
+  bool allow_file_pages = true;
+  std::optional<base::TimeDelta> timeout;
   size_t max_encoded_bytes = 64 * 1024 * 1024;
 };
 

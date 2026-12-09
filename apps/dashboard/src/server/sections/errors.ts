@@ -1,19 +1,19 @@
-import { windowFor, type RangeKey } from "../../lib/range";
+import { DATA_START_MS, windowFor, type RangeKey } from "../../lib/range";
 import { UTC } from "../../lib/zone";
 import { num, query, str } from "../clickhouse";
 import { frameNames } from "../frame-symbols";
 import { frameName } from "../../lib/native-frames";
 import { frameLines, framesOf } from "./error-frames";
 import { classifyNoise } from "../noise";
-import { APP_SOURCE, SITE, prop, since } from "../sql";
+import { OTEL_APP_SOURCE, OTEL_SITE, otelDateSpan, otelLogs } from "../sql";
 import { windowInfo } from "../series";
 
-const CLI = `source = 'ardia-cli'`;
-const CLI_FAILED = `(event = 'cli_command' AND ${CLI} AND properties['exit_code'] NOT IN ('', '0'))`;
-const WHERE = `multiIf(${SITE}, 'site', ${CLI}, 'cli', 'app')`;
-const TYPE = `if(event = 'cli_command', concat('exit ', properties['exit_code']), coalesce(nullIf(JSONExtractString(properties['$exception_types'], 1), ''), nullIf(JSONExtractString(properties['$exception_list'], 1, 'type'), ''), 'Error'))`;
-const MESSAGE = `if(event = 'cli_command', trimRight(concat('ardia ', properties['command'], ' ', properties['subcommand'])), substring(coalesce(nullIf(JSONExtractString(properties['$exception_values'], 1), ''), JSONExtractString(properties['$exception_list'], 1, 'value')), 1, 300))`;
-const FILTER = `((event = '$exception' AND (${SITE} OR ${APP_SOURCE} OR ${CLI})) OR ${CLI_FAILED})`;
+const CLI = `(ServiceName = 'ardia-cli' AND ServiceVersion != '0.0.0-selftest')`;
+const CLI_FAILED = `(Event = 'cli_command' AND ${CLI} AND LogAttributes['exit_code'] NOT IN ('', '0'))`;
+const WHERE = `multiIf(${OTEL_SITE}, 'site', ${CLI}, 'cli', 'app')`;
+const TYPE = `if(Event = 'cli_command', concat('exit ', LogAttributes['exit_code']), coalesce(nullIf(JSONExtractString(LogAttributes['$exception_types'], 1), ''), nullIf(JSONExtractString(LogAttributes['$exception_list'], 1, 'type'), ''), 'Error'))`;
+const MESSAGE = `if(Event = 'cli_command', trimRight(concat('ardia ', LogAttributes['command'], ' ', LogAttributes['subcommand'])), substring(coalesce(nullIf(JSONExtractString(LogAttributes['$exception_values'], 1), ''), JSONExtractString(LogAttributes['$exception_list'], 1, 'value')), 1, 300))`;
+const FILTER = `((Event = '$exception' AND (${OTEL_SITE} OR ${OTEL_APP_SOURCE} OR ${CLI})) OR ${CLI_FAILED})`;
 
 type Where = "site" | "app" | "cli";
 
@@ -37,21 +37,21 @@ export async function errorsExceptions(range: RangeKey, signal?: AbortSignal, zo
   const w = windowFor(range, zone);
   const [recent, history] = await Promise.all([
     query(
-      `SELECT uuid, toUnixTimestamp64Milli(timestamp), ${WHERE}, distinct_id, ${TYPE}, ${MESSAGE},
-         multiIf(${SITE}, properties['release_version'], ${CLI}, properties['cli_version'], properties['crashed_version'] != '', properties['crashed_version'], ${prop("$app_version")}),
-         if(properties['crash_images'] != '', properties['$exception_list'], substring(properties['$exception_list'], 1, 12000)), properties['$raw_user_agent'], properties['$current_url'],
-         if(${SITE}, concat(${prop("$browser")}, ' ', properties['$browser_version'], ' · ', ${prop("$os")}), concat('macOS ', properties['$os_version'], ' · ', properties['arch'])),
-         properties['$exception_level'], properties['crash_signal'], properties['crash_images']
-       FROM telemetry.events
-       WHERE ${FILTER} AND ${since(w.start)}
-       ORDER BY timestamp DESC
+      `SELECT Uuid, toUnixTimestamp64Milli(Timestamp), ${WHERE}, DistinctId, ${TYPE}, ${MESSAGE},
+         multiIf(${OTEL_SITE}, LogAttributes['release_version'], ${CLI}, LogAttributes['cli_version'], LogAttributes['crashed_version'] != '', LogAttributes['crashed_version'], toString(AppVersion)),
+         if(LogAttributes['crash_images'] != '', LogAttributes['$exception_list'], substring(LogAttributes['$exception_list'], 1, 12000)), LogAttributes['$raw_user_agent'], LogAttributes['$current_url'],
+         if(${OTEL_SITE}, concat(toString(Browser), ' ', LogAttributes['$browser_version'], ' · ', toString(Os)), concat('macOS ', LogAttributes['$os_version'], ' · ', LogAttributes['arch'])),
+         LogAttributes['$exception_level'], LogAttributes['crash_signal'], LogAttributes['crash_images']
+       FROM ${otelLogs(w.start)}
+       WHERE ${FILTER} AND ${otelDateSpan(w.start)}
+       ORDER BY Timestamp DESC
        LIMIT 3000`,
       signal,
     ),
     query(
-      `SELECT ${WHERE} AS place, ${TYPE} AS type, ${MESSAGE} AS message, count(), min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp))
-       FROM telemetry.events
-       WHERE ${FILTER}
+      `SELECT ${WHERE} AS place, ${TYPE} AS type, ${MESSAGE} AS message, count(), min(toUnixTimestamp64Milli(Timestamp)), max(toUnixTimestamp64Milli(Timestamp))
+       FROM ${otelLogs(DATA_START_MS)}
+       WHERE ${FILTER} AND ${otelDateSpan(DATA_START_MS)}
        GROUP BY place, type, message`,
       signal,
     ),
@@ -129,11 +129,11 @@ export async function errorsExceptions(range: RangeKey, signal?: AbortSignal, zo
 export async function errorsLogs(range: RangeKey, signal?: AbortSignal) {
   const w = windowFor(range);
   const rows = await query(
-    `SELECT source, level, substring(message, 1, 240) AS text, count(), max(toUnixTimestamp64Milli(timestamp))
-     FROM telemetry.logs
-     WHERE ${since(w.start)}
-     GROUP BY source, level, text
-     ORDER BY 4 DESC, 5 DESC, source, level, text
+    `SELECT toString(ServiceName), toString(SeverityText), substring(Body, 1, 240) AS text, count(), max(toUnixTimestamp64Milli(Timestamp))
+     FROM telemetry.otel_logs
+     WHERE Event = '' AND ServiceName NOT IN ('ardia-selftest', 'netnyahoo-selftest') AND ServiceVersion != '0.0.0-selftest' AND ${otelDateSpan(w.start)}
+     GROUP BY ServiceName, SeverityText, text
+     ORDER BY 4 DESC, 5 DESC, 1, 2, text
      LIMIT 60`,
     signal,
   );

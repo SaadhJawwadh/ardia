@@ -85,6 +85,11 @@ pub struct AppCell {
     pub(crate) app: RefCell<App>,
     borrow_origin: Cell<Option<(&'static std::panic::Location<'static>, &'static str)>>,
     work_after_borrow: RefCell<VecDeque<Box<dyn FnOnce(&mut App)>>>,
+    tasks_waiting_for_borrow: RefCell<SlotMap<WaitingTaskId, std::task::Waker>>,
+}
+
+slotmap::new_key_type! {
+    struct WaitingTaskId;
 }
 
 struct AppBorrowError {
@@ -160,6 +165,21 @@ impl AppCell {
         self.run_work_after_borrow();
     }
 
+    fn wake_tasks_waiting_for_borrow(&self) {
+        if self.app.try_borrow_mut().is_err() {
+            return;
+        }
+        let wakers = self
+            .tasks_waiting_for_borrow
+            .borrow_mut()
+            .drain()
+            .map(|(_, waker)| waker)
+            .collect::<Vec<_>>();
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
     fn run_work_after_borrow(&self) {
         if std::thread::panicking() {
             return;
@@ -168,6 +188,7 @@ impl AppCell {
             if self.work_after_borrow.borrow().is_empty() {
                 return;
             }
+            let _wake_after_release = gpui_util::defer(|| self.wake_tasks_waiting_for_borrow());
             let Ok(mut app) = self.app.try_borrow_mut() else {
                 return;
             };
@@ -234,6 +255,7 @@ impl Drop for AppRef<'_> {
             eprintln!("dropped borrow from {thread_id:?}");
         }
         drop(self.borrow.take());
+        self.cell.wake_tasks_waiting_for_borrow();
         self.cell.run_work_after_borrow();
     }
 }
@@ -265,6 +287,7 @@ impl Drop for AppRefMut<'_> {
             eprintln!("dropped {thread_id:?}");
         }
         drop(self.borrow.take());
+        self.cell.wake_tasks_waiting_for_borrow();
         self.cell.run_work_after_borrow();
     }
 }
@@ -275,6 +298,79 @@ pub(crate) fn update_app_when_unborrowed(
 ) {
     if let Some(app) = app.upgrade() {
         app.update_when_unborrowed(work);
+    }
+}
+
+struct BorrowWait {
+    app: Weak<AppCell>,
+    registration: Cell<Option<WaitingTaskId>>,
+}
+
+impl BorrowWait {
+    fn wait_while_borrowed(&self, waker: &std::task::Waker) -> bool {
+        let Some(app) = self.app.upgrade() else {
+            return false;
+        };
+        if app.app.try_borrow_mut().is_ok() {
+            self.forget();
+            return false;
+        }
+        let waker = waker.clone();
+        let mut waiting = app.tasks_waiting_for_borrow.borrow_mut();
+        let replaced = match self
+            .registration
+            .get()
+            .and_then(|registration| waiting.get_mut(registration))
+        {
+            Some(registered) => Some(std::mem::replace(registered, waker)),
+            None => {
+                self.registration.set(Some(waiting.insert(waker)));
+                None
+            }
+        };
+        drop(waiting);
+        drop(replaced);
+        true
+    }
+
+    fn forget(&self) {
+        let Some(registration) = self.registration.take() else {
+            return;
+        };
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let removed = app
+            .tasks_waiting_for_borrow
+            .borrow_mut()
+            .remove(registration);
+        drop(removed);
+    }
+}
+
+impl Drop for BorrowWait {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+pub(crate) fn poll_while_app_unborrowed<R>(
+    app: Weak<AppCell>,
+    future: impl Future<Output = R>,
+) -> impl Future<Output = R> {
+    async move {
+        let mut future = std::pin::pin!(future);
+        let wait = BorrowWait {
+            app,
+            registration: Cell::new(None),
+        };
+        std::future::poll_fn(move |task| {
+            if wait.wait_while_borrowed(task.waker()) {
+                return std::task::Poll::Pending;
+            }
+            future.as_mut().poll(task)
+        })
+        .await
     }
 }
 
@@ -1177,6 +1273,7 @@ impl App {
         let app = Rc::new_cyclic(|this| AppCell {
             borrow_origin: Cell::new(None),
             work_after_borrow: RefCell::new(VecDeque::new()),
+            tasks_waiting_for_borrow: RefCell::new(SlotMap::with_key()),
             app: RefCell::new(App {
                 this: this.clone(),
                 platform: platform.clone(),
@@ -2785,9 +2882,10 @@ impl App {
         R: 'static,
     {
         let mut cx = self.prepare_spawn();
+        let app = cx.app.clone();
 
         self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+            .spawn(poll_while_app_unborrowed(app, async move { f(&mut cx).await }).boxed_local())
     }
 
     /// Spawns the future returned by the given function on the main thread with
@@ -2803,9 +2901,12 @@ impl App {
         };
 
         let mut cx = self.to_async();
+        let app = cx.app.clone();
 
-        self.foreground_executor
-            .spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
+        self.foreground_executor.spawn_with_priority(
+            priority,
+            poll_while_app_unborrowed(app, async move { f(&mut cx).await }).boxed_local(),
+        )
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
@@ -4209,6 +4310,151 @@ mod test {
             move |_| ran.set(ran.get() + 1)
         });
         assert_eq!(ran.get(), 2);
+    }
+
+    #[gpui::test]
+    fn a_foreground_task_polled_inside_an_update_waits_for_the_update_to_end(
+        cx: &mut TestAppContext,
+    ) {
+        let updates = Rc::new(Cell::new(0));
+        let bump = {
+            let updates = updates.clone();
+            move |_: &mut crate::App| updates.set(updates.get() + 1)
+        };
+        let window = cx.add_window(|_, _| crate::EmptyView);
+        let (resume, resumed) = futures::channel::oneshot::channel::<()>();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            cx.spawn({
+                let bump = bump.clone();
+                async move |cx| cx.update(bump)
+            })
+            .detach();
+            cx.spawn_with_priority(crate::Priority::High, {
+                let bump = bump.clone();
+                async move |cx| cx.update(bump)
+            })
+            .detach();
+            cx.to_async()
+                .spawn({
+                    let bump = bump.clone();
+                    async move |cx| cx.update(bump)
+                })
+                .detach();
+            window
+                .spawn(cx, {
+                    let bump = bump.clone();
+                    async move |cx| cx.update(|_, cx| bump(cx))
+                })
+                .detach();
+            window
+                .to_async(cx)
+                .spawn({
+                    let bump = bump.clone();
+                    async move |cx| cx.update(|_, cx| bump(cx))
+                })
+                .detach();
+            cx.spawn({
+                async move |cx| {
+                    resumed.await.ok();
+                    cx.update(bump)
+                }
+            })
+            .detach();
+            cx.background_executor().run_until_parked();
+            assert_eq!(updates.get(), 0);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(updates.get(), 5);
+
+        cx.update(|cx| {
+            resume.send(()).unwrap();
+            cx.background_executor().run_until_parked();
+            assert_eq!(updates.get(), 5);
+        });
+        cx.run_until_parked();
+        assert_eq!(updates.get(), 6);
+    }
+
+    #[gpui::test]
+    fn a_task_waiting_for_a_panicked_update_runs_once_the_panic_is_caught(cx: &mut TestAppContext) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let app = cx.app.clone();
+        let ran = Rc::new(Cell::new(false));
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            cx.update(|cx| {
+                cx.spawn({
+                    let ran = ran.clone();
+                    async move |cx| cx.update(|_| ran.set(true))
+                })
+                .detach();
+                cx.background_executor().run_until_parked();
+                assert_eq!(app.tasks_waiting_for_borrow.borrow().len(), 1);
+                panic!("the update panicked");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(app.tasks_waiting_for_borrow.borrow().is_empty());
+        cx.run_until_parked();
+        assert!(ran.get());
+    }
+
+    #[gpui::test]
+    fn a_task_waiting_on_a_panicked_deferred_callback_runs_once_the_panic_is_caught(
+        cx: &mut TestAppContext,
+    ) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let app = cx.app.clone();
+        let ran = Rc::new(Cell::new(false));
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            app.update_when_unborrowed({
+                let app = app.clone();
+                let ran = ran.clone();
+                move |cx| {
+                    cx.spawn(async move |cx| cx.update(|_| ran.set(true)))
+                        .detach();
+                    cx.background_executor().run_until_parked();
+                    assert_eq!(app.tasks_waiting_for_borrow.borrow().len(), 1);
+                    panic!("the deferred callback panicked");
+                }
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(app.tasks_waiting_for_borrow.borrow().is_empty());
+        cx.run_until_parked();
+        assert!(ran.get());
+    }
+
+    #[gpui::test]
+    fn a_waiting_task_keeps_one_registration_and_drops_it_when_cancelled(cx: &mut TestAppContext) {
+        let app = cx.app.clone();
+        let ran = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let task = cx.spawn({
+                let ran = ran.clone();
+                async move |cx| cx.update(|_| ran.set(true))
+            });
+            cx.background_executor().run_until_parked();
+            assert_eq!(app.tasks_waiting_for_borrow.borrow().len(), 1);
+            let waker = app
+                .tasks_waiting_for_borrow
+                .borrow()
+                .values()
+                .next()
+                .cloned()
+                .unwrap();
+            waker.wake();
+            cx.background_executor().run_until_parked();
+            assert_eq!(app.tasks_waiting_for_borrow.borrow().len(), 1);
+            drop(task);
+            cx.background_executor().run_until_parked();
+            assert!(app.tasks_waiting_for_borrow.borrow().is_empty());
+        });
+        cx.run_until_parked();
+        assert!(!ran.get());
     }
 
     #[gpui::test]

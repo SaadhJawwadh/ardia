@@ -170,6 +170,7 @@ class DictValue {
   ConstIterator begin() const { return ConstIterator(entries_.begin()); }
   ConstIterator end() const { return ConstIterator(entries_.end()); }
   size_t size() const { return entries_.size(); }
+  bool empty() const { return entries_.empty(); }
 
  private:
   Entries entries_;
@@ -203,6 +204,8 @@ class ListValue {
     }
     return false;
   }
+  Value& front() { return items_.front(); }
+  const Value& front() const { return items_.front(); }
   Value& operator[](size_t i) { return items_[i]; }
   const Value& operator[](size_t i) const { return items_[i]; }
   auto begin() { return items_.begin(); }

@@ -19,6 +19,8 @@
 extern void (*g_ardia_wayland_after_dispatch)();
 extern void (*g_ardia_wayland_hosted_page_focused)(void* page_surface);
 extern void (*g_ardia_wayland_hosted_page_gone)(void* page_surface);
+extern void (*g_ardia_wayland_hosted_page_committed)(void* page_surface,
+                                                     uint64_t seq);
 extern bool (*g_ardia_wayland_hosted_key_claimed)(uint32_t time, uint32_t key);
 
 namespace ui {
@@ -33,6 +35,8 @@ bool ArdiaWaylandHostedAttach(gfx::AcceleratedWidget widget,
                               int offset_y_dip);
 void ArdiaWaylandHostedDetach(gfx::AcceleratedWidget widget);
 void ArdiaWaylandHostedDismissPopups(gfx::AcceleratedWidget widget);
+void ArdiaWaylandHostedExpectCommit(gfx::AcceleratedWidget widget,
+                                    uint64_t seq);
 void ArdiaWaylandHostedSetClip(gfx::AcceleratedWidget widget,
                                int x_dip,
                                int y_dip,
@@ -196,7 +200,8 @@ bool PlaceWaylandPage(BrowserWindowInterface* browser,
                       uint64_t parent,
                       const gfx::Rect& frame,
                       const gfx::Rect& clip_in_frame,
-                      double scale) {
+                      double scale,
+                      uint64_t seq) {
 #if BUILDFLAG(SUPPORTS_OZONE_WAYLAND)
   const std::optional<WaylandHostWindow> host = WaylandHostOf(parent);
   const gfx::AcceleratedWidget widget = WidgetOf(browser);
@@ -216,6 +221,9 @@ bool PlaceWaylandPage(BrowserWindowInterface* browser,
   }
   ui::ArdiaWaylandHostedSetClip(widget, clip_in_frame.x(), clip_in_frame.y(),
                                 clip_in_frame.width(), clip_in_frame.height());
+  if (seq != 0) {
+    ui::ArdiaWaylandHostedExpectCommit(widget, seq);
+  }
   return true;
 #else
   return false;
@@ -291,6 +299,7 @@ void InstallWaylandHooks(const WaylandHooks& hooks) {
   g_ardia_wayland_after_dispatch = hooks.after_dispatch;
   g_ardia_wayland_hosted_page_focused = hooks.page_focused;
   g_ardia_wayland_hosted_page_gone = hooks.page_gone;
+  g_ardia_wayland_hosted_page_committed = hooks.page_committed;
   g_ardia_wayland_hosted_key_claimed =
       hooks.after_dispatch ? &KeyClaimedByApp : nullptr;
 #endif

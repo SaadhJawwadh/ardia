@@ -1,23 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ardia_shell::{DirectorySource, MountSpec, RuntimeConfig, ShellRuntime, ThemePalette};
+use ardia_shell::{DirectorySource, RuntimeConfig, ShellRuntime, ThemePalette};
 use ardia_telemetry::plugins_v3::{self as telemetry, Event, Failure, Timing};
-use ardia_ui::chrome_slots::SlotId;
-use ardia_ui::plugins::disclosure::{AccessDisclosure, AccessToggle, ToggleState};
 use ardia_ui::shell_widgets::{WidgetPolicy, plugin_widgets};
 use parking_lot::{Mutex, RwLock};
-use serde_json::json;
 
 use super::discovery::{self, Found, Source};
 use super::env::V3Env;
 use super::grants::{self, GrantBook};
 use super::host::{self, CtxParts, PluginCtx, ThemeInfo};
-use super::manifest::{MANIFEST_FILE, ManifestV3, valid_id};
-use super::ui::{DockMount, ShortcutBind, SlotMount, UiOp, UiSink, ViewMount};
+use super::manifest::ManifestV3;
+use super::pillars::{self, Pillars};
+use super::ui::{UiOp, UiSink};
 
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,8 +23,21 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
 pub const CLOSING: &str = "Ardia is closing";
 pub const STALE_REVIEW: &str =
     "It changed while you were reviewing it. Review the updated card first, then turn it on.";
-pub const MAX_INSTALL_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_INSTALL_FILES: usize = 4096;
+
+#[path = "manager_ops.rs"]
+mod ops;
+#[path = "manager_park.rs"]
+mod park;
+#[path = "manager_safe.rs"]
+mod safe;
+
+#[path = "manager_catalog.rs"]
+mod catalog;
+#[path = "manager_delivery.rs"]
+mod delivery;
+
+pub use ops::theme_info;
+pub use safe::Inspected;
 
 pub struct ManagerConfig {
     pub data_dir: PathBuf,
@@ -40,6 +51,7 @@ struct Running {
     runtime: ShellRuntime,
     source: Source,
     dir: PathBuf,
+    pillars: Option<Arc<Pillars>>,
 }
 
 struct Entry {
@@ -49,12 +61,40 @@ struct Entry {
     announced: bool,
 }
 
+#[derive(Clone, Default)]
+struct PushedPalette {
+    palette: Option<ThemePalette>,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IntactCacheEntry {
+    digest: String,
+    stamp: super::official::TreeStamp,
+    intact: bool,
+    verified_at: Instant,
+}
+
+impl IntactCacheEntry {
+    fn is_fresh(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = self.verified_at;
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            self.verified_at.elapsed() < std::time::Duration::from_secs(30)
+        }
+    }
+}
+
 pub struct Manager {
     config: ManagerConfig,
     env: Arc<dyn V3Env>,
     ui: Arc<dyn UiSink>,
     theme: Arc<RwLock<ThemeInfo>>,
-    palette: RwLock<Option<ThemePalette>>,
+    palette: RwLock<PushedPalette>,
     book: Mutex<GrantBook>,
     plugins: Mutex<BTreeMap<String, Entry>>,
     lifecycle: Mutex<()>,
@@ -62,6 +102,17 @@ pub struct Manager {
     pending_work: AtomicUsize,
     folder_watch: Mutex<Option<Arc<crate::folder_watch::FolderWatcher>>>,
     cdp_routes: Arc<host::cdp::Routes>,
+    pillar_shared: Arc<pillars::Shared>,
+    safe_mode: Mutex<Option<super::safe_mode::SafeModeReason>>,
+    safe_mode_wish: Mutex<Option<super::safe_mode::SafeModeWish>>,
+    reload_times: Mutex<BTreeMap<String, f64>>,
+    hot: Mutex<Option<Arc<super::hot_reload::HotReloader>>>,
+    programs: Arc<super::programs::Linker>,
+    official_installs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    official_transport: Mutex<Option<Arc<dyn crate::plugins::official::Download>>>,
+    intact_cache: Mutex<BTreeMap<String, IntactCacheEntry>>,
+    #[cfg(test)]
+    intact_hash_passes: AtomicUsize,
 }
 
 struct WorkGuard(Arc<Manager>);
@@ -79,31 +130,6 @@ impl Drop for WorkGuard {
     }
 }
 
-fn hex(color: gpui::Hsla) -> String {
-    let rgba = gpui::Rgba::from(color);
-    let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!(
-        "#{:02x}{:02x}{:02x}{:02x}",
-        byte(rgba.r),
-        byte(rgba.g),
-        byte(rgba.b),
-        byte(rgba.a)
-    )
-}
-
-pub fn theme_info(palette: &ThemePalette, dark: bool, revision: u64) -> ThemeInfo {
-    let mut tokens: Vec<(String, String)> = palette
-        .names()
-        .filter_map(|name| palette.get(name).map(|color| (name.to_owned(), hex(color))))
-        .collect();
-    tokens.sort();
-    ThemeInfo {
-        dark,
-        tokens,
-        revision,
-    }
-}
-
 impl Manager {
     pub fn new(config: ManagerConfig, env: Arc<dyn V3Env>, ui: Arc<dyn UiSink>) -> Arc<Manager> {
         let book = if config.persist_grants {
@@ -111,12 +137,22 @@ impl Manager {
         } else {
             GrantBook::in_memory()
         };
+        let pillar_shared =
+            pillars::Shared::new(&config.data_dir, Arc::clone(&env), config.persist_grants);
+        let programs = Arc::new(super::programs::Linker::new(
+            &config.data_dir,
+            config.isolated,
+        ));
+        let official_transport = (!config.isolated).then(|| {
+            Arc::new(crate::plugins::official::HttpDownload)
+                as Arc<dyn crate::plugins::official::Download>
+        });
         Arc::new(Manager {
             config,
             env,
             ui,
             theme: Arc::new(RwLock::new(theme_info(&ThemePalette::default(), true, 0))),
-            palette: RwLock::new(None),
+            palette: RwLock::new(PushedPalette::default()),
             book: Mutex::new(book),
             plugins: Mutex::new(BTreeMap::new()),
             lifecycle: Mutex::new(()),
@@ -124,6 +160,17 @@ impl Manager {
             pending_work: AtomicUsize::new(0),
             folder_watch: Mutex::new(None),
             cdp_routes: Arc::default(),
+            pillar_shared,
+            safe_mode: Mutex::new(None),
+            safe_mode_wish: Mutex::new(None),
+            reload_times: Mutex::new(BTreeMap::new()),
+            hot: Mutex::new(None),
+            programs,
+            official_installs: Mutex::new(BTreeMap::new()),
+            official_transport: Mutex::new(official_transport),
+            intact_cache: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            intact_hash_passes: AtomicUsize::new(0),
         })
     }
 
@@ -132,89 +179,75 @@ impl Manager {
         self.pending_work.load(Ordering::Acquire) == 0
     }
 
+    #[cfg(test)]
+    pub fn intact_hash_passes(&self) -> usize {
+        self.intact_hash_passes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn reset_intact_hash_passes(&self) {
+        self.intact_hash_passes.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn theme_snapshot(&self) -> (ThemeInfo, Option<ThemePalette>, u64) {
+        let pushed = self.palette.read();
+        (
+            self.theme.read().clone(),
+            pushed.palette.clone(),
+            pushed.revision,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn runtime_palette(&self, id: &str) -> Option<Arc<ardia_shell::ThemePalette>> {
+        self.plugins
+            .lock()
+            .get(id)
+            .and_then(|entry| entry.running.as_ref())
+            .map(|running| running.runtime.palette())
+    }
+
     pub fn roots(&self) -> [(PathBuf, Source); 2] {
         discovery::roots(&self.config.data_dir, &self.config.config_dir)
-    }
-
-    fn watched_paths(&self) -> Vec<String> {
-        let mut all = Vec::new();
-        for (root, _) in self.roots() {
-            let shown = root.to_string_lossy().into_owned();
-            if !all.contains(&shown) {
-                all.push(shown);
-            }
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let linked = std::fs::symlink_metadata(&path)
-                        .is_ok_and(|meta| meta.file_type().is_symlink());
-                    if let Some(target) =
-                        linked.then(|| std::fs::canonicalize(&path).ok()).flatten()
-                    {
-                        let target = target.to_string_lossy().into_owned();
-                        if !all.contains(&target) {
-                            all.push(target);
-                        }
-                    }
-                }
-            }
-        }
-        all.sort();
-        all
-    }
-
-    pub fn watch_folders(self: &Arc<Self>) {
-        if self.closing() {
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        let telemetry = ardia_telemetry::scope::Carried::here();
-        let watcher = Arc::new(crate::folder_watch::FolderWatcher::new(Box::new(
-            move |_changed| {
-                if let Some(manager) = weak.upgrade()
-                    && !manager.closing()
-                {
-                    telemetry.run(|| {
-                        manager.discover();
-                        manager.env.changed();
-                        let current = manager.folder_watch.lock().clone();
-                        if let Some(watcher) = current {
-                            watcher.watch(manager.watched_paths());
-                        }
-                    });
-                }
-            },
-        )));
-        watcher.watch(self.watched_paths());
-        let previous = {
-            let mut slot = self.folder_watch.lock();
-            if self.closing() {
-                drop(slot);
-                watcher.stop();
-                return;
-            }
-            slot.replace(watcher)
-        };
-        if let Some(previous) = previous {
-            previous.stop();
-        }
     }
 
     pub fn start(self: &Arc<Self>) {
         let started = Instant::now();
         self.discover();
+        self.warm_intact_cache();
+        self.recover_parked();
         telemetry::took(Timing::Discovery, started.elapsed());
+        let keep: BTreeSet<String> = self
+            .ids()
+            .into_iter()
+            .filter(|id| {
+                self.effective(id)
+                    .is_some_and(|effective| effective.enabled)
+            })
+            .collect();
+        self.pillar_shared.reconcile_orphans(keep);
+        self.pillar_shared.set_safe(self.refuses_in_safe_mode());
+        self.reconcile_programs_at_start();
+        self.migrate_at_start();
         for id in self.ids() {
-            if self
-                .effective(&id)
-                .is_some_and(|effective| effective.enabled)
+            if !self.refuses_in_safe_mode()
+                && self
+                    .effective(&id)
+                    .is_some_and(|effective| effective.enabled)
                 && let Err(problem) = self.enable(&id)
             {
                 log::warn!(target: "ardia_app::plugins::v3", "{id} didn't start: {problem}");
             }
         }
         self.watch_folders();
+        self.start_hot_reload();
         self.env.changed();
+        self.upgrade_legacy_officials();
+    }
+
+    pub fn profiles_changed(&self) {
+        self.pillar_shared.profiles_changed();
     }
 
     pub fn discover(&self) {
@@ -223,10 +256,11 @@ impl Manager {
     }
 
     fn discover_locked(&self) {
-        let found = discovery::discover(&self.roots());
+        let found = self.discovered();
         let listed: BTreeSet<String> = found.iter().map(|found| found.id.clone()).collect();
         let mut fresh = Vec::new();
         let mut stale = Vec::new();
+        let mut dropped = Vec::new();
         {
             let book = self.book.lock();
             let mut plugins = self.plugins.lock();
@@ -236,7 +270,13 @@ impl Manager {
                     .filter(|(id, entry)| entry.running.is_some() && !listed.contains(*id))
                     .map(|(id, _)| id.clone()),
             );
-            plugins.retain(|id, entry| entry.running.is_some() || listed.contains(id));
+            plugins.retain(|id, entry| {
+                let kept = entry.running.is_some() || listed.contains(id);
+                if !kept {
+                    dropped.push(id.clone());
+                }
+                kept
+            });
             for found in found {
                 let problems = found.manifest.as_ref().err().cloned().unwrap_or_default();
                 if !problems.is_empty() {
@@ -278,10 +318,11 @@ impl Manager {
                 }
             }
         }
+        for id in &dropped {
+            self.retire_leftovers(id);
+        }
         for id in &stale {
-            if self.disable_locked(id) {
-                log::warn!(target: "ardia_app::plugins::v3", "{id} stopped: its plugin.json changed, so it needs a fresh review");
-            }
+            self.stop_stale(id);
         }
         if !stale.is_empty() {
             self.plugins
@@ -339,8 +380,19 @@ impl Manager {
     }
 
     fn enable_locked(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let started = self.start_locked(id);
+        if started.is_err() && !self.closing() {
+            self.refresh_hot();
+        }
+        started
+    }
+
+    fn start_locked(self: &Arc<Self>, id: &str) -> Result<(), String> {
         if self.closing() {
             return Err(CLOSING.into());
+        }
+        if self.refuses_in_safe_mode() {
+            return Err(super::safe_mode::SAFE_MODE_ON.into());
         }
         if self.is_running(id) {
             return Ok(());
@@ -358,6 +410,7 @@ impl Manager {
                 .map_err(|problems| problems.join("; "))?;
             (entry.found.dir.clone(), entry.found.source, manifest)
         };
+        let manifest = self.runtime_manifest(id, &dir, manifest)?;
         let effective = {
             let book = self.book.lock();
             let grants = book
@@ -383,7 +436,27 @@ impl Manager {
             theme: Arc::clone(&self.theme),
             cdp_routes: Arc::clone(&self.cdp_routes),
         });
-        let modules = host::modules(&ctx);
+        let pillars = if pillars::wanted(&manifest) {
+            match Pillars::new(&ctx, &self.pillar_shared) {
+                Ok(pillars) => {
+                    pillars.prime();
+                    let parked = Arc::clone(&pillars);
+                    ctx.teardown.on_close(Box::new(move || parked.park()));
+                    Some(pillars)
+                }
+                Err(problem) => {
+                    ctx.teardown.close();
+                    if let Some(entry) = self.plugins.lock().get_mut(id) {
+                        entry.problems = vec![problem.clone()];
+                    }
+                    return Err(problem);
+                }
+            }
+        } else {
+            None
+        };
+        let mut modules = host::modules(&ctx, pillars.as_ref());
+        modules.extend(self.programs_module(&ctx));
         let widgets = plugin_widgets(&WidgetPolicy {
             tab_viewport: effective.tab_viewport,
             webview_origins: if effective.webview_origins {
@@ -396,7 +469,8 @@ impl Manager {
             .widgets(Arc::new(widgets))
             .carry(crate::counted::stamp, crate::counted::deliver_stamped);
         config.thread_name = format!("ardia-plugin-{id}");
-        if let Some(palette) = self.palette.read().clone() {
+        let started_palette = self.palette.read().clone();
+        if let Some(palette) = started_palette.palette.clone() {
             config = config.palette(palette);
         }
         for module in &modules {
@@ -430,6 +504,7 @@ impl Manager {
             return Err(problem);
         }
         self.mount_contributions(&ctx, &runtime);
+        let current_palette = self.palette.read();
         let mut plugins = self.plugins.lock();
         let refused = if self.closing() {
             Some(CLOSING.to_owned())
@@ -440,6 +515,7 @@ impl Manager {
         };
         if let Some(problem) = refused {
             drop(plugins);
+            drop(current_palette);
             ctx.teardown.close();
             self.ui.send(UiOp::Release { owner: ctx.owner() });
             ctx.detach();
@@ -450,6 +526,7 @@ impl Manager {
             });
             return Err(problem);
         }
+        let joined = (Arc::clone(&ctx), runtime.clone());
         if let Some(entry) = plugins.get_mut(id) {
             entry.problems.clear();
             entry.running = Some(Running {
@@ -457,68 +534,28 @@ impl Manager {
                 runtime,
                 source,
                 dir,
+                pillars: pillars.clone(),
             });
         }
         drop(plugins);
+        if current_palette.revision != started_palette.revision
+            && let Some(palette) = current_palette.palette.clone()
+        {
+            let (ctx, runtime) = joined;
+            runtime.set_palette(palette);
+            let info = self.theme.read().to_json();
+            ctx.emit(host::theme::MODULE, host::theme::CHANGED, &info);
+        }
+        drop(current_palette);
+        self.env.theme_stale();
+        if let Some(pillars) = &pillars {
+            pillars.start();
+        }
+        self.refresh_hot();
+        self.link_programs(id);
         telemetry::note(Event::Enabled);
         telemetry::took(Timing::Enable, started.elapsed());
         Ok(())
-    }
-
-    fn mount_contributions(&self, ctx: &Arc<PluginCtx>, runtime: &ShellRuntime) {
-        let owner = ctx.owner();
-        let manifest = &ctx.manifest;
-        if ctx.effective.private_windows {
-            self.ui.send(UiOp::PrivateWindows {
-                owner: owner.clone(),
-                allowed: true,
-            });
-        }
-        let live = Some(Arc::downgrade(ctx));
-        let view = |path: &str, export: &str| ViewMount {
-            owner: owner.clone(),
-            runtime: runtime.clone(),
-            spec: MountSpec::new(path).export(export),
-            live: live.clone(),
-        };
-        for dock in &manifest.docks {
-            self.ui.send(UiOp::Dock(
-                Box::new(DockMount {
-                    view: view(&dock.view, &dock.export),
-                    id: dock.id.clone(),
-                    title: dock.title.clone(),
-                    edge: dock.edge,
-                }),
-                None,
-            ));
-        }
-        for slot in &manifest.slots {
-            if slot.slot == SlotId::WindowRoot && !ctx.effective.window_root {
-                continue;
-            }
-            self.ui.send(UiOp::Slot(
-                Box::new(SlotMount {
-                    view: view(&slot.view, &slot.export),
-                    slot: slot.slot,
-                    mode: slot.mode,
-                    priority: slot.priority,
-                    policy: host::chrome::policy(ctx),
-                }),
-                None,
-            ));
-        }
-        for shortcut in &manifest.shortcuts {
-            self.ui.send(UiOp::Bind(
-                Box::new(ShortcutBind {
-                    owner: owner.clone(),
-                    command: shortcut.command.clone(),
-                    keys: shortcut.keys.clone(),
-                    when: shortcut.when.clone(),
-                    live: live.clone(),
-                }),
-                None,
-            ));
-        }
     }
 
     pub fn disable(&self, id: &str) -> bool {
@@ -526,355 +563,40 @@ impl Manager {
         self.disable_locked(id)
     }
 
-    fn disable_locked(&self, id: &str) -> bool {
+    fn stop_locked(&self, id: &str, retire: bool) -> bool {
         let running = self
             .plugins
             .lock()
             .get_mut(id)
             .and_then(|entry| entry.running.take());
-        let Some(Running { ctx, runtime, .. }) = running else {
+        let Some(Running {
+            ctx,
+            runtime,
+            pillars,
+            ..
+        }) = running
+        else {
             return false;
         };
         let started = Instant::now();
+        if let Some(pillars) = pillars.filter(|_| retire) {
+            pillars.retire();
+        }
         ctx.teardown.close();
         self.ui.send(UiOp::Release { owner: ctx.owner() });
         ctx.detach();
         if !runtime.shutdown(STOP_TIMEOUT) {
             telemetry::failed(Failure::Teardown);
         }
+        self.refresh_hot();
         telemetry::note(Event::Disabled);
         telemetry::took(Timing::Teardown, started.elapsed());
         true
     }
 
-    pub fn reload(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let _serial = self.lifecycle.lock();
-        self.disable_locked(id);
-        self.discover_locked();
-        telemetry::note(Event::Reloaded);
-        self.enable_locked(id)
-    }
-
-    pub fn set_grant(&self, id: &str, toggle: AccessToggle, on: bool) -> Result<bool, String> {
-        self.grant(id, toggle, on, None)
-    }
-
-    fn grant(
-        &self,
-        id: &str,
-        toggle: AccessToggle,
-        on: bool,
-        reviewed: Option<&str>,
-    ) -> Result<bool, String> {
-        let mut book = self.book.lock();
-        let manifest = self.manifest(id);
-        if on && let Some(reviewed) = reviewed {
-            let matches = |manifest: &ManifestV3| manifest.capability_hash() == reviewed;
-            let on_disk = self
-                .folder(id)
-                .and_then(|dir| discovery::load(&dir, id))
-                .and_then(Result::ok);
-            if !manifest.as_ref().is_some_and(matches) || !on_disk.as_ref().is_some_and(matches) {
-                return Err(STALE_REVIEW.to_owned());
-            }
-        }
-        let changed = match manifest {
-            Some(manifest) => book.set(&manifest, toggle, on),
-            None if toggle == AccessToggle::Enabled && !on => book.turn_off(id),
-            None => Ok(false),
-        };
-        drop(book);
-        if changed == Ok(true) {
-            telemetry::note(Event::GrantChanged);
-        }
-        changed
-    }
-
-    pub fn set_toggle(
-        self: &Arc<Self>,
-        id: &str,
-        toggle: AccessToggle,
-        on: bool,
-        reviewed: &str,
-    ) -> bool {
-        let saved = self.grant(id, toggle, on, Some(reviewed));
-        match &saved {
-            Err(problem) if problem == STALE_REVIEW => {
-                self.env.toast("Plugin access wasn't saved", STALE_REVIEW);
-                self.env.changed();
-                self.refresh_in_background();
-                return false;
-            }
-            Err(problem) => self.report(id, problem),
-            Ok(_) => {}
-        }
-        let stops_a_running_one = toggle == AccessToggle::Enabled && !on && self.is_running(id);
-        if saved == Ok(false) && !stops_a_running_one {
-            return false;
-        }
-        let guard = WorkGuard::enter(self);
-        let id = id.to_owned();
-        let applied =
-            crate::counted::thread_under("ardia-plugins-v3", crate::counted::token(), move || {
-                let guard = guard;
-                if let Err(problem) = guard.0.reconcile(&id) {
-                    log::warn!(target: "ardia_app::plugins::v3", "{id}: {problem}");
-                }
-                guard.0.env.changed();
-            });
-        if applied.is_err() {
-            log::warn!(target: "ardia_app::plugins::v3", "couldn't apply a plugin grant change");
-        }
-        true
-    }
-
-    fn refresh_in_background(self: &Arc<Self>) {
-        let guard = WorkGuard::enter(self);
-        let spawned =
-            crate::counted::thread_under("ardia-plugins-v3", crate::counted::token(), move || {
-                let guard = guard;
-                guard.0.discover();
-                guard.0.env.changed();
-            });
-        if spawned.is_err() {
-            log::warn!(target: "ardia_app::plugins::v3", "couldn't refresh plugin manifests");
-        }
-    }
-
-    fn report(&self, id: &str, problem: &str) {
-        if let Some(entry) = self.plugins.lock().get_mut(id)
-            && !entry.problems.iter().any(|known| known == problem)
-        {
-            entry.problems.push(problem.to_owned());
-        }
-        self.env.toast("Plugin access wasn't saved", problem);
-        self.env.changed();
-    }
-
-    pub fn reconcile(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let _serial = self.lifecycle.lock();
-        self.reconcile_locked(id)
-    }
-
-    fn reconcile_locked(self: &Arc<Self>, id: &str) -> Result<(), String> {
-        let wanted = self
-            .manifest(id)
-            .and_then(|manifest| Some((self.effective(id)?, manifest)))
-            .filter(|(effective, _)| effective.enabled);
-        match (wanted, self.running(id)) {
-            (Some((effective, manifest)), Some(ctx)) => {
-                if ctx.effective == effective && ctx.manifest == manifest {
-                    return Ok(());
-                }
-                self.disable_locked(id);
-                self.enable_locked(id)
-            }
-            (Some(_), None) => self.enable_locked(id),
-            (None, Some(_)) => {
-                self.disable_locked(id);
-                Ok(())
-            }
-            (None, None) => Ok(()),
-        }
-    }
-
-    pub fn install_from(self: &Arc<Self>, source: &Path) -> Result<String, String> {
-        let text = discovery::read_manifest_text(source)
-            .ok_or_else(|| format!("{} has no readable {MANIFEST_FILE}", source.display()))?;
-        let manifest = super::manifest::parse(&text).map_err(|problems| problems.join("; "))?;
-        let target = self.roots()[0].0.join(&manifest.id);
-        let _serial = self.lifecycle.lock();
-        self.disable_locked(&manifest.id);
-        let staged = target.with_extension("installing");
-        let _ = std::fs::remove_dir_all(&staged);
-        let mut budget = (MAX_INSTALL_BYTES, MAX_INSTALL_FILES);
-        copy_tree(source, &staged, &mut budget).inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&staged);
-        })?;
-        let _ = std::fs::remove_dir_all(&target);
-        std::fs::rename(&staged, &target).map_err(|error| error.to_string())?;
-        self.discover_locked();
-        self.env.changed();
-        Ok(manifest.id)
-    }
-
-    pub fn uninstall(&self, id: &str) -> Result<(), String> {
-        if !valid_id(id) {
-            return Err(format!("{id:?} isn't a plugin id"));
-        }
-        let _serial = self.lifecycle.lock();
-        self.disable_locked(id);
-        let installed = self.roots()[0].0.join(id);
-        if installed.is_dir() {
-            std::fs::remove_dir_all(&installed).map_err(|error| error.to_string())?;
-        }
-        let forgotten = self.book.lock().forget(id);
-        self.plugins.lock().remove(id);
-        self.discover_locked();
-        self.env.changed();
-        forgotten
-    }
-
     fn closing(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
-
-    pub fn shutdown(&self) -> usize {
-        self.stopped.store(true, Ordering::Release);
-        let deadline = Instant::now() + SHUTDOWN_BUDGET;
-        let watcher = self.folder_watch.lock().take();
-        let (stopped, waiting) = std::sync::mpsc::channel();
-        let mut stopping = 0;
-        if let Some(watcher) = watcher {
-            let stopped = stopped.clone();
-            let started = crate::counted::thread_under(
-                "ardia-plugins-v3-unwatch",
-                crate::counted::token(),
-                move || {
-                    watcher.stop();
-                    drop(watcher);
-                    let _ = stopped.send(());
-                },
-            );
-            stopping += usize::from(started.is_ok());
-        }
-        let serial = self.lifecycle.try_lock_until(deadline);
-        if serial.is_none() {
-            log::warn!(target: "ardia_app::plugins::v3", "a plugin was still starting when Ardia closed");
-        }
-        let all: Vec<Running> = self
-            .plugins
-            .lock()
-            .values_mut()
-            .filter_map(|entry| entry.running.take())
-            .collect();
-        let count = all.len();
-        for Running { ctx, runtime, .. } in all {
-            let ui = Arc::clone(&self.ui);
-            let stopped = stopped.clone();
-            let started = crate::counted::thread_under(
-                "ardia-plugins-v3-stop",
-                crate::counted::token(),
-                move || {
-                    ctx.teardown.close();
-                    ui.send(UiOp::Release { owner: ctx.owner() });
-                    ctx.detach();
-                    runtime.shutdown(STOP_TIMEOUT);
-                    let _ = stopped.send(());
-                },
-            );
-            stopping += usize::from(started.is_ok());
-        }
-        drop(stopped);
-        for _ in 0..stopping {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if waiting.recv_timeout(left).is_err() {
-                break;
-            }
-        }
-        drop(serial);
-        if count > 0 {
-            telemetry::note_many(Event::ShutDown, count as u64);
-        }
-        count
-    }
-
-    pub fn route_cdp(&self, payload: &serde_json::Value) -> bool {
-        self.cdp_routes.route(payload)
-    }
-
-    pub fn fire(&self, owner: &str, command: &str) -> bool {
-        let Some(ctx) = host::id_of_owner(owner).and_then(|id| self.running(id)) else {
-            return false;
-        };
-        let payload = json!({ "command": command });
-        let shortcut = ctx.emit(host::shortcuts::MODULE, host::shortcuts::FIRED, &payload);
-        let chrome = ctx.emit(host::chrome::MODULE, host::chrome::COMMAND, &payload);
-        shortcut || chrome
-    }
-
-    pub fn set_theme(&self, palette: ThemePalette, dark: bool) -> bool {
-        let revision = self.theme.read().revision + 1;
-        let info = theme_info(&palette, dark, revision);
-        {
-            let mut theme = self.theme.write();
-            if theme.dark == info.dark && theme.tokens == info.tokens {
-                return false;
-            }
-            *theme = info.clone();
-        }
-        *self.palette.write() = Some(palette.clone());
-        let running: Vec<(Arc<PluginCtx>, ShellRuntime)> = self
-            .plugins
-            .lock()
-            .values()
-            .filter_map(|entry| {
-                entry
-                    .running
-                    .as_ref()
-                    .map(|running| (Arc::clone(&running.ctx), running.runtime.clone()))
-            })
-            .collect();
-        for (ctx, runtime) in running {
-            runtime.set_palette(palette.clone());
-            ctx.emit(host::theme::MODULE, host::theme::CHANGED, &info.to_json());
-        }
-        true
-    }
-
-    pub fn has_running(&self) -> bool {
-        self.plugins
-            .lock()
-            .values()
-            .any(|entry| entry.running.is_some())
-    }
-
-    pub fn disclosures(&self) -> Vec<AccessDisclosure> {
-        let book = self.book.lock();
-        self.plugins
-            .lock()
-            .values()
-            .map(|entry| {
-                let mut card = match entry.found.manifest.as_ref() {
-                    Ok(manifest) => AccessDisclosure {
-                        id: manifest.id.clone(),
-                        title: manifest.name.clone(),
-                        version: manifest.version.clone(),
-                        description: manifest.description.clone(),
-                        items: grants::access_items(manifest),
-                        toggles: grants::toggles(manifest, book.get(&manifest.id)),
-                        running: entry.running.is_some(),
-                        needs_review: (entry.announced && book.get(&manifest.id).is_none())
-                            || grants::needs_review(manifest, book.get(&manifest.id)),
-                        problems: entry.problems.clone(),
-                        capability_hash: manifest.capability_hash(),
-                    },
-                    Err(problems) => AccessDisclosure {
-                        id: entry.found.id.clone(),
-                        title: entry.found.id.clone(),
-                        problems: problems.clone(),
-                        ..AccessDisclosure::default()
-                    },
-                };
-                if entry.running.is_some() {
-                    keep_off_switch(&mut card);
-                }
-                card
-            })
-            .collect()
-    }
-}
-
-fn keep_off_switch(card: &mut AccessDisclosure) {
-    card.running = true;
-    let on = ToggleState {
-        toggle: AccessToggle::Enabled,
-        on: true,
-        available: true,
-    };
-    card.toggles
-        .retain(|state| state.toggle != AccessToggle::Enabled);
-    card.toggles.insert(0, on);
 }
 
 fn still_approved(found: &Found, running: &Running, grants: Option<&grants::Grants>) -> bool {
@@ -884,34 +606,4 @@ fn still_approved(found: &Found, running: &Running, grants: Option<&grants::Gran
             manifest.capability_hash() == running.ctx.manifest.capability_hash()
                 && grants.is_some_and(|grants| grants::effective(manifest, grants).enabled)
         })
-}
-
-fn copy_tree(from: &Path, to: &Path, budget: &mut (u64, usize)) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|error| error.to_string())?;
-    for entry in std::fs::read_dir(from).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let kind = entry.file_type().map_err(|error| error.to_string())?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if budget.1 == 0 {
-            return Err(format!("a plugin holds at most {MAX_INSTALL_FILES} files"));
-        }
-        budget.1 -= 1;
-        if kind.is_dir() {
-            copy_tree(&entry.path(), &to.join(&name), budget)?;
-        } else if kind.is_file() {
-            let size = entry.metadata().map_err(|error| error.to_string())?.len();
-            if size > budget.0 {
-                return Err(format!(
-                    "a plugin holds at most {} MB",
-                    MAX_INSTALL_BYTES / 1024 / 1024
-                ));
-            }
-            budget.0 -= size;
-            std::fs::copy(entry.path(), to.join(&name)).map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(())
 }

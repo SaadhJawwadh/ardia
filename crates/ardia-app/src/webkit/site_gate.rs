@@ -113,6 +113,17 @@ pub fn pending() -> usize {
     GATES.with(|gates| gates.borrow().1.len())
 }
 
+pub fn drain_on_exit() {
+    let parked: Vec<Proceed> = GATES
+        .try_with(|gates| {
+            std::mem::take(&mut gates.borrow_mut().1)
+                .into_values()
+                .collect()
+        })
+        .unwrap_or_default();
+    drop(parked);
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

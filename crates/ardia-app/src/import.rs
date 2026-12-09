@@ -1431,7 +1431,7 @@ mod tests {
                 assert_eq!(label, "Google Chrome");
                 assert!(path.ends_with("Default"));
             }
-            other => panic!("{other:?}"),
+            other @ ImportSource::BookmarksFile { .. } => panic!("{other:?}"),
         }
         assert_eq!(
             resolve_source("html:/tmp/b.html", None).unwrap(),

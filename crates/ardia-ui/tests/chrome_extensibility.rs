@@ -314,7 +314,9 @@ fn window_root_replacement_mounts_two_live_viewports_and_restores_stock_chrome(
     cx.update(|cx| assert!(chrome_slots::set_muted(SlotId::WindowRoot, false, cx)));
     opened.settle(cx);
     assert!(opened.bounds(cx, "window-root-layer").is_some());
-    opened.visual(cx).simulate_keystrokes("ctrl-alt-shift-s");
+    opened
+        .visual(cx)
+        .simulate_keystrokes(ardia_ui::keybindings::SAFE_MODE_KEYS);
     opened.settle(cx);
     assert!(
         opened.bounds(cx, "window-root-layer").is_none(),
@@ -950,7 +952,7 @@ fn layered_plugin_chords_resolve_report_conflicts_and_never_shadow_recovery() {
     );
 
     assert_eq!(
-        keys.register(PluginBinding::new("evil", "trap", "ctrl+alt+shift+s").unwrap()),
+        keys.register(PluginBinding::new("evil", "trap", &safe_mode_stroke().to_string()).unwrap()),
         Err(KeymapError::Reserved(ReservedKey::SafeMode))
     );
     let _escape = keys
@@ -1039,7 +1041,10 @@ fn safe_mode_recovers_while_a_native_page_holds_keyboard_focus(cx: &mut TestAppC
     cx.run_until_parked();
 
     assert!(
-        cx.simulate_key_down_before_native_view(window, key_down("ctrl-alt-shift-s")),
+        cx.simulate_key_down_before_native_view(
+            window,
+            key_down(ardia_ui::keybindings::SAFE_MODE_KEYS)
+        ),
         "Ardia takes the Safe Mode chord before the focused page sees it"
     );
     opened.settle(cx);
@@ -1201,7 +1206,9 @@ fn window_root_wrap_prepend_append_and_replace_compose_around_the_stock_chrome(
     );
     assert_eq!(owner_of(cx, PAGE_A), None);
 
-    opened.visual(cx).simulate_keystrokes("ctrl-alt-shift-s");
+    opened
+        .visual(cx)
+        .simulate_keystrokes(ardia_ui::keybindings::SAFE_MODE_KEYS);
     opened.settle(cx);
     for gone in ["zen-root", "wrap-frame", "root-behind", "root-hud"] {
         assert!(opened.bounds(cx, gone).is_none(), "Safe Mode hides {gone}");
@@ -1627,7 +1634,9 @@ fn safe_mode_hides_dock_panels_and_unmuting_brings_them_back(cx: &mut TestAppCon
     let (_, chat) = panel(cx, DockEdge::Right, "chat");
     opened.settle(cx);
     assert!(opened.bounds(cx, "dock-rail-right").is_some());
-    opened.visual(cx).simulate_keystrokes("ctrl-alt-shift-s");
+    opened
+        .visual(cx)
+        .simulate_keystrokes(ardia_ui::keybindings::SAFE_MODE_KEYS);
     opened.settle(cx);
     assert!(opened.bounds(cx, "dock-rail-right").is_none());
     assert!(cx.read(|cx| chrome_slots::is_muted(SlotId::DockRight, cx)));
@@ -2431,7 +2440,7 @@ fn page_commands_follow_a_focused_background_viewport_without_activating_it(
 }
 
 #[gpui::test]
-fn an_inactive_split_tab_in_a_replaced_root_viewport_takes_focus_without_activating(
+fn an_inactive_split_tab_in_a_replaced_root_viewport_takes_focus_and_becomes_active(
     cx: &mut TestAppContext,
 ) {
     let opened = Opened::open(cx, |_| {});
@@ -2494,27 +2503,27 @@ fn an_inactive_split_tab_in_a_replaced_root_viewport_takes_focus_without_activat
     );
     assert_eq!(
         opened.active(),
-        active,
-        "focusing it never dispatches ActivateTab"
+        other,
+        "a replaced root keeps the window's active tab on the focused pane"
     );
 
-    opened
-        .handle
-        .update(cx, |view, window, cx| {
-            let focus = gpui::Focusable::focus_handle(view, cx);
-            window.focus(&focus, cx);
-        })
-        .expect("the window is open");
-    cx.run_until_parked();
+    opened.act(
+        cx,
+        Action::ActivateTab {
+            tab: active.clone(),
+        },
+    );
+    opened.settle(cx);
     assert_eq!(
         focused(cx),
         None,
-        "blurring a native view stock chrome attached first still clears viewport focus"
+        "picking another tab moves focus off the pane"
     );
 
     cx.simulate_native_view_focused(window, page);
     cx.run_until_parked();
-    assert_eq!(focused(cx), Some(other));
+    assert_eq!(focused(cx), Some(other.clone()));
+    assert_eq!(opened.active(), other);
     let third = opened.new_tab(cx, "https://example.com/third");
     opened.act(cx, Action::ActivateTab { tab: third });
     opened.act(

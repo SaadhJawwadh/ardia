@@ -22,6 +22,7 @@ Options:
   --framework <path>             Load this Chromium Framework (or set ARDIACORE_FRAMEWORK)
   --no-onboarding                Skip onboarding even if it was never finished
   --no-ipc                       Don't open the control socket
+  --safe-mode                    Start with every plugin paused and stock chrome (or ARDIA_SAFE_MODE=1)
   --version                      Print the version
   -h, --help                     Print this help
 
@@ -54,6 +55,7 @@ pub struct LaunchConfig {
     pub force_release_notes: bool,
     pub kept_engine_dir: Option<PathBuf>,
     pub tab_freezing: bool,
+    pub safe_mode: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -496,6 +498,7 @@ pub fn parse(
         .map(PathBuf::from);
     let mut onboarding = true;
     let mut ipc = true;
+    let mut safe_mode = flag_on(env(crate::plugins::v3::safe_mode::SAFE_MODE_ENV));
     let mut engine_only = false;
     let mut named_engine: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
@@ -527,6 +530,7 @@ pub fn parse(
             "--background" => background = true,
             "--no-onboarding" => onboarding = false,
             "--no-ipc" => ipc = false,
+            "--safe-mode" => safe_mode = true,
             "--remote-debugging-port" => match value("a port").map(|v| port(&v)) {
                 Ok(Some(parsed)) => remote_debugging_port = Some(parsed),
                 Ok(None) => {
@@ -643,6 +647,7 @@ pub fn parse(
         force_release_notes,
         kept_engine_dir,
         tab_freezing,
+        safe_mode,
     }))
 }
 
@@ -751,7 +756,7 @@ mod tests {
     fn config(args: &[&str], vars: &[(&str, &str)]) -> LaunchConfig {
         match run(args, vars) {
             CliOutcome::Run(config) => *config,
-            other => panic!("expected a launch, got {other:?}"),
+            other @ CliOutcome::Exit { .. } => panic!("expected a launch, got {other:?}"),
         }
     }
 

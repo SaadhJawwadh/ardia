@@ -40,7 +40,7 @@ pub trait HostLoop {
 
     fn claim_native_key(&self, _time: u32, _key: u32) {}
 
-    fn place_native_view(&self, _window: u64, _view: u64, _placement: NativeViewFrame) {}
+    fn place_native_view(&self, _window: u64, _view: u64, _placement: NativeViewFrame, _seq: u64) {}
 
     fn watch_native_views(&self, _notice: Box<dyn FnMut(NativeViewNotice)>) {}
 
@@ -74,6 +74,7 @@ pub struct NativeViewFrame {
 pub enum NativeViewNotice {
     Focused(u64),
     Gone(u64),
+    Committed(u64, u64),
 }
 
 pub const ATTACHED_NEEDS_X11: &str =

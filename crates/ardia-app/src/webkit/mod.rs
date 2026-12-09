@@ -20,6 +20,8 @@ pub mod page_file;
 pub mod page_text;
 pub mod passkeys;
 pub mod permissions;
+#[cfg(target_os = "macos")]
+pub mod plugin_scripts;
 pub mod retiring;
 pub mod services;
 pub mod site_answers;

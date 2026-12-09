@@ -36,6 +36,15 @@ class OneShotTimer {
     if (target > TimeTicks::Now()) TimeTicks::Advance(target - TimeTicks::Now());
   }
   static void ClearAll() { Queue().clear(); }
+  static void FireAll() {
+    while (!Queue().empty()) {
+      Scheduled item = std::move(Queue().front());
+      Queue().erase(Queue().begin());
+      if (item.at > TimeTicks::Now()) TimeTicks::Advance(item.at - TimeTicks::Now());
+      item.owner->running_ = false;
+      std::move(item.cb).Run();
+    }
+  }
 
   ~OneShotTimer() { Stop(); }
   void Start(Location, TimeDelta delay, OnceClosure cb) {

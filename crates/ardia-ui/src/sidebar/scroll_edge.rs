@@ -1,12 +1,13 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::scale::px;
 use ardia_theme::layout::sidebar;
+use ardia_theme::motion::CubicBezier;
 use gpui::{
-    Animation, AnimationExt, AnyElement, ElementId, IntoElement, ScrollHandle, SharedString,
-    Styled, div, prelude::*,
+    AnyElement, App, ElementId, Hsla, IntoElement, RenderOnce, ScrollHandle, SharedString, Styled,
+    Window, div, prelude::*,
 };
 
 use crate::window::chrome::Chrome;
@@ -48,9 +49,69 @@ pub fn span_of(handle: &ScrollHandle) -> Span {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeFade {
+    shown: bool,
+    from: f32,
+    to: f32,
+    started: Instant,
+    span: Duration,
+}
+
+impl EdgeFade {
+    pub fn new(shown: bool, now: Instant, still: bool) -> Self {
+        let to = if shown { 1.0 } else { 0.0 };
+        Self {
+            shown,
+            from: 0.0,
+            to,
+            started: now,
+            span: if still || !shown {
+                Duration::ZERO
+            } else {
+                EDGE_FADE
+            },
+        }
+    }
+
+    pub fn alpha(&self, now: Instant, still: bool) -> f32 {
+        if still || self.span.is_zero() {
+            return self.to;
+        }
+        let t = (now.saturating_duration_since(self.started).as_secs_f32()
+            / self.span.as_secs_f32())
+        .clamp(0.0, 1.0);
+        let eased = CubicBezier::HOVER_CARD.ease(f64::from(t)) as f32;
+        self.from + (self.to - self.from) * eased
+    }
+
+    pub fn running(&self, now: Instant, still: bool) -> bool {
+        !still && !self.span.is_zero() && now.saturating_duration_since(self.started) < self.span
+    }
+
+    pub fn set_shown(&mut self, shown: bool, now: Instant, still: bool) {
+        if self.shown == shown {
+            return;
+        }
+        let from = self.alpha(now, still);
+        let to = if shown { 1.0 } else { 0.0 };
+        let distance = (to - from).abs();
+        let ms = if still || distance < 1e-4 {
+            0
+        } else {
+            ((EDGE_FADE.as_millis() as f32) * distance).round().max(1.0) as u64
+        };
+        self.shown = shown;
+        self.from = from;
+        self.to = to;
+        self.started = now;
+        self.span = Duration::from_millis(ms);
+    }
+}
+
 thread_local! {
     static HANDLES: RefCell<HashMap<String, ScrollHandle>> = RefCell::new(HashMap::new());
-    static SEEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static EDGES: RefCell<HashMap<String, EdgeFade>> = RefCell::new(HashMap::new());
 }
 
 fn edge_of(key: &str, window: &str) -> bool {
@@ -61,7 +122,7 @@ fn edge_of(key: &str, window: &str) -> bool {
 pub(crate) fn forget_window(window: &str) {
     HANDLES
         .with(|handles| crate::window::forget::drop_window_keys(&mut handles.borrow_mut(), window));
-    SEEN.with(|seen| seen.borrow_mut().retain(|key| !edge_of(key, window)));
+    EDGES.with(|edges| edges.borrow_mut().retain(|key, _| !edge_of(key, window)));
 }
 
 #[cfg(test)]
@@ -74,10 +135,11 @@ pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
             }),
         ),
         (
-            "scroll_edge::SEEN",
-            SEEN.with(|seen| {
-                seen.borrow()
-                    .iter()
+            "scroll_edge::EDGES",
+            EDGES.with(|edges| {
+                edges
+                    .borrow()
+                    .keys()
                     .filter(|key| edge_of(key, window))
                     .count()
             }),
@@ -95,41 +157,52 @@ pub fn handle(key: &str) -> ScrollHandle {
     })
 }
 
-fn seen(key: &str, shown: bool) -> bool {
-    SEEN.with(|seen| {
-        let mut seen = seen.borrow_mut();
-        if shown {
-            seen.insert(key.to_owned());
-            true
-        } else {
-            seen.contains(key)
+fn has_edge(key: &str, shown: bool) -> bool {
+    shown || EDGES.with(|edges| edges.borrow().contains_key(key))
+}
+
+#[derive(IntoElement)]
+struct ScrollEdgeLine {
+    key: String,
+    shown: bool,
+    color: Hsla,
+}
+
+impl RenderOnce for ScrollEdgeLine {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let now = crate::sidebar::motion_clock::now_in(cx);
+        let still = crate::sidebar::motion_clock::still();
+        let (alpha, running) = EDGES.with(|edges| {
+            let mut edges = edges.borrow_mut();
+            let entry = edges
+                .entry(self.key.clone())
+                .or_insert_with(|| EdgeFade::new(self.shown, now, still));
+            entry.set_shown(self.shown, now, still);
+            (entry.alpha(now, still), entry.running(now, still))
+        });
+        if running {
+            window.request_animation_frame();
         }
-    })
+        div()
+            .id(ElementId::Name(SharedString::from(self.key)))
+            .h(px(sidebar::SCROLL_EDGE_LINE))
+            .w_full()
+            .bg(self.color)
+            .opacity(alpha)
+    }
 }
 
 pub fn edge_line(c: &Chrome, key: String, shown: bool) -> Option<AnyElement> {
-    if !seen(&key, shown) {
+    if !has_edge(&key, shown) {
         return None;
     }
-    let color = c.p.divider;
-    let id = ElementId::Name(SharedString::from(format!(
-        "{key}:{}",
-        if shown { "in" } else { "out" }
-    )));
     Some(
-        div()
-            .id(ElementId::Name(SharedString::from(key)))
-            .h(px(sidebar::SCROLL_EDGE_LINE))
-            .w_full()
-            .bg(color)
-            .with_animation(
-                id,
-                Animation::new(EDGE_FADE).with_easing(|t| {
-                    ardia_theme::motion::CubicBezier::HOVER_CARD.ease(f64::from(t)) as f32
-                }),
-                move |this, delta| this.opacity(if shown { delta } else { 1.0 - delta }),
-            )
-            .into_any_element(),
+        ScrollEdgeLine {
+            key,
+            shown,
+            color: c.p.divider,
+        }
+        .into_any_element(),
     )
 }
 

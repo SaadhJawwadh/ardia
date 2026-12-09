@@ -12,10 +12,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::beneath::{Folder, file_path, file_stamp};
+use super::folders::is_name;
 use super::folders::{OFFICIAL_PREFIX, PinEntry};
-use super::manifest::{MANIFEST_FILE, is_name};
 use super::os_fs::{EntryKind, EntryStamp, FileLock, is_real_folder, is_reparse, pointer};
-use crate::fs_modes::{NO_FOLLOW, NO_WAIT, OpenFlags, UnixMode, mode_of, set_file_mode, set_mode};
+use super::v3::manifest::MANIFEST_FILE;
+use crate::fs_modes::{
+    KEEPS_EXECUTE_BITS, NO_FOLLOW, NO_WAIT, OpenFlags, UnixMode, mode_of, pinned_executable,
+    set_file_mode, set_mode,
+};
 
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEADLINE: Duration = Duration::from_secs(900);
@@ -553,17 +557,40 @@ fn parts(path: &str, top: &str, depth: usize) -> Option<Vec<String>> {
     if pieces.first() != Some(&top) || pieces.len() > depth {
         return None;
     }
-    for piece in &pieces {
-        if piece.is_empty()
-            || *piece == "."
-            || *piece == ".."
-            || piece.len() > 255
-            || piece.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
-        {
-            return None;
-        }
+    if !pieces.iter().all(|piece| portable_piece(piece)) {
+        return None;
     }
     Some(pieces[1..].iter().map(|s| (*s).to_owned()).collect())
+}
+
+const WINDOWS_DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+
+fn windows_device(piece: &str) -> bool {
+    let stem = folded(piece.split('.').next().unwrap_or_default().trim_end());
+    WINDOWS_DEVICES.contains(&stem.as_str())
+        || ["com", "lpt"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|rest| {
+                rest.chars().count() == 1
+                    && rest
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
+            })
+        })
+}
+
+fn portable_piece(piece: &str) -> bool {
+    let mut components = Path::new(piece).components();
+    !piece.is_empty()
+        && piece != "."
+        && piece != ".."
+        && piece.len() <= 255
+        && !piece
+            .chars()
+            .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || c == '\\' || c == ':')
+        && !piece.ends_with(['.', ' '])
+        && !windows_device(piece)
+        && matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 fn pax_path(bytes: &[u8]) -> Option<Option<String>> {
@@ -761,23 +788,61 @@ fn walk(
 struct Extract<'a> {
     stage: &'a Path,
     out: Option<File>,
+    canonical: Option<PathBuf>,
+}
+
+impl<'a> Extract<'a> {
+    fn new(stage: &'a Path) -> Self {
+        Extract {
+            stage,
+            out: None,
+            canonical: None,
+        }
+    }
+
+    fn beneath(&mut self, path: &str) -> Result<PathBuf, String> {
+        let escapes = || format!("{path} would land outside its folder");
+        if !path.split('/').all(portable_piece) {
+            return Err(escapes());
+        }
+        let root = match &self.canonical {
+            Some(root) => root.clone(),
+            None => {
+                let root = std::fs::canonicalize(self.stage).map_err(|_| escapes())?;
+                self.canonical = Some(root.clone());
+                root
+            }
+        };
+        let target = self.stage.join(path);
+        let parent = target
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .ok_or_else(escapes)?;
+        if parent != root && !parent.starts_with(&root) {
+            return Err(escapes());
+        }
+        let leaf = target.file_name().ok_or_else(escapes)?;
+        Ok(parent.join(leaf))
+    }
 }
 
 impl Sink for Extract<'_> {
     fn folder(&mut self, path: &str) -> Result<(), String> {
+        let target = self.beneath(path)?;
         std::fs::DirBuilder::new()
             .unix_mode(0o755)
-            .create(self.stage.join(path))
+            .create(target)
             .map_err(|e| format!("{path} couldn't be made ({e})"))
     }
 
     fn file(&mut self, path: &str) -> Result<(), String> {
+        let target = self.beneath(path)?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .unix_mode(0o600)
             .open_flags(NO_FOLLOW)
-            .open(self.stage.join(path))
+            .open(target)
             .map_err(|e| format!("{path} couldn't be written ({e})"))?;
         self.out = Some(file);
         Ok(())
@@ -822,6 +887,10 @@ pub enum PinnedRead {
 }
 
 impl Pinned {
+    pub fn payload(&self) -> &str {
+        &self.payload
+    }
+
     pub fn file(&self, relative: &str) -> Option<&PinnedFile> {
         self.files.get(relative)
     }
@@ -878,11 +947,22 @@ impl<W: Write> Write for PinnedHasher<'_, W> {
     }
 }
 
-#[derive(Default)]
 struct DigestSink {
     lines: Vec<(String, String)>,
     files: BTreeMap<String, PinnedFile>,
     hasher: Sha256,
+    keeps_execute_bits: bool,
+}
+
+impl DigestSink {
+    fn new(keeps_execute_bits: bool) -> Self {
+        DigestSink {
+            lines: Vec::new(),
+            files: BTreeMap::new(),
+            hasher: Sha256::new(),
+            keeps_execute_bits,
+        }
+    }
 }
 
 impl Sink for DigestSink {
@@ -903,6 +983,7 @@ impl Sink for DigestSink {
 
     fn done(&mut self, path: &str, executable: bool) -> Result<(), String> {
         let digest = hex(&std::mem::take(&mut self.hasher).finalize());
+        let executable = executable && self.keeps_execute_bits;
         let mode = if executable { "755" } else { "644" };
         self.lines
             .push((path.to_owned(), format!("f {mode} {digest} {path}\n")));
@@ -930,8 +1011,87 @@ pub fn unpack(
 ) -> Result<(), String> {
     let mut tar = anonymous_file(scratch).ok_or("the download couldn't be unpacked")?;
     let inflation = gunzip(archive, &mut tar, limits)?;
-    let mut sink = Extract { stage, out: None };
+    let mut sink = Extract::new(stage);
     walk(&mut tar, top, limits, &inflation, &mut sink)
+}
+
+pub const CANCELLED: &str = "Cancelled";
+
+struct PinningExtract<'a> {
+    extract: Extract<'a>,
+    digest: DigestSink,
+    manifest: Vec<u8>,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl PinningExtract<'_> {
+    fn go_on(&self) -> Result<(), String> {
+        if (self.cancelled)() {
+            return Err(CANCELLED.to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl Sink for PinningExtract<'_> {
+    fn folder(&mut self, path: &str) -> Result<(), String> {
+        self.go_on()?;
+        self.extract.folder(path)?;
+        self.digest.folder(path)
+    }
+
+    fn file(&mut self, path: &str) -> Result<(), String> {
+        self.go_on()?;
+        self.extract.file(path)?;
+        self.digest.file(path)
+    }
+
+    fn bytes(&mut self, path: &str, chunk: &[u8]) -> Result<(), String> {
+        if path == MANIFEST_FILE {
+            if self.manifest.len() + chunk.len() > MANIFEST_LIMIT as usize {
+                return Err(format!("its {MANIFEST_FILE} is too big"));
+            }
+            self.manifest.extend_from_slice(chunk);
+        }
+        self.extract.bytes(path, chunk)?;
+        self.digest.bytes(path, chunk)
+    }
+
+    fn done(&mut self, path: &str, executable: bool) -> Result<(), String> {
+        self.extract.done(path, executable)?;
+        self.digest.done(path, executable)
+    }
+}
+
+pub struct Unpacked {
+    pub pinned: Pinned,
+    pub manifest: Vec<u8>,
+}
+
+pub fn unpack_pinned(
+    archive: &mut File,
+    top: &str,
+    stage: &Path,
+    scratch: &Path,
+    limits: &Limits,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Unpacked, String> {
+    let mut tar = anonymous_file(scratch).ok_or("the download couldn't be unpacked")?;
+    let inflation = gunzip(archive, &mut tar, limits)?;
+    let mut sink = PinningExtract {
+        extract: Extract::new(stage),
+        digest: DigestSink::new(KEEPS_EXECUTE_BITS),
+        manifest: Vec::new(),
+        cancelled,
+    };
+    walk(&mut tar, top, limits, &inflation, &mut sink)?;
+    Ok(Unpacked {
+        pinned: Pinned {
+            payload: digest_lines(sink.digest.lines),
+            files: sink.digest.files,
+        },
+        manifest: sink.manifest,
+    })
 }
 
 pub fn archive_payload_digest(
@@ -949,9 +1109,19 @@ fn archive_payload(
     scratch: &Path,
     limits: &Limits,
 ) -> Option<Pinned> {
+    archive_payload_as(archive, top, scratch, limits, KEEPS_EXECUTE_BITS)
+}
+
+fn archive_payload_as(
+    archive: &mut File,
+    top: &str,
+    scratch: &Path,
+    limits: &Limits,
+    keeps_execute_bits: bool,
+) -> Option<Pinned> {
     let mut tar = anonymous_file(scratch)?;
     let inflation = gunzip(archive, &mut tar, limits).ok()?;
-    let mut sink = DigestSink::default();
+    let mut sink = DigestSink::new(keeps_execute_bits);
     walk(&mut tar, top, limits, &inflation, &mut sink).ok()?;
     Some(Pinned {
         payload: digest_lines(sink.lines),
@@ -959,32 +1129,151 @@ fn archive_payload(
     })
 }
 
-pub fn tree_payload_digest(root: &Path) -> Option<String> {
-    let mut lines = Vec::new();
-    let mut pending = vec![PathBuf::new()];
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeStamp {
+    entries: Vec<TreeEntryStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeEntryStamp {
+    name: String,
+    kind: TreeEntryKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TreeEntryKind {
+    Dir,
+    File {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        executable: bool,
+        #[cfg(unix)]
+        unix: (u64, u64, i64, i64, i64, i64),
+        #[cfg(windows)]
+        windows: (u64, u64, u32),
+    },
+}
+
+fn file_stamp_kind(meta: &std::fs::Metadata, executable: bool) -> TreeEntryKind {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        TreeEntryKind::File {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            executable,
+            unix: (
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+            ),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        TreeEntryKind::File {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            executable,
+            windows: (
+                meta.creation_time(),
+                meta.last_write_time(),
+                meta.file_attributes(),
+            ),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        TreeEntryKind::File {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            executable,
+        }
+    }
+}
+
+pub fn tree_stamp(root: &Path) -> Option<TreeStamp> {
+    let root_meta = std::fs::symlink_metadata(root).ok()?;
+    if !root_meta.is_dir() || is_reparse(&root_meta) {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut pending = vec![String::new()];
     while let Some(relative) = pending.pop() {
         for entry in std::fs::read_dir(root.join(&relative)).ok()? {
             let entry = entry.ok()?;
-            let child = relative.join(entry.file_name());
-            let name = child.to_str()?.to_owned();
-            let meta = std::fs::symlink_metadata(root.join(&child)).ok()?;
-            if meta.is_dir() {
-                lines.push((name.clone(), format!("d {name}\n")));
-                pending.push(child);
-            } else if meta.is_file() {
-                let digest = sha256_file(&root.join(&child))?;
-                let mode = if mode_of(&meta) & 0o111 != 0 {
-                    "755"
-                } else {
-                    "644"
-                };
-                lines.push((name.clone(), format!("f {mode} {digest} {name}\n")));
+            let file_name = entry.file_name();
+            let leaf = file_name.to_str()?;
+            let name = if relative.is_empty() {
+                leaf.to_owned()
+            } else {
+                format!("{relative}/{leaf}")
+            };
+            let path = root.join(&name);
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() && !is_reparse(&meta) {
+                entries.push(TreeEntryStamp {
+                    name: name.clone(),
+                    kind: TreeEntryKind::Dir,
+                });
+                pending.push(name);
+            } else if meta.is_file() && !is_reparse(&meta) {
+                let executable = pinned_executable(u64::from(mode_of(&meta)), KEEPS_EXECUTE_BITS);
+                entries.push(TreeEntryStamp {
+                    name,
+                    kind: file_stamp_kind(&meta, executable),
+                });
             } else {
                 return None;
             }
         }
     }
-    Some(digest_lines(lines))
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Some(TreeStamp { entries })
+}
+
+pub fn tree_pinned(root: &Path) -> Option<Pinned> {
+    tree_pinned_as(root, KEEPS_EXECUTE_BITS)
+}
+
+fn tree_pinned_as(root: &Path, keeps_execute_bits: bool) -> Option<Pinned> {
+    let mut lines = Vec::new();
+    let mut files = BTreeMap::new();
+    let mut pending = vec![String::new()];
+    while let Some(relative) = pending.pop() {
+        for entry in std::fs::read_dir(root.join(&relative)).ok()? {
+            let entry = entry.ok()?;
+            let file_name = entry.file_name();
+            let leaf = file_name.to_str()?;
+            let name = if relative.is_empty() {
+                leaf.to_owned()
+            } else {
+                format!("{relative}/{leaf}")
+            };
+            let path = root.join(&name);
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() {
+                lines.push((name.clone(), format!("d {name}\n")));
+                pending.push(name);
+            } else if meta.is_file() {
+                let digest = sha256_file(&path)?;
+                let executable = pinned_executable(u64::from(mode_of(&meta)), keeps_execute_bits);
+                let mode = if executable { "755" } else { "644" };
+                lines.push((name.clone(), format!("f {mode} {digest} {name}\n")));
+                files.insert(name, PinnedFile { digest, executable });
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(Pinned {
+        payload: digest_lines(lines),
+        files,
+    })
 }
 
 fn walk_tree(root: &Path, visit: &mut dyn FnMut(&Path, &std::fs::Metadata) -> bool) -> bool {
@@ -1186,7 +1475,7 @@ impl VerifiedCopy {
     pub fn checked_root(&self) -> Result<PathBuf, CopyProblem> {
         self.folder
             .path()
-            .map(super::process::strip_verbatim_path)
+            .map(super::os_fs::strip_verbatim_path)
             .map_err(|_| CopyProblem::Unreadable)
     }
 
@@ -1211,7 +1500,7 @@ impl VerifiedCopy {
             return Err(CopyProblem::Changed);
         }
         let path = file_path(&file)
-            .map(super::process::strip_verbatim_path)
+            .map(super::os_fs::strip_verbatim_path)
             .map_err(|_| CopyProblem::Unreadable)?;
         let wanted = relative
             .split('/')
@@ -2114,3 +2403,7 @@ impl Download for HttpDownload {
 
 #[cfg(all(test, unix))]
 pub mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "official/portable_tests.rs"]
+mod portable_tests;

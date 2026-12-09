@@ -180,4 +180,7 @@ extern void (*g_ardia_devtools_session_attached)(
 
 extern void (*g_ardia_devtools_session_detached)(const void* session);
 
+extern bool (*g_ardia_agent_allows_background_file_chooser)(
+    content::WebContents* contents);
+
 #endif

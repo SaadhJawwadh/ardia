@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-usage='usage: scripts/linux/flatpak-install-test.sh [--drm] <Ardia-<version>-linux-x64.flatpak> [<image>...]
+usage='usage: scripts/linux/flatpak-install-test.sh [--drm] <Ardia-<version>-linux-x64.flatpak | flatpak repository> [<image>...]
 
-Installs the single-file Flatpak bundle with flatpak install --user --bundle in
+Installs the single-file Flatpak bundle with flatpak install --user --bundle, or
+dev.ardia.Ardia//stable from an OSTree repository that package.py --flatpak-repo
+exported (CI, which skips the bundle'"'"'s slow LZMA compression), in
 fresh privileged containers (docker or podman; bubblewrap needs them), as an
 ordinary user, and checks that its runtime comes from Flathub, it is
-dev.ardia.Ardia on the stable branch at the bundle'"'"'s version, ardia --version
+dev.ardia.Ardia on the stable branch at the package'"'"'s version, ardia --version
 runs, the desktop entry, the hidden Little Ardia, Settings and Import entries
 and the icon are exported under the app id and the entry opens links, cobalt.ini and zypak are there and chrome-sandbox is not setuid, the permissions hold the network,
 display, sound, downloads, keyring and import grants and nothing of the home
@@ -34,9 +36,17 @@ case "${1:-}" in
 esac
 page=$(realpath "$(dirname "${BASH_SOURCE[0]}")/widevine-check.html")
 [ "$drm" = 0 ] || [ -f "$page" ] || { echo "flatpak-install-test.sh: no Widevine page at $page" >&2; exit 1; }
-bundle=$(realpath "$1")
+package=$(realpath "$1")
 shift
-[ -f "$bundle" ] || { echo "flatpak-install-test.sh: no file at $bundle" >&2; exit 1; }
+if [ -d "$package" ]; then
+  [ -f "$package/config" ] && [ -d "$package/objects" ] && [ -f "$package/refs/heads/app/dev.ardia.Ardia/x86_64/stable" ] || { echo "flatpak-install-test.sh: $package is not an OSTree repository with app/dev.ardia.Ardia/x86_64/stable" >&2; exit 1; }
+  package_mount="$package:/pkg/ardia-repo:ro"
+elif [ -f "$package" ]; then
+  package_mount="$package:/pkg/ardia.flatpak:ro"
+else
+  echo "flatpak-install-test.sh: no file or repository at $package" >&2
+  exit 1
+fi
 images=("$@")
 [ ${#images[@]} -gt 0 ] || images=(ubuntu:24.04 fedora:43)
 engine=$(command -v docker || command -v podman || true)
@@ -67,13 +77,19 @@ fail() { echo "FAIL $*"; exit 1; }
 app=dev.ardia.Ardia
 exports=$HOME/.local/share/flatpak/exports/share
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+if [ -d /pkg/ardia-repo ]; then
+  flatpak remote-add --user --no-gpg-verify --if-not-exists ardia-repo file:///pkg/ardia-repo
+  install=(flatpak install --user -y --noninteractive ardia-repo "$app//stable")
+else
+  install=(flatpak install --user -y --noninteractive --bundle /pkg/ardia.flatpak)
+fi
 for try in 1 2 3; do
-  flatpak install --user -y --noninteractive --bundle /pkg/ardia.flatpak >/tmp/install.log 2>&1 && break
-  [ "$try" = 3 ] && { cat /tmp/install.log; fail "flatpak install --bundle"; }
+  "${install[@]}" >/tmp/install.log 2>&1 && break
+  [ "$try" = 3 ] && { cat /tmp/install.log; fail "${install[*]}"; }
   sleep 10
 done
 info=$(flatpak info --user "$app")
-grep -q "Ref: app/$app/x86_64/stable" <<<"$info" || fail "the bundle is not app/$app/x86_64/stable: $info"
+grep -q "Ref: app/$app/x86_64/stable" <<<"$info" || fail "the package is not app/$app/x86_64/stable: $info"
 grep -q "Runtime: org.freedesktop.Platform/x86_64/" <<<"$info" || fail "no freedesktop runtime: $info"
 flatpak list --user --runtime --columns=ref,origin | grep "^org.freedesktop.Platform/x86_64/.*flathub" >/dev/null || fail "the runtime did not come from Flathub"
 echo "ok   $(grep -m1 "Version:" <<<"$info" | xargs), runtime from Flathub, branch stable"
@@ -126,6 +142,9 @@ echo "ok   Import reads host browser profiles at \$XDG_CONFIG_HOME and ~/.mozill
 kind=$(flatpak run --command=/app/lib/ardia/ardia-update "$app" kind) || fail "ardia-update kind exited $?"
 [ "$kind" = managed ] || fail "ardia-update kind says $kind, not managed"
 echo "ok   updates are left to Flatpak (ardia-update kind: managed)"
+marker=$(flatpak run --command=cat "$app" /app/lib/ardia/package-manager 2>&1) || fail "no package-manager marker in the Flatpak: $marker"
+[ "$marker" = flatpak ] || fail "the app is not told Flatpak installed Ardia: $marker"
+echo "ok   the update dialog is told Flatpak installed it"
 Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 for _ in $(seq 1 20); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done
 [ -S /tmp/.X11-unix/X99 ] || { cat /tmp/xvfb.log; fail "Xvfb did not start"; }
@@ -392,7 +411,7 @@ run_image() {
   fi
   local extra=()
   [ -z "$with_drm" ] || extra=(-e DRM=1 -v "$page:/pkg/widevine-check.html:ro")
-  if ! "$engine" run --rm --privileged -e CHECK="$check" ${extra[@]+"${extra[@]}"} -v "$bundle:/pkg/ardia.flatpak:ro" "$image" bash -c "$setup"; then
+  if ! "$engine" run --rm --privileged -e CHECK="$check" ${extra[@]+"${extra[@]}"} -v "$package_mount" "$image" bash -c "$setup"; then
     echo "FAIL $image"
     return 1
   fi

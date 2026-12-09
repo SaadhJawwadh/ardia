@@ -2657,7 +2657,7 @@ mod tests {
             |q: &JobQueue, n: &DesktopNotifications| q.next(&n.shared).unwrap().into_inner().job;
         let back_id = |q: &JobQueue| match &q.pending.lock().posts.back().unwrap().get().job {
             Job::Show(n, _, _) => n.id.clone(),
-            _ => panic!("expected queued show"),
+            Job::Remove(_) => panic!("expected queued show"),
         };
 
         let (n, q) = setup();

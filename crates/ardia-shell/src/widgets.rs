@@ -25,7 +25,6 @@ pub struct WidgetEmitter {
     sink: EventSink,
     generation: u64,
     event_seq: u64,
-    origin_seq: u64,
     events: Arc<[(SharedString, HandlerId)]>,
 }
 
@@ -34,14 +33,12 @@ impl WidgetEmitter {
         sink: EventSink,
         generation: u64,
         event_seq: u64,
-        origin_seq: u64,
         events: &[(SharedString, HandlerId)],
     ) -> Self {
         Self {
             sink,
             generation,
             event_seq,
-            origin_seq,
             events: events.into(),
         }
     }
@@ -52,10 +49,6 @@ impl WidgetEmitter {
 
     pub fn event_seq(&self) -> u64 {
         self.event_seq
-    }
-
-    pub fn origin_seq(&self) -> u64 {
-        self.origin_seq
     }
 
     pub fn listens(&self, event: &str) -> bool {

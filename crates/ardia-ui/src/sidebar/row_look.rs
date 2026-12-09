@@ -488,6 +488,12 @@ pub fn drop_hover_fade(window_key: &str, item: &str) {
     });
 }
 
+pub fn clear_hovered(window_key: &str) {
+    HOVERED.with(|cell| {
+        crate::window::forget::drop_window_keys(&mut cell.borrow_mut(), window_key);
+    });
+}
+
 pub fn is_hovered(window_key: &str, item: &str) -> bool {
     HOVERED.with(|cell| {
         cell.borrow()
@@ -542,48 +548,62 @@ pub fn marked_engine(c: &Chrome, tab: &Tab, size: f32) -> Option<ardia_state::mo
             *sources = Some((c.state.settings.clone(), c.state.tabs.clone()));
             marks.clear();
         }
-        *marks
-            .entry(tab.id.clone())
-            .or_insert_with(|| ardia_state::engines::engine_mark(c.state, tab.id.as_str()))
+        if let Some(&engine) = marks.get(&tab.id) {
+            return engine;
+        }
+        let engine = ardia_state::engines::engine_mark(c.state, tab.id.as_str());
+        marks.insert(tab.id.clone(), engine);
+        engine
     })
 }
 
-pub fn engine_mark(
-    c: &Chrome,
-    engine: ardia_state::model::PageEngine,
-    size: f32,
-) -> gpui::AnyElement {
-    use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+pub fn engine_mark(c: &Chrome, tab: &Tab, size: f32) -> Option<gpui::AnyElement> {
+    use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, prelude::*, px};
+    let active_engine = marked_engine(c, tab, size);
+    let active = active_engine.is_some();
+    let frame =
+        crate::sidebar::tab_badge_motion::engine_mark(c.window.id.as_str(), &tab.id, active_engine);
+    if !frame.visible() {
+        return None;
+    }
+    let engine = frame.engine?;
     let side = engine_mark_box(size);
     let name = ardia_state::engines::engine_symbol(engine);
     let key = format!("engine-mark:{name}");
-    div()
-        .id("engine-mark")
-        .a11y(
-            crate::primitives::a11y::Role::Group,
-            format!("Opens in {}", ardia_state::engines::engine_name(engine)),
-        )
-        .absolute()
-        .right(px(-side / 3.0))
-        .bottom(px(-side / 3.0))
-        .size(px(side))
-        .rounded(px(side / 2.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(engine_mark_plate(c.p.dark))
-        .debug_selector(move || key)
-        .child(
-            crate::primitives::icons::symbol_icon(
-                name,
-                crate::primitives::icons::Icon::Globe,
-                (side - 3.0).max(1.0),
-                c.p.icon,
+    Some(
+        div()
+            .id("engine-mark")
+            .a11y(
+                crate::primitives::a11y::Role::Group,
+                format!("Opens in {}", ardia_state::engines::engine_name(engine)),
             )
-            .weight(crate::icon_picker::symbols::SymbolWeight::Semibold)
-            .centres_ink(),
-        )
-        .into_any_element()
+            .absolute()
+            .right(px(-side / 3.0))
+            .bottom(px(-side / 3.0))
+            .size(px(side))
+            .rounded(px(side / 2.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(engine_mark_plate(c.p.dark))
+            .opacity(frame.presence)
+            .scale(frame.scale())
+            .when(active, |this| this.debug_selector(move || key))
+            .child(
+                crate::primitives::icons::symbol_icon(
+                    name,
+                    crate::primitives::icons::Icon::Globe,
+                    (side - 3.0).max(1.0),
+                    c.p.icon,
+                )
+                .weight(crate::icon_picker::symbols::SymbolWeight::Semibold)
+                .centres_ink(),
+            )
+            .when(frame.moving, |this| {
+                this.child(crate::sidebar::tab_row::frame_pump())
+            })
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]

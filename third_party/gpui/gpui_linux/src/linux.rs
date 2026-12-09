@@ -9,6 +9,8 @@ mod power;
 mod system_notifications;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod toplevel_role;
 #[cfg(feature = "wayland")]
 pub(crate) mod wayland;
 #[cfg(feature = "x11")]

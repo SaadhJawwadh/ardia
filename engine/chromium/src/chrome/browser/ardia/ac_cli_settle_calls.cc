@@ -69,14 +69,15 @@ bool SettleRequests::Add(const std::string& session,
   if (!session.empty() && !parents_.contains(session)) {
     return false;
   }
-  if (Contains(session, request)) {
+  auto& requests = by_session_[session];
+  if (requests.contains(request)) {
     return false;
   }
   if (size_ >= kMaxSettleRequests) {
     overflowed_ = true;
     return false;
   }
-  by_session_[session][request] = now;
+  requests[request] = now;
   ++size_;
   return true;
 }
@@ -260,6 +261,21 @@ base::DictValue BuildSettleDict(const SettleSummary& summary) {
     out.Set("allowFilePages", false);
   }
   return out;
+}
+
+void StartSettleOp(content::WebContents* contents, SettleArgs args, Reply out) {
+  std::ignore = StartSettleOpCallback(
+      contents, std::move(args),
+      base::BindOnce(
+          [](Reply out, base::expected<base::DictValue, std::string> outcome) {
+            if (outcome.has_value()) {
+              out.Send(std::move(outcome.value()));
+            } else {
+              out.Error(outcome.error());
+            }
+          },
+          std::move(out)))
+                    .Release();
 }
 
 }

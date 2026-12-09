@@ -8,6 +8,7 @@ use futures::channel::mpsc::UnboundedSender;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::Value as JsonValue;
 
+use crate::diagnostics::Diagnostics;
 use crate::engine::{
     CallId, EngineEnv, EngineFactory, EngineLimits, Epoch, ErrorKind, HandlerId, ScriptEngine,
     ScriptError, ViewId,
@@ -499,6 +500,7 @@ pub struct RuntimeConfig {
     pub host_modules: Vec<HostModule>,
     pub widgets: Arc<NativeWidgetRegistry>,
     pub thread_name: String,
+    pub diagnostics: Arc<Diagnostics>,
     carry: Option<Carry>,
 }
 
@@ -511,6 +513,7 @@ impl RuntimeConfig {
             host_modules: Vec::new(),
             widgets: Arc::new(NativeWidgetRegistry::new()),
             thread_name: "ardia-shell".to_owned(),
+            diagnostics: Arc::new(Diagnostics::new()),
             carry: None,
         }
     }
@@ -562,6 +565,7 @@ struct Inner {
     palette: RwLock<Arc<ThemePalette>>,
     next_view: AtomicU64,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    diagnostics: Arc<Diagnostics>,
 }
 
 impl Drop for Inner {
@@ -605,6 +609,7 @@ impl ShellRuntime {
                 queue: queue.clone(),
             },
             epoch: 0,
+            diagnostics: config.diagnostics.clone(),
         };
         let stats = Arc::new(RuntimeStats::default());
         let pending_events = Arc::new(AtomicUsize::new(0));
@@ -652,6 +657,7 @@ impl ShellRuntime {
                 palette: RwLock::new(config.palette),
                 next_view: AtomicU64::new(1),
                 thread: Mutex::new(Some(thread)),
+                diagnostics: config.diagnostics,
             }),
         })
     }
@@ -662,6 +668,10 @@ impl ShellRuntime {
 
     pub fn queued_emit_bytes(&self) -> usize {
         self.inner.queue.budget.queued()
+    }
+
+    pub fn diagnostics(&self) -> &Arc<Diagnostics> {
+        &self.inner.diagnostics
     }
 
     pub fn stats(&self) -> &RuntimeStats {
@@ -1091,7 +1101,7 @@ impl Worker {
                     .get(&view)
                     .is_some_and(|record| record.mounted && !record.failed);
                 if live && let Some(engine) = self.engine.as_mut() {
-                    let outcome = engine.dispatch(view, generation, handler, &payload, seq);
+                    let outcome = engine.dispatch(view, generation, handler, &payload);
                     if let Err(error) = outcome {
                         self.fail_view(view, error);
                     }

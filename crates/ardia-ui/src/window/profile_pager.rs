@@ -133,14 +133,16 @@ impl ProfilePager {
         self.page_looks.clear();
     }
 
-    pub fn begin(&mut self, state: &BrowserState, current: &ProfileId) {
+    pub fn begin(&mut self, state: &BrowserState, current: &ProfileId, width: f32, now: Instant) {
         let (previous, next) = neighbours(state, current);
+        let carried = self.settle.map_or(0.0, |settle| settle.value(now));
+        let width = width.max(1.0);
         self.previous = previous;
         self.next = next;
         self.tracking = true;
         self.horizontal = None;
-        self.travel = 0.0;
-        self.offset = 0.0;
+        self.travel = -carried * width;
+        self.offset = carried;
         self.settle = None;
         self.page_looks.clear();
     }
@@ -160,8 +162,15 @@ impl ProfilePager {
             self.horizontal = Some(dx.abs() > dy.abs());
         }
         if self.horizontal != Some(true) {
+            let resolved = self.horizontal == Some(false) || phase == TouchPhase::Ended;
             if phase == TouchPhase::Ended {
                 self.tracking = false;
+            }
+            if resolved && self.settle.is_none() && self.offset.abs() > f32::EPSILON {
+                let mut settle = Motion::rest(self.offset);
+                settle.go(0.0, PAGER_SETTLE, Curve::EaseOut, now);
+                self.settle = Some(settle);
+                return PagerOutcome::Moved;
             }
             return PagerOutcome::None;
         }

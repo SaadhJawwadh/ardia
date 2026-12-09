@@ -23,6 +23,7 @@ pub fn home(command: Command) -> CommandHome {
         Quit | ReopenClosedWindow | RestoreClosed | CopyDiagnostics | CopyLastFreeze
         | VideoTour | ReleaseNotes | TaskManager | CaretBrowsing | EmailPageLocation
         | MinimizeAll | ArrangeInFront | CaptureVisiblePage | CaptureFullPage => CommandHome::App,
+        Undo | Redo if !cfg!(target_os = "macos") => CommandHome::App,
         Undo | Redo | Cut | Copy | Paste | PasteAndMatchStyle | SelectAll => CommandHome::Platform,
         NewTab
         | NewWindow
@@ -131,9 +132,11 @@ pub fn home(command: Command) -> CommandHome {
         | ManageExtensions
         | PinExtensions
         | ManagePlugins
+        | PluginInspector
         | Autofill
         | OpenFile
         | SavePage
+        | InstallPageAsApp
         | PrintWithSystemDialog
         | Stop
         | MoveTabDown

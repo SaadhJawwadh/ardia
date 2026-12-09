@@ -495,18 +495,20 @@ pub struct StripLayout {
     pub titled_shown: usize,
 }
 
-fn shown_tabs(m: &Member, active: &TabId) -> Vec<TabId> {
+pub(crate) fn split_shown_tabs(tabs: &[TabId], active: &TabId) -> Vec<TabId> {
+    if tabs.len() <= 2 || !tabs.contains(active) || tabs.iter().take(2).any(|t| t == active) {
+        tabs.iter().take(2).cloned().collect()
+    } else {
+        std::iter::once(active.clone())
+            .chain(tabs.iter().filter(|t| *t != active).cloned())
+            .take(2)
+            .collect()
+    }
+}
+
+pub(crate) fn shown_tabs(m: &Member, active: &TabId) -> Vec<TabId> {
     match m {
-        Member::Split { tabs, .. } => {
-            if tabs.contains(active) {
-                std::iter::once(active.clone())
-                    .chain(tabs.iter().filter(|t| *t != active).cloned())
-                    .take(2)
-                    .collect()
-            } else {
-                tabs.iter().take(2).cloned().collect()
-            }
-        }
+        Member::Split { tabs, .. } => split_shown_tabs(tabs, active),
         Member::Folder { tabs, .. } => {
             if tabs.contains(active) {
                 vec![active.clone()]

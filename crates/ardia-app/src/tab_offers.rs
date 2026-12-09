@@ -6,6 +6,24 @@ use crate::coordinator::{AppCoordinator, ShellEffect};
 
 const CHROMIUM_NEW_TAB_HOSTS: [&str; 3] = ["newtab", "new-tab-page", "new-tab-page-third-party"];
 
+fn adopts_engine_offers(backend: EngineBackend) -> bool {
+    matches!(backend, EngineBackend::Linux | EngineBackend::Windows)
+}
+
+fn adopted_count(backend: EngineBackend) -> &'static str {
+    match backend {
+        EngineBackend::Windows => "windows_engine_tabs_adopted",
+        _ => "linux_engine_tabs_adopted",
+    }
+}
+
+fn rerouted_count(backend: EngineBackend) -> &'static str {
+    match backend {
+        EngineBackend::Windows => "windows_chromium_new_tabs_rerouted",
+        _ => "linux_chromium_new_tabs_rerouted",
+    }
+}
+
 pub fn is_chromium_new_tab_page(url: &str) -> bool {
     if ardia_state::tabs::is_new_tab_address(url) {
         return true;
@@ -35,12 +53,12 @@ enum OfferPrivacy {
 impl AppCoordinator {
     pub(crate) fn finish_adopting_offer(&self, tab: ardia_engine::EngineTabId, inserted: bool) {
         if self.bridge.lock().adopting_offers.remove(&tab) && inserted {
-            ardia_telemetry::counts::count("linux_engine_tabs_adopted");
+            ardia_telemetry::counts::count(adopted_count(self.backend()));
         }
     }
 
     pub(crate) fn take_tab_offer(&self, offer: TabOffer) {
-        if self.backend() != EngineBackend::Linux {
+        if !adopts_engine_offers(self.backend()) {
             log::info!(
                 "the engine offered a tab for {} that this host doesn't adopt",
                 offer.url
@@ -65,7 +83,7 @@ impl AppCoordinator {
                 log::info!("Chromium opened its New Tab page while no browser window is open");
                 return;
             };
-            ardia_telemetry::counts::count("linux_chromium_new_tabs_rerouted");
+            ardia_telemetry::counts::count(rerouted_count(self.backend()));
             self.effect(ShellEffect::RunCommand {
                 window,
                 window_number: None,

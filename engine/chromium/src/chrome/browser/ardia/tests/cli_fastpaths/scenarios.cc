@@ -93,6 +93,7 @@ static content::RenderFrameHost* g_refused_frame = nullptr;
 bool CliFrameRefused(content::RenderFrameHost* frame) { return frame && frame == g_refused_frame; }
 bool CliAnyFrameRefused(content::WebContents*) { return g_any_frame_refused; }
 bool CliShowsLocalFile(content::WebContents*) { return false; }
+bool CliShowsPluginRefusedUrl(content::WebContents*) { return false; }
 bool ValidCliOwner(std::string_view) { return true; }
 CliPolicyWatch::CliPolicyWatch(content::WebContents*, base::RepeatingClosure changed)
     : changed_(std::move(changed)) {
@@ -120,26 +121,58 @@ static void TriggerAllPolicyWatches() {
 }
 
 
+bool g_simulate_rebind = false;
+bool g_rebound_e1 = false;
+bool g_e2_deleted = false;
+std::string g_last_mark_ref;
+
 RefStore::RefStore(content::WebContents* contents)
     : content::WebContentsUserData<RefStore>(*contents),
       content::WebContentsObserver(contents) {}
 RefStore::~RefStore() = default;
 WEB_CONTENTS_USER_DATA_KEY_IMPL(RefStore);
-std::string RefStore::RefFor(const PageModel&, int item) { return "e" + std::to_string(item); }
-RefStore::Resolved RefStore::Resolve(const std::string&, const PageModel&) {
+std::string RefStore::RefFor(const PageModel&, int item) {
+  if (g_simulate_rebind && item == 3) {
+    return g_rebound_e1 ? "e1" : "e2";
+  }
+  return "e" + std::to_string(item);
+}
+RefStore::Resolved RefStore::Resolve(const std::string& ref, const PageModel&) {
   RefStore::Resolved r;
   r.item = g_resolve_item;
+  if (g_simulate_rebind && ref == "e1" && r.item == 3) {
+    if (!g_rebound_e1) {
+      g_rebound_e1 = true;
+      g_e2_deleted = true;
+    }
+  }
   if (r.item < 0) r.error = "stale";
   return r;
 }
 void RefStore::DidFinishNavigation(content::NavigationHandle*) {}
 
-base::DictValue RenderSnapshot(const PageModel&, RefStore*, const std::map<int, int>& occluded_by, const SnapshotRender& render) {
+base::DictValue RenderSnapshot(const PageModel& model, RefStore* refs, const std::map<int, int>& occluded_by, const SnapshotRender& render) {
   base::DictValue out;
   out.Set("checks", static_cast<int>(render.checks));
   out.Set("occluded", static_cast<int>(occluded_by.size()));
   out.Set("unavailable", render.occlusion_unavailable);
+  if (g_simulate_rebind && refs && model.items.size() > 3) {
+    g_last_mark_ref = refs->RefFor(model, 3);
+    out.Set("recordedMarkRef", g_last_mark_ref);
+  }
   return out;
+}
+base::DictValue FinalizeTabSnapshot(content::WebContents*,
+                                    const PageModel& model,
+                                    RefStore* refs,
+                                    const std::map<int, int>& occluded_by,
+                                    const SnapshotRender& render,
+                                    std::optional<uint64_t>,
+                                    bool,
+                                    size_t,
+                                    bool,
+                                    bool) {
+  return RenderSnapshot(model, refs, occluded_by, render);
 }
 base::DictValue DescribeItem(const PageModel&, RefStore*, int) { return base::DictValue(); }
 std::vector<int> OcclusionCandidates(const PageModel&, int, size_t limit) {
@@ -161,6 +194,10 @@ content::RenderFrameHost* FrameWithToken(content::WebContents* contents, const s
   }
   return nullptr;
 }
+std::optional<int32_t> GetDocumentPageScriptId(content::RenderFrameHost*) {
+  return std::nullopt;
+}
+uint64_t GetDocumentNavSeq(content::RenderFrameHost*) { return 1; }
 bool HitFrameRefused(content::WebContents*, const PageModel&, int) { return false; }
 bool ModelFramesRefused(content::WebContents*, const PageModel&) { return false; }
 base::DictValue DescribeClick(const PageModel&, RefStore*, gfx::PointF, int, int) { return base::DictValue(); }
@@ -3615,8 +3652,149 @@ void TestSettleTrackingFailsClosed() {
     CHECK(tracked(s));
     finish();
   }
+  {
+    bool armed_notified = false;
+    base::OnceCallback<void(base::TimeDelta)> release;
+    ardia::SettleArgs armed_args;
+    armed_args.timeout = base::Milliseconds(2000);
+    armed_args.quiet = base::Milliseconds(200);
+    armed_args.long_request = base::Milliseconds(5000);
+    armed_args.max_inflight = 0;
+    armed_args.idle = false;
+    armed_args.frame = false;
+    armed_args.on_armed = base::BindOnce([](bool* f) { *f = true; }, &armed_notified);
+    armed_args.release_out = &release;
+    std::optional<base::DictValue> armed_out;
+    auto cancel = ardia::StartSettleOpCallback(
+        &wc, std::move(armed_args),
+        base::BindOnce([](std::optional<base::DictValue>* out,
+                          base::expected<base::DictValue, std::string> res) {
+          CHECK(res.has_value());
+          *out = std::move(*res);
+        }, &armed_out));
+    CHECK(static_cast<bool>(release));
+    CHECK(!armed_notified);
+    cdp_state.event_sink.Run("Target.attachedToTarget",
+                             IframeAttached("S_ARM", "T_ARM"), "", 10, false);
+    auto steps = std::move(cdp_state.sent);
+    cdp_state.sent.clear();
+    for (auto& step : steps) std::move(step.done).Run(base::DictValue());
+    CHECK(armed_notified);
+    cdp_state.event_sink.Run("Network.requestWillBeSent",
+                             base::DictValue().Set("requestId", "r_arm"), "S_ARM", 10, false);
+    base::OneShotTimer::AdvanceAndRun(base::Milliseconds(1000));
+    CHECK(!armed_out.has_value());
+    std::move(release).Run(base::Milliseconds(2000));
+    base::OneShotTimer::AdvanceAndRun(base::Milliseconds(300));
+    CHECK(!armed_out.has_value());
+    cdp_state.event_sink.Run("Network.loadingFinished",
+                             base::DictValue().Set("requestId", "r_arm"), "S_ARM", 10, false);
+    base::OneShotTimer::AdvanceAndRun(base::Milliseconds(200));
+    CHECK(armed_out.has_value());
+    CHECK(armed_out->FindBool("settled").value_or(false));
+    CHECK(armed_out->FindDict("network")->FindInt("seen").value_or(-1) == 1);
+    CHECK(armed_out->FindDouble("waitedMs").value_or(-1.0) == 500.0);
+    std::ignore = cancel.Release();
+    finish();
+  }
   ardia::StubTab() = nullptr;
   ardia::g_cdp = nullptr;
+}
+
+void TestGeometryOnlyRefRefreshBypassesModalAndMaxRefs() {
+  ardia::FakeCdpState cdp_state;
+  ardia::g_cdp = &cdp_state;
+  content::RenderFrameHost main_rfh;
+  main_rfh.token = "F1";
+  ardia::g_rfh_by_token_main = &main_rfh;
+  ardia::g_rfh_by_token_child = nullptr;
+  content::WebContents wc;
+  wc.main_frame = &main_rfh;
+
+  const int saved_resolve = ardia::g_resolve_item;
+  ardia::g_resolve_item = 3;
+  ardia::g_simulate_rebind = true;
+  ardia::g_rebound_e1 = false;
+  ardia::g_e2_deleted = false;
+  ardia::g_last_mark_ref.clear();
+
+  ardia::TabOpArgs args;
+  args.kind = ardia::TabOpKind::kSnapshot;
+  args.geometry_only = true;
+  args.ref = "e1";
+  args.max_refs = 1;
+  args.occlusion = false;
+
+  std::optional<base::DictValue> out;
+  auto cancel = ardia::StartTabOpCallback(
+      &wc, std::move(args),
+      base::BindOnce([](std::optional<base::DictValue>* dst,
+                        base::expected<base::DictValue, std::string> res) {
+        CHECK(res.has_value());
+        *dst = std::move(*res);
+      }, &out));
+
+  CHECK(cdp_state.sent.size() == 1 && cdp_state.sent[0].method == "Target.setAutoAttach");
+  auto attach = std::move(cdp_state.sent[0]);
+  cdp_state.sent.clear();
+  std::move(attach.done).Run(base::DictValue());
+
+  auto burst = std::move(cdp_state.sent);
+  cdp_state.sent.clear();
+  for (auto& s : burst) {
+    if (s.method == "Page.getLayoutMetrics") {
+      std::move(s.done).Run(base::DictValue().Set(
+          "cssVisualViewport",
+          base::DictValue().Set("clientWidth", 1000.0).Set("clientHeight", 700.0).Set("pageX", 0.0).Set("pageY", 0.0)));
+    } else if (s.method == "DOMSnapshot.captureSnapshot") {
+      base::ListValue strings;
+      strings.Append("F1").Append("https://example.com/").Append("#document").Append("DIALOG").Append("BUTTON");
+      base::DictValue nodes;
+      nodes.Set("backendNodeId", base::ListValue().Append(1).Append(11).Append(12).Append(13));
+      nodes.Set("nodeName", base::ListValue().Append(2).Append(3).Append(4).Append(4));
+      nodes.Set("attributes", base::ListValue().Append(base::ListValue()).Append(base::ListValue()).Append(base::ListValue()).Append(base::ListValue()));
+      base::DictValue layout;
+      layout.Set("nodeIndex", base::ListValue().Append(0).Append(1).Append(2).Append(3));
+      layout.Set("bounds", base::ListValue()
+                               .Append(base::ListValue().Append(0).Append(0).Append(1000).Append(700))
+                               .Append(base::ListValue().Append(200).Append(100).Append(400).Append(300))
+                               .Append(base::ListValue().Append(240).Append(140).Append(80).Append(30))
+                               .Append(base::ListValue().Append(25).Append(50).Append(90).Append(35)));
+      base::DictValue doc;
+      doc.Set("frameId", 0).Set("documentURL", 1).Set("scrollOffsetX", 0.0).Set("scrollOffsetY", 0.0).Set("nodes", std::move(nodes)).Set("layout", std::move(layout));
+      std::move(s.done).Run(base::DictValue().Set("strings", std::move(strings)).Set("documents", base::ListValue().Append(std::move(doc))));
+    } else if (s.method == "Accessibility.getFullAXTree") {
+      base::ListValue rprops;
+      rprops.Append(MakeAxProp("url", base::Value("https://example.com/")));
+      base::ListValue dprops;
+      dprops.Append(MakeAxProp("modal", base::Value(true)));
+      base::ListValue nodes;
+      nodes.Append(MakeAxNode(1, -1, 1, "RootWebArea", "Root", std::move(rprops), base::ListValue().Append("2").Append("4")));
+      nodes.Append(MakeAxNode(2, 1, 11, "dialog", "Modal", std::move(dprops), base::ListValue().Append("3")));
+      nodes.Append(MakeAxNode(3, 2, 12, "button", "ModalBtn", base::ListValue(), base::ListValue()));
+      nodes.Append(MakeAxNode(4, 1, 13, "button", "BgBtn", base::ListValue(), base::ListValue()));
+      std::move(s.done).Run(base::DictValue().Set("nodes", std::move(nodes)));
+    }
+  }
+  CHECK(out.has_value());
+  CHECK(!out->FindBool("refOffscreen").value_or(true));
+  const base::DictValue* box = out->FindDict("refBox");
+  CHECK(box != nullptr);
+  CHECK(box->FindDouble("x").value_or(-1.0) == 25.0);
+  CHECK(box->FindDouble("y").value_or(-1.0) == 50.0);
+  CHECK(box->FindDouble("width").value_or(-1.0) == 90.0);
+  CHECK(box->FindDouble("height").value_or(-1.0) == 35.0);
+  CHECK(ardia::g_rebound_e1);
+  CHECK(ardia::g_last_mark_ref == "e1");
+  const std::string* recorded_ref = out->FindString("recordedMarkRef");
+  CHECK(recorded_ref && *recorded_ref == "e1");
+  std::ignore = cancel.Release();
+  ardia::g_simulate_rebind = false;
+  ardia::g_rebound_e1 = false;
+  ardia::g_e2_deleted = false;
+  ardia::g_resolve_item = saved_resolve;
+  ardia::g_cdp = nullptr;
+  base::SequencedTaskRunner::GetCurrentDefault()->Drain();
 }
 
 }
@@ -3646,6 +3824,7 @@ int main() {
   TestHitProbeFailsClosedWithoutScroll();
   TestSnapshotRetakesWhenAModelFrameChanges();
   TestSettleTrackingFailsClosed();
+  TestGeometryOnlyRefRefreshBypassesModalAndMaxRefs();
   std::printf("cli fastpaths scenarios passed\n");
   return 0;
 }

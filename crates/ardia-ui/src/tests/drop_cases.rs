@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::msg::{Emit, Msg};
 use crate::sidebar::drag::{
-    DragKind, DragState, DropContext, DropSpot, PaneDrag, SplitHalf, page_of, split_row_key,
+    DragKind, DragState, DragSubject, DropContext, DropSpot, LiftPhase, PaneDrag, SplitHalf,
+    page_of, split_row_key,
 };
 use crate::sidebar::model::{Entry, sections};
 use crate::window::browser_window::{DroppedTab, drop_tab_actions};
@@ -411,14 +412,17 @@ fn drag_state(
                 .find(|id| group.tab_ids.contains(id))
                 .cloned()
                 .expect("a member");
-            s.group = Some(g.clone());
-            s.group_members = Rc::new(group.tab_ids.iter().cloned().collect());
+            s.subject = DragSubject::Group {
+                id: g.clone(),
+                members: Rc::new(group.tab_ids.iter().cloned().collect()),
+                height: 0.0,
+            };
             (lead, DragKind::Group)
         }
     };
     s.dragging = Some(tab.clone());
     s.kind = Some(kind);
-    s.lifted = true;
+    s.lift = LiftPhase::Lifted;
     s.order = ctx.order.clone();
     s.moving = Rc::new(ctx.moving_with(&tab));
     s.hold_groups = target.hold == TabHold::Group;
@@ -842,8 +846,11 @@ fn a_folder_dropped_in_another_profiles_rows_moves_its_tabs_to_that_profile() {
     let mut drag = DragState::default();
     drag.dragging = Some(t1.clone());
     drag.kind = Some(DragKind::Tile);
-    drag.lifted = true;
-    drag.folder = Some((folder, Rc::new(vec![t1.clone(), t2.clone()])));
+    drag.lift = LiftPhase::Lifted;
+    drag.subject = DragSubject::Folder {
+        id: folder,
+        members: Rc::new(vec![t1.clone(), t2.clone()]),
+    };
     drag.spot = Some(DropSpot::BeforeRow(t3.clone()));
     let messages = ctx.messages(&t1, &drag);
     let refused = apply(&mut replay, &window, messages);
@@ -964,7 +971,7 @@ fn drops_above_a_group_led_by_a_reversed_split_land_above_the_whole_group() {
         let mut drag = DragState::default();
         drag.dragging = Some(tab.clone());
         drag.kind = Some(DragKind::Row);
-        drag.lifted = true;
+        drag.lift = LiftPhase::Lifted;
         drag.order = ctx.order.clone();
         drag.spot = Some(DropSpot::BeforeRow(header));
         if tab != t3 {
@@ -975,13 +982,16 @@ fn drops_above_a_group_led_by_a_reversed_split_land_above_the_whole_group() {
                 .cloned()
                 .collect();
             assert_eq!(shown, vec![t2.clone(), t1.clone()]);
-            drag.pane = Some(PaneDrag {
-                split: split_row_key(split.as_str()),
-                panes: Rc::new(shown),
-                from: 1,
-                lead: 0.0,
-                content: 200.0,
-            });
+            drag.subject = DragSubject::Pane {
+                drag: PaneDrag {
+                    split: split_row_key(split.as_str()),
+                    panes: Rc::new(shown),
+                    from: 1,
+                    lead: 0.0,
+                    content: 200.0,
+                },
+                slots: std::collections::HashMap::new(),
+            };
         }
         let messages = ctx.messages(&tab, &drag);
         apply(&mut replay, &window, messages);

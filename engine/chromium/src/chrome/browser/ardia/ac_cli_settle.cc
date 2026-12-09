@@ -35,10 +35,14 @@ constexpr base::TimeDelta kLoadingPoll = base::Milliseconds(150);
 
 class SettleOp : public content::WebContentsObserver {
  public:
-  static void Start(content::WebContents* contents,
-                    SettleArgs args,
-                    Reply out) {
-    (new SettleOp(contents, std::move(args), std::move(out)))->Begin();
+  static base::ScopedClosureRunner Start(content::WebContents* contents,
+                                         SettleArgs args,
+                                         SettleDone done) {
+    SettleOp* op = new SettleOp(contents, std::move(args), std::move(done));
+    base::WeakPtr<SettleOp> weak = op->weak_factory_.GetWeakPtr();
+    op->Begin();
+    return base::ScopedClosureRunner(
+        base::BindOnce(&SettleOp::Fail, weak, std::string("cancelled")));
   }
 
   void DidStartNavigation(content::NavigationHandle* navigation) override {
@@ -92,17 +96,16 @@ class SettleOp : public content::WebContentsObserver {
  private:
   enum class Phase { kQuiet, kIdle, kFrame };
 
-  SettleOp(content::WebContents* contents, SettleArgs args, Reply out)
+  SettleOp(content::WebContents* contents, SettleArgs args, SettleDone done)
       : content::WebContentsObserver(contents),
         args_(std::move(args)),
-        out_(std::move(out)) {}
+        done_(std::move(done)) {}
 
   void Begin() {
     ++CliCounts().settles;
     started_ = base::TimeTicks::Now();
     content::WebContents* contents = web_contents();
-    if (std::optional<std::string> refused =
-            CliReadRefusal(contents, args_.allow_file_pages)) {
+    if (auto refused = CliReadRefusal(contents, args_.allow_file_pages)) {
       return Fail(*refused);
     }
     if (!args_.owner.empty()) {
@@ -111,14 +114,18 @@ class SettleOp : public content::WebContentsObserver {
                                       weak_factory_.GetWeakPtr(),
                                       std::string("cancelled")));
     }
-    drawing_ = contents->IncrementCapturerCount(gfx::Size(), true, false,
-                                                false);
+    drawing_ = contents->IncrementCapturerCount(gfx::Size(), true, false, false);
     policy_ = std::make_unique<CliPolicyWatch>(
         contents, base::BindRepeating(&SettleOp::PolicyChanged,
                                       weak_factory_.GetWeakPtr()));
-    deadline_.Start(FROM_HERE, args_.timeout,
-                    base::BindOnce(&SettleOp::TimedOut,
-                                   base::Unretained(this)));
+    armed_ = args_.release_out != nullptr;
+    if (armed_) {
+      *args_.release_out =
+          base::BindOnce(&SettleOp::Release, weak_factory_.GetWeakPtr());
+    } else {
+      deadline_.Start(FROM_HERE, args_.timeout,
+                      base::BindOnce(&SettleOp::TimedOut, base::Unretained(this)));
+    }
     std::string error;
     const CdpAccess access{.allow_file_pages = args_.allow_file_pages};
     cdp_ = CdpSession::Attach(contents, access, &error);
@@ -132,8 +139,7 @@ class SettleOp : public content::WebContentsObserver {
                base::BindOnce(&SettleOp::TrackingStep,
                               weak_factory_.GetWeakPtr(), std::string()));
     cdp_->Send("Network.enable", base::DictValue(),
-               base::BindOnce(&SettleOp::NetworkOn,
-                              weak_factory_.GetWeakPtr()));
+               base::BindOnce(&SettleOp::NetworkOn, weak_factory_.GetWeakPtr()));
     if (args_.idle && !contents->IsLoading()) {
       const std::string frame_token = SettleFrameToken(web_contents());
       if (!frame_token.empty()) {
@@ -151,53 +157,56 @@ class SettleOp : public content::WebContentsObserver {
     ++world_epoch_;
     idle_context_.reset();
     idle_frame_token_.clear();
-    warming_world_ = false;
-    waiting_warm_world_ = false;
+    warming_world_ = waiting_warm_world_ = false;
   }
 
   void WarmedWorld(uint64_t epoch, std::string frame_token, CdpResult result) {
-    if (finished_ || epoch != world_epoch_) {
-      return;
-    }
+    if (finished_ || epoch != world_epoch_) return;
     warming_world_ = false;
     std::optional<int> context =
-        result.has_value() ? result->FindInt("executionContextId")
-                           : std::nullopt;
+        result.has_value() ? result->FindInt("executionContextId") : std::nullopt;
     if (context) {
       idle_context_ = *context;
       idle_frame_token_ = std::move(frame_token);
     }
-    if (!waiting_warm_world_) {
-      return;
-    }
+    if (!waiting_warm_world_) return;
     waiting_warm_world_ = false;
-    if (phase_ != Phase::kIdle || warm_attempt_ != attempt_) {
-      return;
-    }
-    if (!context) {
-      return RequestFreshWorld(attempt_, idle_began_);
-    }
+    if (phase_ != Phase::kIdle || warm_attempt_ != attempt_) return;
+    if (!context) return RequestFreshWorld(attempt_, idle_began_);
     EvalIdle(attempt_, idle_began_, *context, true);
   }
 
-  void PolicyChanged() {
-    if (std::optional<std::string> refused =
-            CliReadRefusal(web_contents(), args_.allow_file_pages)) {
-      Fail(*refused);
+  void CheckArmed() {
+    if (armed_ && network_ready_ && !requests_.SetupPending() &&
+        args_.on_armed) {
+      std::move(args_.on_armed).Run();
     }
   }
 
-  void TrackingStep(std::string session, CdpResult result) {
-    network_incomplete_ |=
-        !requests_.SetupAnswered(session, result.has_value());
+  void Release(base::TimeDelta timeout) {
+    if (finished_ || !armed_) return;
+    armed_ = false;
+    started_ = base::TimeTicks::Now();
+    if (timeout <= base::TimeDelta()) return TimedOut();
+    deadline_.Start(FROM_HERE, timeout,
+                    base::BindOnce(&SettleOp::TimedOut, base::Unretained(this)));
     ScheduleQuiet();
   }
 
+  void PolicyChanged() {
+    if (auto refused = CliReadRefusal(web_contents(), args_.allow_file_pages))
+      Fail(*refused);
+  }
+
+  void TrackingStep(std::string session, CdpResult result) {
+    network_incomplete_ |= !requests_.SetupAnswered(session, result.has_value());
+    if (armed_) return CheckArmed();
+    ScheduleQuiet();
+  }
   void NetworkOn(CdpResult result) {
-    if (!result.has_value()) {
-      network_incomplete_ = true;
-    }
+    if (!result.has_value()) network_incomplete_ = true;
     network_ready_ = true;
+    if (armed_) return CheckArmed();
     ScheduleQuiet();
   }
 
@@ -228,6 +237,7 @@ class SettleOp : public content::WebContentsObserver {
       const std::string* child = params.FindString("sessionId");
       network_incomplete_ |= !child || child->empty();
       if ((child && requests_.Detach(*child) > 0) || dropped) {
+        if (armed_) return CheckArmed();
         ScheduleQuiet(retried ? kRetryBackoff : base::TimeDelta());
       }
       return;
@@ -254,21 +264,15 @@ class SettleOp : public content::WebContentsObserver {
             quiet_timer_.IsRunning()) {
           return;
         }
-        if (ResetToQuiet()) {
-          retried = true;
-        }
+        if (ResetToQuiet()) retried = true;
         ScheduleQuiet(retried ? kRetryBackoff : base::TimeDelta());
         return;
       }
-      if (dropped) {
-        ScheduleQuiet(retried ? kRetryBackoff : base::TimeDelta());
-      }
+      if (dropped) ScheduleQuiet(retried ? kRetryBackoff : base::TimeDelta());
     } else if (method == "Network.loadingFinished" ||
                method == "Network.loadingFailed") {
       if (!requests_.Finish(session, *request)) {
-        if (ResetToQuiet()) {
-          retried = true;
-        }
+        if (ResetToQuiet()) retried = true;
         ScheduleQuiet(retried ? kRetryBackoff : base::TimeDelta());
       } else {
         const bool still_busy =
@@ -309,7 +313,7 @@ class SettleOp : public content::WebContentsObserver {
   }
 
   void ScheduleQuiet(base::TimeDelta min_delay = base::TimeDelta()) {
-    if (finished_ || !network_ready_) {
+    if (finished_ || !network_ready_ || armed_) {
       return;
     }
     if (std::optional<std::string> refused = CliTabRefusal(web_contents())) {
@@ -497,9 +501,7 @@ class SettleOp : public content::WebContentsObserver {
   }
 
   void Done(bool settled) {
-    if (finished_) {
-      return;
-    }
+    if (finished_) return;
     DrainDropped();
     int long_lived = 0;
     const int inflight = requests_.Count(args_.long_request, &long_lived);
@@ -523,9 +525,7 @@ class SettleOp : public content::WebContentsObserver {
     summary.idle = idle_;
     summary.frame = frame_;
     summary.loops = loops_;
-    if (quiet_at_) {
-      summary.quiet_at_ms = quiet_at_->InMilliseconds();
-    }
+    if (quiet_at_) summary.quiet_at_ms = quiet_at_->InMilliseconds();
     summary.idle_ms = idle_ms_;
     summary.frame_ms = frame_ms_;
     summary.allow_file_pages = args_.allow_file_pages;
@@ -535,28 +535,23 @@ class SettleOp : public content::WebContentsObserver {
   void Fail(const std::string& why) { Finish(base::unexpected(why)); }
 
   void Finish(base::expected<base::DictValue, std::string> outcome) {
-    if (finished_) {
-      return;
-    }
+    if (finished_) return;
     finished_ = true;
     deadline_.Stop();
     quiet_timer_.Stop();
     frame_timer_.Stop();
     drawing_.RunAndReset();
     Observe(nullptr);
-    if (outcome.has_value()) {
-      out_.Send(std::move(outcome.value()));
-    } else {
-      out_.Error(outcome.error());
-    }
+    if (done_) std::move(done_).Run(std::move(outcome));
     weak_factory_.InvalidateWeakPtrs();
     base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, this);
   }
 
   SettleArgs args_;
-  Reply out_;
+  SettleDone done_;
   int op_id_ = 0;
   bool finished_ = false;
+  bool armed_ = false;
   Phase phase_ = Phase::kQuiet;
   base::TimeTicks started_;
   base::TimeTicks frame_began_;
@@ -593,8 +588,10 @@ class SettleOp : public content::WebContentsObserver {
 
 }
 
-void StartSettleOp(content::WebContents* contents, SettleArgs args, Reply out) {
-  SettleOp::Start(contents, std::move(args), std::move(out));
+base::ScopedClosureRunner StartSettleOpCallback(content::WebContents* contents,
+                                                SettleArgs args,
+                                                SettleDone done) {
+  return SettleOp::Start(contents, std::move(args), std::move(done));
 }
 
 }

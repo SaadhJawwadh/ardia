@@ -757,7 +757,7 @@ impl Client {
     }
 
     pub fn local_reading(&self) -> Option<(LocalReading, u64)> {
-        if ON_WORKER.with(std::cell::Cell::get) {
+        if ON_WORKER.try_with(std::cell::Cell::get).unwrap_or(false) {
             return None;
         }
         let (ask, answer) = mpsc::sync_channel(1);
@@ -1466,7 +1466,7 @@ impl Worker {
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
-        ON_WORKER.with(|on| on.set(true));
+        let _ = ON_WORKER.try_with(|on| on.set(true));
         self.load_queue();
         self.local.prune(now_ms());
         loop {

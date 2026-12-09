@@ -21,6 +21,13 @@ pub struct Grants {
     pub window_root: bool,
     pub tab_viewport: bool,
     pub webview_origins: bool,
+    pub extensions: bool,
+    #[serde(default = "legacy_script_access")]
+    pub scripts: bool,
+}
+
+fn legacy_script_access() -> bool {
+    true
 }
 
 impl Grants {
@@ -33,6 +40,8 @@ impl Grants {
             AccessToggle::WindowRoot => self.window_root,
             AccessToggle::TabViewport => self.tab_viewport,
             AccessToggle::WebViewOrigins => self.webview_origins,
+            AccessToggle::Extensions => self.extensions,
+            AccessToggle::Scripts => self.scripts,
         }
     }
 
@@ -45,6 +54,8 @@ impl Grants {
             AccessToggle::WindowRoot => self.window_root = on,
             AccessToggle::TabViewport => self.tab_viewport = on,
             AccessToggle::WebViewOrigins => self.webview_origins = on,
+            AccessToggle::Extensions => self.extensions = on,
+            AccessToggle::Scripts => self.scripts = on,
         }
     }
 }
@@ -58,6 +69,8 @@ pub struct Effective {
     pub window_root: bool,
     pub tab_viewport: bool,
     pub webview_origins: bool,
+    pub extensions: bool,
+    pub scripts: bool,
 }
 
 pub fn available(manifest: &ManifestV3, toggle: AccessToggle) -> bool {
@@ -70,6 +83,8 @@ pub fn available(manifest: &ManifestV3, toggle: AccessToggle) -> bool {
         AccessToggle::WindowRoot => caps.window_root,
         AccessToggle::TabViewport => caps.tab_viewport,
         AccessToggle::WebViewOrigins => !caps.webview.is_empty(),
+        AccessToggle::Extensions => caps.extensions,
+        AccessToggle::Scripts => caps.scripts.is_some(),
     }
 }
 
@@ -84,6 +99,8 @@ pub fn effective(manifest: &ManifestV3, grants: &Grants) -> Effective {
         window_root: on(AccessToggle::WindowRoot),
         tab_viewport: on(AccessToggle::TabViewport),
         webview_origins: on(AccessToggle::WebViewOrigins),
+        extensions: on(AccessToggle::Extensions),
+        scripts: on(AccessToggle::Scripts),
     }
 }
 
@@ -152,6 +169,10 @@ impl GrantBook {
                 let previous = std::mem::take(&mut grants);
                 grants.approved = hash;
                 let first = previous.approved.is_empty();
+                grants.extensions =
+                    available(manifest, AccessToggle::Extensions) && (first || previous.extensions);
+                grants.scripts =
+                    available(manifest, AccessToggle::Scripts) && (first || previous.scripts);
                 grants.ui_overrides = available(manifest, AccessToggle::UiOverrides)
                     && (first || previous.ui_overrides);
             }
@@ -163,6 +184,18 @@ impl GrantBook {
         }
         grants.set(toggle, on);
         self.commit(&manifest.id, grants, on)
+    }
+
+    pub fn migrate_official_grant(&mut self, manifest: &ManifestV3) -> Result<bool, String> {
+        let grants = Grants {
+            approved: manifest.capability_hash(),
+            enabled: true,
+            ..Grants::default()
+        };
+        if self.plugins.get(&manifest.id) == Some(&grants) {
+            return Ok(false);
+        }
+        self.commit(&manifest.id, grants, true)
     }
 
     pub fn turn_off(&mut self, id: &str) -> Result<bool, String> {
@@ -259,6 +292,13 @@ pub fn access_items(manifest: &ManifestV3) -> Vec<AccessItem> {
         caps.net.as_ref(),
         "any server",
     ));
+    if let Some(detail) = super::capabilities::programs_disclosure(&manifest.contributions.programs)
+    {
+        items.push(AccessItem {
+            blast: Blast::Subprocesses,
+            detail,
+        });
+    }
     let mut flagged = |on: bool, blast: Blast, detail: &str| {
         if on {
             items.push(AccessItem {
@@ -301,6 +341,78 @@ pub fn access_items(manifest: &ManifestV3) -> Vec<AccessItem> {
         items.push(AccessItem {
             blast: Blast::WebViewOrigins,
             detail: origin.clone(),
+        });
+    }
+    items.extend(page_items(manifest));
+    items
+}
+
+fn listed(items: &[String], limit: usize) -> String {
+    let shown: Vec<&str> = items.iter().take(limit).map(String::as_str).collect();
+    match items.len().saturating_sub(limit) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+pub fn page_items(manifest: &ManifestV3) -> Vec<AccessItem> {
+    let contributions = &manifest.contributions;
+    let mut items = Vec::new();
+    if manifest.capabilities.extensions || !contributions.extensions.is_empty() {
+        let names: Vec<String> = contributions
+            .extensions
+            .iter()
+            .map(|decl| decl.name.clone())
+            .collect();
+        items.push(AccessItem {
+            blast: Blast::PageScripts,
+            detail: if names.is_empty() {
+                "installs its own Chrome extensions in your profiles".to_owned()
+            } else {
+                format!(
+                    "installs Chrome extensions in your profiles: {} (removed when turned off; your own extensions are never touched)",
+                    listed(&names, 6)
+                )
+            },
+        });
+    }
+    for extension in &contributions.extensions {
+        for permission in &extension.permissions {
+            items.push(AccessItem {
+                blast: Blast::PageScripts,
+                detail: format!("{}: {permission}", extension.name),
+            });
+        }
+    }
+    if let Some(declared) = manifest.capabilities.scripts.as_ref() {
+        let mut sites = contributions.page_matches();
+        sites.extend(declared.iter().cloned());
+        sites.sort();
+        sites.dedup();
+        items.push(AccessItem {
+            blast: Blast::PageScripts,
+            detail: if declared.is_empty() {
+                "runs scripts and styles on any http(s) site, and talks to them over a private local bridge".to_owned()
+            } else {
+                format!(
+                    "runs scripts and styles on {}, and talks to them over a private local bridge",
+                    listed(&sites, 6)
+                )
+            },
+        });
+    }
+    if !contributions.themes.is_empty() || manifest.capabilities.ui_overrides {
+        let sites = contributions.theme_sites();
+        items.push(AccessItem {
+            blast: Blast::ChromeOverrides,
+            detail: if sites.is_empty() {
+                "restyles Ardia's colors, glass and corners".to_owned()
+            } else {
+                format!(
+                    "restyles Ardia's colors, glass and corners, with its own look on {}",
+                    listed(&sites, 6)
+                )
+            },
         });
     }
     items

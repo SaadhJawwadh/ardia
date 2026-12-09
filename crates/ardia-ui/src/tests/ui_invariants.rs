@@ -762,7 +762,7 @@ fn incognito_cue_renders_once_across_all_layouts_and_modes(cx: &mut TestAppConte
     struct LookGuard;
     impl Drop for LookGuard {
         fn drop(&mut self) {
-            ardia_theme::theme_look::set_thread_look(None);
+            ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::Inherit);
         }
     }
     let wear = |doc: serde_json::Value| -> LookGuard {
@@ -773,7 +773,9 @@ fn incognito_cue_renders_once_across_all_layouts_and_modes(cx: &mut TestAppConte
             &mut problems,
         );
         assert!(problems.is_empty(), "{problems:?}");
-        ardia_theme::theme_look::set_thread_look(Some(look));
+        ardia_theme::theme_look::set_thread_look(
+            ardia_theme::theme_look::ThreadLook::from_override(look),
+        );
         LookGuard
     };
 
@@ -1236,50 +1238,6 @@ fn incognito_cue_renders_once_across_all_layouts_and_modes(cx: &mut TestAppConte
         },
     );
 
-    struct PageBarStub;
-    impl crate::plugins::model::PluginHost for PageBarStub {
-        fn window_eligible(&self, _: &ardia_state::WindowId) -> bool {
-            true
-        }
-
-        fn surface_tree(&self, _: &str, _: &str) -> Option<crate::plugins::model::PluginNode> {
-            None
-        }
-
-        fn mount_surface(&self, _: crate::plugins::model::SurfaceMount) {}
-
-        fn unmount_surface(&self, _: &str, _: &str, _: &ardia_state::WindowId) {}
-
-        fn fire(
-            &self,
-            _: &str,
-            _: &str,
-            _: &ardia_state::WindowId,
-            _: &str,
-            _: Vec<serde_json::Value>,
-            _: bool,
-        ) -> bool {
-            false
-        }
-
-        fn open_url(&self, _: &ardia_state::WindowId, _: &str) {}
-
-        fn page_bar(
-            &self,
-            _: &ardia_state::WindowId,
-            _: &ardia_state::TabId,
-        ) -> Option<crate::plugins::model::PageBarMatch> {
-            Some(crate::plugins::model::PageBarMatch {
-                plugin: "Notes".into(),
-                url: "https://one.example/".into(),
-                at: 0,
-                buttons: vec![crate::plugins::model::PageBarButton::Action(
-                    crate::plugins::model::HostAction::Address,
-                )],
-            })
-        }
-    }
-
     let custom_tab = browser.new_tab(cx, "https://one.example/");
     browser.act(
         cx,
@@ -1287,39 +1245,6 @@ fn incognito_cue_renders_once_across_all_layouts_and_modes(cx: &mut TestAppConte
             tab: custom_tab.clone(),
         },
     );
-    browser
-        .host
-        .set_plugins(Some(std::sync::Arc::new(PageBarStub)));
-    let (selectors, ax_count) = cues(cx);
-    assert_eq!(
-        selectors,
-        vec!["url-incognito"],
-        "custom page bar must show inline incognito cue"
-    );
-    assert_eq!(ax_count, 1, "custom page bar AX count");
-
-    let empty_top = browser.new_tab(cx, "");
-    browser.act(
-        cx,
-        Action::SplitTabs {
-            tabs: vec![empty_top, custom_tab.clone()],
-            orientation: ardia_state::model::Orientation::Vertical,
-        },
-    );
-    browser.act(
-        cx,
-        Action::ActivateTab {
-            tab: custom_tab.clone(),
-        },
-    );
-    let (selectors, ax_count) = cues(cx);
-    assert_eq!(
-        selectors,
-        vec!["url-incognito"],
-        "vertical split with custom page bar must still show one incognito cue"
-    );
-    assert_eq!(ax_count, 1, "vertical split + custom page bar AX count");
-    browser.host.set_plugins(None);
 
     browser.act(
         cx,
@@ -1492,7 +1417,7 @@ fn the_incognito_icon_stays_in_a_160pt_sidebar_when_a_theme_hides_the_address_fi
     struct LookGuard;
     impl Drop for LookGuard {
         fn drop(&mut self) {
-            ardia_theme::theme_look::set_thread_look(None);
+            ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::Inherit);
         }
     }
     let mut problems = Vec::new();
@@ -1504,7 +1429,9 @@ fn the_incognito_icon_stays_in_a_160pt_sidebar_when_a_theme_hides_the_address_fi
         &mut problems,
     );
     assert!(problems.is_empty(), "{problems:?}");
-    ardia_theme::theme_look::set_thread_look(Some(look));
+    ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::from_override(
+        look,
+    ));
     let _look = LookGuard;
 
     let browser = Browser::open_kind(cx, WindowKind::Incognito, |_| {});

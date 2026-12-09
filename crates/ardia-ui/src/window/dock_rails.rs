@@ -21,7 +21,14 @@ pub struct RailPlan {
     pub edge: DockEdge,
     pub rect: Option<Rect>,
     pub panels: Vec<DockPanel>,
+    pub handles: Vec<u64>,
     pub active: usize,
+}
+
+impl RailPlan {
+    pub fn lit(&self, highlighted: Option<u64>) -> Option<u64> {
+        highlighted.filter(|handle| self.handles.contains(handle))
+    }
 }
 
 pub fn plan(docks: &Docks, private: bool) -> Vec<RailPlan> {
@@ -31,7 +38,7 @@ pub fn plan(docks: &Docks, private: bool) -> Vec<RailPlan> {
     if !chrome_slots::has_dock_panels() && !any_entries {
         return Vec::new();
     }
-    let shown = chrome_slots::shown_dock_panels_in(docks, private);
+    let shown = chrome_slots::shown_dock_handles_in(docks, private);
     DockEdge::ALL
         .into_iter()
         .filter_map(|edge| {
@@ -40,22 +47,22 @@ pub fn plan(docks: &Docks, private: bool) -> Vec<RailPlan> {
             if rail.collapsed || chrome_slots::muted(slot) {
                 return None;
             }
-            let here: Vec<&DockPanel> = shown
+            let here: Vec<(u64, &DockPanel)> = shown
                 .iter()
-                .filter(|(at, _)| *at == edge)
-                .map(|(_, panel)| panel)
+                .filter(|(at, _, _)| *at == edge)
+                .map(|(_, handle, panel)| (*handle, panel))
                 .collect();
             if here.is_empty() && !chrome_slots::contributed_in(slot, private) {
                 return None;
             }
-            let ids: Vec<&str> = here.iter().map(|panel| panel.id.as_ref()).collect();
+            let ids: Vec<&str> = here.iter().map(|(_, panel)| panel.id.as_ref()).collect();
             let order = rail.ordered(&ids);
             let active_id = rail.active_of(&ids);
-            let panels: Vec<DockPanel> = order
+            let (handles, panels): (Vec<u64>, Vec<DockPanel>) = order
                 .iter()
-                .filter_map(|id| here.iter().find(|panel| panel.id.as_ref() == *id))
-                .map(|panel| (*panel).clone())
-                .collect();
+                .filter_map(|id| here.iter().find(|(_, panel)| panel.id.as_ref() == *id))
+                .map(|(handle, panel)| (*handle, (*panel).clone()))
+                .unzip();
             let active = panels
                 .iter()
                 .position(|panel| Some(panel.id.as_ref()) == active_id)
@@ -64,6 +71,7 @@ pub fn plan(docks: &Docks, private: bool) -> Vec<RailPlan> {
                 edge,
                 rect: None,
                 panels,
+                handles,
                 active,
             })
         })
@@ -230,7 +238,8 @@ pub fn rail(
         .panels
         .get(plan.active)
         .map(|panel| crate::chrome_slots::Portal::new(panel.view.clone()));
-    div()
+    let lit = plan.lit(crate::chrome_slots::highlighted());
+    let element = div()
         .id(SharedString::from(format!("dock-rail-{}", edge.as_str())))
         .debug_selector(move || format!("dock-rail-{}", edge.as_str()))
         .size_full()
@@ -267,7 +276,11 @@ pub fn rail(
                 .children(body),
         )
         .child(splitter(edge, p))
-        .into_any_element()
+        .into_any_element();
+    match lit {
+        Some(handle) => crate::chrome_slots::outlined(handle, true, element),
+        None => element,
+    }
 }
 
 pub fn placed(plan: &RailPlan, element: AnyElement) -> Option<AnyElement> {
@@ -282,4 +295,50 @@ pub fn placed(plan: &RailPlan, element: AnyElement) -> Option<AnyElement> {
             .child(element)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn hovering_a_dock_row_in_the_inspector_lights_up_its_live_rail(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let panel = DockPanel {
+                id: "p.chat".into(),
+                title: "Chat".into(),
+                owner: "plugin:p".into(),
+                view: cx.new(|_| Blank).into(),
+            };
+            let handle = chrome_slots::register_dock_panel(DockEdge::Right, panel, cx);
+            let row = chrome_slots::dock_panels(cx)[0].id;
+            assert_eq!(
+                row,
+                handle.id(),
+                "the Inspector row carries the dock handle"
+            );
+            let plans = plan(&Docks::default(), false);
+            let rail = plans
+                .iter()
+                .find(|rail| rail.edge == DockEdge::Right)
+                .expect("the right rail is planned");
+            assert_eq!(rail.handles, vec![row]);
+            assert_eq!(rail.lit(chrome_slots::highlighted()), None);
+            assert!(chrome_slots::set_highlight(Some(row), cx));
+            assert_eq!(rail.lit(chrome_slots::highlighted()), Some(row));
+            assert_eq!(rail.lit(Some(row + 1)), None, "other rows leave it alone");
+            assert!(chrome_slots::set_highlight(None, cx));
+            assert!(handle.dispose(cx));
+        });
+    }
 }

@@ -225,6 +225,73 @@ pub fn feed_configured(feed: &str, key: &str) -> bool {
     matches!(scheme.as_deref(), Some("https" | "http")) && !key.trim().is_empty()
 }
 
+pub fn backend_available() -> bool {
+    platform::Sparkle::available()
+}
+
+pub fn peek_state() -> Option<UpdaterState> {
+    UPDATER.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|updater| updater.as_ref().map(Updater::state))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendStart {
+    NotTried,
+    Started,
+    Failed,
+}
+
+impl BackendStart {
+    pub fn name(self) -> &'static str {
+        match self {
+            BackendStart::NotTried => "notTried",
+            BackendStart::Started => "started",
+            BackendStart::Failed => "failed",
+        }
+    }
+}
+
+pub fn peek_backend_start() -> Option<BackendStart> {
+    UPDATER.with(|cell| {
+        cell.try_borrow().ok().and_then(|updater| {
+            updater.as_ref().map(|updater| {
+                if !updater.configured_by_bundle() {
+                    BackendStart::NotTried
+                } else if updater.sparkle.is_some() {
+                    BackendStart::Started
+                } else {
+                    BackendStart::Failed
+                }
+            })
+        })
+    })
+}
+
+pub const STARTS_ON_LAUNCH: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+));
+
+pub fn build_configured() -> bool {
+    configured_from(platform::info_string)
+}
+
+pub fn build_configured_peek() -> bool {
+    configured_from(platform::info_string_peek)
+}
+
+fn configured_from(info: impl Fn(&str) -> Option<String>) -> bool {
+    let feed = Updater::feed_override()
+        .or_else(|| info("SUFeedURL"))
+        .unwrap_or_default();
+    let key = info("SUPublicEDKey").unwrap_or_default();
+    feed_configured(&feed, &key)
+}
+
 pub struct Updater {
     isolated: bool,
     background: bool,
@@ -1022,6 +1089,7 @@ fn deferred_start_if(generation: u64, isolated: bool, background: bool, stopped:
 }
 
 pub(crate) fn start_for(coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>) {
+    platform::attach(coordinator);
     let told = std::sync::Arc::downgrade(coordinator);
     on_pending_change(move || {
         if let Some(coordinator) = told.upgrade() {
@@ -1032,7 +1100,8 @@ pub(crate) fn start_for(coordinator: &std::sync::Arc<crate::coordinator::AppCoor
     });
     let scratch = coordinator.config.scratch;
     let background = coordinator.config.background;
-    coordinator.after_first_windows(move |_| {
+    coordinator.after_first_windows(move |coordinator| {
+        platform::after_launch(coordinator);
         apply_test_pending_update(scratch);
         schedule_deferred_start(scratch, background);
     });
@@ -1163,6 +1232,18 @@ pub fn retry_switch() {
 
 pub fn note_later(event: SwitchEvent) {
     NOTED.with(|noted| noted.borrow_mut().push(event));
+}
+
+pub fn held_update_dropped() {
+    platform::held_update_dropped();
+}
+
+pub fn remember_install_failure(build: u64) {
+    platform::remember_install_failure(build);
+}
+
+pub fn flush_settings(wait_at_most: Duration) {
+    platform::flush_settings(wait_at_most);
 }
 
 pub fn current_channel() -> UpdateChannel {
@@ -1428,6 +1509,13 @@ impl Updater {
                 pending.version
             );
         }
+        if self
+            .sparkle
+            .as_ref()
+            .is_some_and(platform::Sparkle::install)
+        {
+            return;
+        }
         match staged().filter(|_| pending.downloaded) {
             Some(staged) if dropping(&staged.build) => {}
             Some(staged) => {
@@ -1456,11 +1544,7 @@ impl Updater {
         if self.isolated && Self::feed_override().is_none() {
             return false;
         }
-        let feed = Self::feed_override()
-            .or_else(|| platform::info_string("SUFeedURL"))
-            .unwrap_or_default();
-        let key = platform::info_string("SUPublicEDKey").unwrap_or_default();
-        feed_configured(&feed, &key)
+        build_configured()
     }
 
     pub fn configured(&self) -> bool {
@@ -1527,6 +1611,7 @@ impl Updater {
             return;
         }
         CHANNEL.with(|current| current.set(channel));
+        platform::channel_switched(channel);
         if let Some(staged) = staged() {
             set_pending(None);
             read_feed_for(staged);
@@ -1627,6 +1712,13 @@ mod platform {
     pub const CHOICE_SKIP: isize = 0;
     pub const CHOICE_INSTALL: isize = 1;
     pub const CHOICE_DISMISS: isize = 2;
+
+    pub fn attach(_coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>) {}
+    pub fn held_update_dropped() {}
+    pub fn remember_install_failure(_build: u64) {}
+    pub fn after_launch(_coordinator: &crate::coordinator::AppCoordinator) {}
+    pub fn flush_settings(_wait_at_most: std::time::Duration) {}
+    pub fn channel_switched(_channel: super::UpdateChannel) {}
 
     pub fn retry_after(after: std::time::Duration) {
         crate::counted::main_queue::later_under(
@@ -1764,6 +1856,10 @@ mod platform {
             Some("nightly") => super::UpdateChannel::Nightly,
             _ => super::UpdateChannel::Stable,
         }
+    }
+
+    pub fn info_string_peek(key: &str) -> Option<String> {
+        info_string(key)
     }
 
     pub fn info_string(key: &str) -> Option<String> {
@@ -2118,7 +2214,8 @@ mod platform {
     }
 
     impl Sparkle {
-        pub fn start() -> Option<Sparkle> {
+        fn framework_classes() -> Option<(Retained<AnyObject>, &'static AnyClass, &'static AnyClass)>
+        {
             let bundle: Option<Retained<AnyObject>> =
                 unsafe { msg_send![class!(NSBundle), mainBundle] };
             let bundle = bundle?;
@@ -2134,6 +2231,15 @@ mod platform {
             }
             let standard_class = AnyClass::get(c"SPUStandardUserDriver")?;
             let updater_class = AnyClass::get(c"SPUUpdater")?;
+            Some((bundle, standard_class, updater_class))
+        }
+
+        pub fn available() -> bool {
+            Self::framework_classes().is_some()
+        }
+
+        pub fn start() -> Option<Sparkle> {
+            let (bundle, standard_class, updater_class) = Self::framework_classes()?;
             let delegate: Retained<UpdaterDelegate> =
                 unsafe { msg_send![UpdaterDelegate::alloc(), init] };
             let standard: Option<Retained<AnyObject>> = unsafe {
@@ -2225,11 +2331,28 @@ mod platform {
             let text: Option<Retained<NSString>> = unsafe { msg_send![&*url?, absoluteString] };
             text.map(|text| text.to_string())
         }
+
+        pub fn install(&self) -> bool {
+            false
+        }
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "updater_linux.rs"]
+mod platform;
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{present_notice, relaunch_into_update};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
+    pub fn attach(_coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>) {}
+    pub fn held_update_dropped() {}
+    pub fn remember_install_failure(_build: u64) {}
+    pub fn after_launch(_coordinator: &crate::coordinator::AppCoordinator) {}
+    pub fn flush_settings(_wait_at_most: std::time::Duration) {}
+    pub fn channel_switched(_channel: super::UpdateChannel) {}
     pub fn short_version() -> Option<String> {
         Some(crate::cli::current_app_version())
     }
@@ -2238,6 +2361,9 @@ mod platform {
     }
     pub fn info_string(_key: &str) -> Option<String> {
         None
+    }
+    pub fn info_string_peek(key: &str) -> Option<String> {
+        info_string(key)
     }
     pub fn default_string(_key: &str) -> Option<String> {
         None
@@ -2269,6 +2395,9 @@ mod platform {
     pub struct Sparkle;
 
     impl Sparkle {
+        pub fn available() -> bool {
+            false
+        }
         pub fn start() -> Option<Sparkle> {
             None
         }
@@ -2292,6 +2421,484 @@ mod platform {
         pub fn check_in_background(&self) {}
         pub fn feed_url(&self) -> Option<String> {
             None
+        }
+        pub fn install(&self) -> bool {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::cell::{Cell, RefCell};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Weak};
+    use std::time::Duration;
+
+    use base64::Engine as _;
+    use serde_json::Value;
+
+    use super::{
+        PendingUpdate, SwitchEvent, current_channel, display_version, note_later, set_pending,
+        settle_now,
+    };
+    use crate::coordinator::AppCoordinator;
+    use crate::windows_updates::{self as updates, Backend, Install, Prefs, Ready, Session};
+
+    const AUTOMATIC_CHECKS_KEY: &str = "SUEnableAutomaticChecks";
+    const AUTOMATIC_DOWNLOADS_KEY: &str = "SUAutomaticallyUpdate";
+    const LAST_CHECK_MS_KEY: &str = "ACUpdateLastCheckMs";
+    pub const INSTALL_FAILED_KEY: &str = "ACUpdateInstallFailedBuild";
+    const INSTALL_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+    struct Attached {
+        coordinator: Weak<AppCoordinator>,
+        data_dir: Option<PathBuf>,
+    }
+
+    thread_local! {
+        static ATTACHED: RefCell<Option<Attached>> = const { RefCell::new(None) };
+        static PREFS: RefCell<Option<Prefs>> = const { RefCell::new(None) };
+        static INSTALL: RefCell<Option<Option<Install>>> = const { RefCell::new(None) };
+        static OFFERED: Cell<Option<(super::UpdateChannel, u64)>> = const { Cell::new(None) };
+        static INSTALLING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn attach(coordinator: &Arc<AppCoordinator>) {
+        let data_dir = coordinator.config().data_dir.clone();
+        PREFS.with(|prefs| {
+            *prefs.borrow_mut() = Some(Prefs::open(
+                data_dir.as_ref().map(|dir| dir.join(updates::PREFS_FILE)),
+            ))
+        });
+        ATTACHED.with(|attached| {
+            *attached.borrow_mut() = Some(Attached {
+                coordinator: coordinator.weak(),
+                data_dir,
+            })
+        });
+    }
+
+    fn attached_coordinator() -> Weak<AppCoordinator> {
+        ATTACHED.with(|attached| {
+            attached
+                .borrow()
+                .as_ref()
+                .map(|attached| attached.coordinator.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn data_dir() -> Option<PathBuf> {
+        ATTACHED.with(|attached| attached.borrow().as_ref()?.data_dir.clone())
+    }
+
+    fn install() -> Option<Install> {
+        INSTALL.with(|install| {
+            install
+                .borrow_mut()
+                .get_or_insert_with(read_install)
+                .clone()
+        })
+    }
+
+    fn read_install() -> Option<Install> {
+        let exe = std::env::current_exe().ok()?;
+        match updates::read_install(exe.parent()?, updates::this_cpu()) {
+            Ok(install) => Some(install),
+            Err(reason) => {
+                log::info!("[updater] this Windows build doesn't update itself ({reason:?})");
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn attach_for_test(data_dir: Option<PathBuf>, install: Option<Install>) {
+        PREFS.with(|prefs| {
+            *prefs.borrow_mut() = data_dir
+                .as_ref()
+                .map(|dir| Prefs::open(Some(dir.join(updates::PREFS_FILE))))
+        });
+        ATTACHED.with(|attached| {
+            *attached.borrow_mut() = data_dir.map(|data_dir| Attached {
+                coordinator: Weak::new(),
+                data_dir: Some(data_dir),
+            })
+        });
+        INSTALL.with(|slot| *slot.borrow_mut() = Some(install));
+    }
+
+    fn feed() -> updates::Feed {
+        updates::Feed::release(super::Updater::feed_override())
+    }
+
+    fn with_prefs<T>(run: impl FnOnce(&mut Prefs) -> T) -> Option<T> {
+        PREFS.with(|prefs| prefs.borrow_mut().as_mut().map(run))
+    }
+
+    fn automatic() -> bool {
+        with_prefs(|prefs| prefs.flag(AUTOMATIC_CHECKS_KEY))
+            .flatten()
+            .unwrap_or(true)
+    }
+
+    pub fn short_version() -> Option<String> {
+        Some(crate::cli::current_app_version())
+    }
+    pub fn build_channel() -> super::UpdateChannel {
+        super::channel_of_version(&crate::cli::current_app_version())
+    }
+    pub fn info_string(key: &str) -> Option<String> {
+        info_string_with(key, install)
+    }
+    pub fn info_string_peek(key: &str) -> Option<String> {
+        info_string_with(key, peek_install)
+    }
+    fn peek_install() -> Option<Install> {
+        INSTALL
+            .with(|install| install.borrow().clone())
+            .unwrap_or_else(read_install)
+    }
+    fn info_string_with(key: &str, install: impl FnOnce() -> Option<Install>) -> Option<String> {
+        let refused_override = super::Updater::feed_override()
+            .is_some_and(|feed| !ardia_update_core::is_valid_windows_published_under(&feed));
+        if refused_override || data_dir().is_none() || install().is_none() {
+            return None;
+        }
+        match key {
+            "SUFeedURL" => Some(feed().base),
+            "SUPublicEDKey" => Some(base64::engine::general_purpose::STANDARD.encode(feed().key)),
+            _ => None,
+        }
+    }
+    pub fn default_string(key: &str) -> Option<String> {
+        with_prefs(|prefs| prefs.string(key)).flatten()
+    }
+    pub fn set_default_string(key: &str, value: &str) {
+        with_prefs(|prefs| prefs.set(key, Value::from(value)));
+    }
+    pub fn default_bool(key: &str) -> bool {
+        with_prefs(|prefs| prefs.flag(key))
+            .flatten()
+            .unwrap_or(false)
+    }
+    pub fn set_default_bool(key: &str, on: bool) {
+        with_prefs(|prefs| prefs.set(key, Value::from(on)));
+    }
+    pub fn set_default_integer(key: &str, value: i64) {
+        with_prefs(|prefs| prefs.set(key, Value::from(value)));
+    }
+    pub fn show_not_set_up() {}
+    pub fn retry_after(after: Duration) {
+        later(after, super::retry_switch);
+    }
+    pub fn later(after: Duration, job: impl FnOnce() + Send + 'static) {
+        later_on(&attached_coordinator(), after, job);
+    }
+
+    fn later_on(
+        coordinator: &Weak<AppCoordinator>,
+        after: Duration,
+        job: impl FnOnce() + Send + 'static,
+    ) {
+        match coordinator.upgrade() {
+            Some(coordinator) => {
+                coordinator.later_under("updater", crate::counted::token(), after, move |_| job());
+            }
+            None => log::debug!("[updater] no app to run an update step on"),
+        }
+    }
+    pub fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64)
+    }
+    pub fn read_feed(
+        build: String,
+        channel: super::UpdateChannel,
+        generation: u64,
+        _feed: String,
+        _allowed: Vec<String>,
+    ) {
+        super::staged_checked(build, channel, generation, Ok(None))
+    }
+
+    fn offer(channel: super::UpdateChannel, build: u64, update: PendingUpdate) {
+        OFFERED.with(|offered| offered.set(Some((channel, build))));
+        set_pending(Some(update));
+    }
+
+    fn drop_offer() {
+        OFFERED.with(|offered| offered.set(None));
+        set_pending(None);
+    }
+
+    fn drop_offer_if(drops: impl FnOnce(super::UpdateChannel, u64) -> bool) {
+        if OFFERED
+            .with(Cell::get)
+            .is_some_and(|(channel, build)| drops(channel, build))
+        {
+            drop_offer();
+        }
+    }
+
+    fn drop_offer_from_another_channel(current: super::UpdateChannel) {
+        drop_offer_if(|channel, _| channel != current);
+    }
+
+    pub fn held_update_dropped() {
+        INSTALLING.with(|installing| installing.set(false));
+    }
+
+    pub fn remember_install_failure(build: u64) {
+        set_default_integer(INSTALL_FAILED_KEY, build as i64);
+    }
+
+    pub fn after_launch(coordinator: &AppCoordinator) {
+        let Some(build) = default_string(INSTALL_FAILED_KEY) else {
+            return;
+        };
+        with_prefs(|prefs| prefs.set(INSTALL_FAILED_KEY, Value::Null));
+        log::info!("[updater] the installer for build {build} didn't start when Ardia last quit");
+        if !coordinator.show_update_notice(updates::install_failure_notice()) {
+            log::info!("[updater] no window to tell about the failed update");
+        }
+    }
+
+    pub fn flush_settings(wait_at_most: Duration) {
+        PREFS.with(|prefs| {
+            if let Some(prefs) = prefs.borrow().as_ref()
+                && !prefs.flush_within(wait_at_most)
+            {
+                log::warn!("[updater] the update settings weren't all saved before quitting");
+            }
+        });
+    }
+
+    pub fn channel_switched(channel: super::UpdateChannel) {
+        drop_offer_from_another_channel(channel);
+        if let Some(coordinator) = attached_coordinator().upgrade() {
+            coordinator.drop_held_update_off_channel(channel);
+        }
+    }
+
+    pub fn deliver(
+        backend: &Backend,
+        channel: super::UpdateChannel,
+        session: Session,
+        install_after: bool,
+    ) {
+        let current = current_channel();
+        drop_offer_from_another_channel(current);
+        if channel != current {
+            log::info!(
+                "[updater] dropped a {} check's result after the switch to {}",
+                super::channel_name(channel),
+                super::channel_name(current)
+            );
+            note_later(SwitchEvent::Finished { failed: false });
+            return settle_now();
+        }
+        match session {
+            Session::UpToDate => {
+                drop_offer();
+                note_later(SwitchEvent::NotFound {
+                    newer_than_latest: false,
+                });
+                note_later(SwitchEvent::Finished { failed: false });
+            }
+            Session::Found(offer_found) => {
+                let shown = display_version(&offer_found.version);
+                offer(
+                    channel,
+                    offer_found.build,
+                    PendingUpdate {
+                        version: shown.clone(),
+                        downloaded: backend
+                            .ready(channel)
+                            .is_some_and(|ready| ready.offer.build == offer_found.build),
+                    },
+                );
+                note_later(SwitchEvent::Found(shown));
+                note_later(SwitchEvent::Finished { failed: false });
+            }
+            Session::Ready(ready) => {
+                ardia_telemetry::counts::count("windows_update_downloads");
+                let shown = display_version(&ready.offer.version);
+                offer(
+                    channel,
+                    ready.offer.build,
+                    PendingUpdate {
+                        version: shown.clone(),
+                        downloaded: true,
+                    },
+                );
+                note_later(SwitchEvent::Found(shown));
+                note_later(SwitchEvent::Finished { failed: false });
+                if install_after {
+                    install_ready(backend, ready, channel);
+                }
+            }
+            Session::Failed(failure) => {
+                ardia_telemetry::counts::count(if failure.downloading() {
+                    "windows_update_download_failures"
+                } else {
+                    "windows_update_check_failures"
+                });
+                log::warn!(
+                    "[updater] the Windows update check failed: {}",
+                    failure.describe()
+                );
+                note_later(SwitchEvent::Finished { failed: true });
+            }
+        }
+        settle_now();
+    }
+
+    fn install_ready(backend: &Backend, ready: Ready, channel: super::UpdateChannel) {
+        if INSTALLING.with(|installing| installing.replace(true)) {
+            return;
+        }
+        let backend = backend.clone();
+        let coordinator = attached_coordinator();
+        let started = crate::counted::thread_under(
+            "windows-update-install",
+            crate::counted::token(),
+            move || {
+                let build = ready.offer.build;
+                let held = updates::hold(&ready, channel);
+                later_on(&coordinator, Duration::ZERO, move || {
+                    held_for_quit(&backend, channel, build, held)
+                });
+            },
+        );
+        if let Err(problem) = started {
+            INSTALLING.with(|installing| installing.set(false));
+            log::warn!("[updater] couldn't check the Windows update before installing: {problem}");
+        }
+    }
+
+    pub fn held_for_quit(
+        backend: &Backend,
+        channel: super::UpdateChannel,
+        build: u64,
+        held: Result<updates::Held, updates::Failure>,
+    ) {
+        match held {
+            Err(failure) if channel != current_channel() => {
+                INSTALLING.with(|installing| installing.set(false));
+                backend.forget_ready_of(channel, build);
+                log::info!(
+                    "[updater] a {} update that no longer applies failed its check: {}",
+                    super::channel_name(channel),
+                    failure.describe()
+                );
+            }
+            Ok(held) => {
+                log::info!(
+                    "[updater] build {} is verified and held; it installs once Ardia has quit",
+                    held.ready().offer.build
+                );
+                let kept = attached_coordinator().upgrade().is_some_and(|coordinator| {
+                    coordinator.hold_update_for_quit(held, current_channel())
+                });
+                if kept {
+                    later(INSTALL_RETRY_AFTER, || {
+                        INSTALLING.with(|installing| installing.set(false))
+                    });
+                } else {
+                    INSTALLING.with(|installing| installing.set(false));
+                }
+            }
+            Err(failure) => {
+                INSTALLING.with(|installing| installing.set(false));
+                ardia_telemetry::counts::count("windows_update_install_failures");
+                log::warn!(
+                    "[updater] the Windows update didn't install: {}",
+                    failure.describe()
+                );
+                backend.forget_ready_of(channel, build);
+                drop_offer_if(|offered_on, offered| offered_on == channel && offered == build);
+            }
+        }
+    }
+
+    pub struct Sparkle {
+        backend: Backend,
+    }
+
+    impl Sparkle {
+        pub fn available() -> bool {
+            data_dir().is_some() && peek_install().is_some()
+        }
+        pub fn start() -> Option<Sparkle> {
+            let downloads = data_dir()?.join(updates::DOWNLOADS_FOLDER);
+            let transport = crate::net::shared_when_first_used()?;
+            Some(Sparkle {
+                backend: Backend::new(install()?, feed(), downloads, transport),
+            })
+        }
+        pub fn automatic_checks(&self) -> bool {
+            automatic()
+        }
+        pub fn automatic_downloads(&self) -> bool {
+            automatic()
+        }
+        pub fn set_automatic(&self, on: bool) {
+            set_default_bool(AUTOMATIC_CHECKS_KEY, on);
+            set_default_bool(AUTOMATIC_DOWNLOADS_KEY, on);
+        }
+        pub fn can_check(&self) -> bool {
+            !self.backend.busy()
+        }
+        pub fn session_in_progress(&self) -> bool {
+            self.backend.busy()
+        }
+        pub fn last_check_ms(&self) -> Option<f64> {
+            default_string(LAST_CHECK_MS_KEY).and_then(|ms| ms.parse().ok())
+        }
+        pub fn check(&self) {
+            drop_offer_from_another_channel(current_channel());
+            note_later(SwitchEvent::Switched(current_channel()));
+            note_later(SwitchEvent::Started);
+            self.begin(true, false);
+        }
+        pub fn check_in_background(&self) {
+            self.begin(automatic(), false);
+        }
+        pub fn feed_url(&self) -> Option<String> {
+            Some(self.backend.feed_url(current_channel()))
+        }
+        pub fn install(&self) -> bool {
+            let channel = current_channel();
+            drop_offer_from_another_channel(channel);
+            match self.backend.ready(channel) {
+                Some(ready) => install_ready(&self.backend, ready, channel),
+                None => self.begin(true, true),
+            }
+            true
+        }
+
+        fn begin(&self, fetch_installer: bool, install_after: bool) {
+            let backend = self.backend.clone();
+            let coordinator = attached_coordinator();
+            let channel = current_channel();
+            let started = self
+                .backend
+                .begin(channel, fetch_installer, move |session| {
+                    later_on(&coordinator, Duration::ZERO, move || {
+                        set_default_integer(LAST_CHECK_MS_KEY, now_secs().saturating_mul(1000));
+                        deliver(&backend, channel, session, install_after);
+                    });
+                });
+            if started {
+                ardia_telemetry::counts::count("windows_update_checks");
+            } else if self.backend.busy() {
+                log::info!("[updater] a Windows update check is already running");
+            } else {
+                note_later(SwitchEvent::Finished { failed: true });
+            }
         }
     }
 }
@@ -2687,6 +3294,196 @@ mod tests {
         assert_eq!(chosen_channel(Some("nightly"), unused), NIGHTLY);
         assert_eq!(chosen_channel(None, || NIGHTLY), NIGHTLY);
         assert_eq!(chosen_channel(Some("beta"), || NIGHTLY), NIGHTLY);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_installed_windows_build_sets_up_updates_and_lights_the_button_for_a_verified_download() {
+        use crate::windows_updates::{Backend, Feed, Install, Offer, Ready, Session};
+        let _clean = CleanState;
+        let data = tempfile::tempdir().unwrap();
+        let install = Install {
+            folder: data.path().to_path_buf(),
+            version: "0.2.51-nightly.3".to_owned(),
+            build: 7300,
+            cpu: crate::windows_updates::this_cpu(),
+        };
+        platform::attach_for_test(None, None);
+        assert!(!Updater::new(false, false).state().configured);
+        platform::attach_for_test(Some(data.path().to_path_buf()), Some(install.clone()));
+        let updater = Updater::new(false, false);
+        let state = updater.state();
+        assert!(
+            state.configured,
+            "an installed Windows build has updates set up"
+        );
+        assert!(state.automatic_checks && state.automatic_downloads);
+        assert!(state.can_check);
+        updater.sparkle.as_ref().unwrap().set_automatic(false);
+        assert!(!updater.state().automatic_checks);
+        assert_eq!(
+            Updater::new(false, false)
+                .sparkle
+                .map(|sparkle| sparkle.automatic_checks()),
+            Some(false),
+            "the automatic setting is saved"
+        );
+
+        let backend = Backend::new(
+            install,
+            Feed::release(None),
+            data.path().join("Updates"),
+            crate::net::shared_when_first_used().unwrap(),
+        );
+        let offer = Offer {
+            version: "0.2.51-nightly.4".to_owned(),
+            build: 7400,
+            url: String::new(),
+            sha256: [0; 32],
+            bytes: 1,
+        };
+        CHANNEL.with(|current| current.set(NIGHTLY));
+        let ready = Ready {
+            offer: offer.clone(),
+            path: data.path().join("Updates").join("Ardia-Setup-7400.exe"),
+        };
+        platform::deliver(&backend, NIGHTLY, Session::Found(offer), false);
+        assert_eq!(
+            pending_update(),
+            Some(PendingUpdate {
+                version: "0.2.51 Nightly 4".to_owned(),
+                downloaded: false,
+            })
+        );
+        platform::deliver(&backend, NIGHTLY, Session::Ready(ready.clone()), false);
+        assert_eq!(
+            pending_update(),
+            Some(PendingUpdate {
+                version: "0.2.51 Nightly 4".to_owned(),
+                downloaded: true,
+            })
+        );
+        platform::deliver(&backend, NIGHTLY, Session::UpToDate, false);
+        assert_eq!(pending_update(), None);
+
+        platform::deliver(&backend, NIGHTLY, Session::Ready(ready.clone()), false);
+        CHANNEL.with(|current| current.set(STABLE));
+        platform::deliver(
+            &backend,
+            STABLE,
+            Session::Failed(crate::windows_updates::Failure::Status(503)),
+            false,
+        );
+        assert_eq!(
+            pending_update(),
+            None,
+            "a nightly offered before the switch to Stable is gone even when Stable's check fails"
+        );
+        platform::deliver(&backend, NIGHTLY, Session::Ready(ready), false);
+        assert_eq!(
+            pending_update(),
+            None,
+            "a nightly check that finishes after the switch to Stable offers nothing"
+        );
+        NOTED.with(|noted| noted.borrow_mut().clear());
+        platform::attach_for_test(None, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_failed_install_drops_only_its_own_build_and_keeps_a_newer_offer() {
+        use crate::windows_updates::{Backend, Failure, Feed, Install, Offer, Ready, Session};
+        let _clean = CleanState;
+        let data = tempfile::tempdir().unwrap();
+        let install = Install {
+            folder: data.path().to_path_buf(),
+            version: "0.2.51-nightly.3".to_owned(),
+            build: 7300,
+            cpu: crate::windows_updates::this_cpu(),
+        };
+        platform::attach_for_test(Some(data.path().to_path_buf()), Some(install.clone()));
+        let backend = Backend::new(
+            install,
+            Feed::release(None),
+            data.path().join("Updates"),
+            crate::net::shared_when_first_used().unwrap(),
+        );
+        let newer = Ready {
+            offer: Offer {
+                version: "0.2.51-nightly.5".to_owned(),
+                build: 7500,
+                url: String::new(),
+                sha256: [0; 32],
+                bytes: 1,
+            },
+            path: data.path().join("Updates").join("Ardia-Setup-7500.exe"),
+        };
+        CHANNEL.with(|current| current.set(NIGHTLY));
+        platform::deliver(&backend, NIGHTLY, Session::Ready(newer), false);
+        platform::held_for_quit(&backend, NIGHTLY, 7400, Err(Failure::Checksum));
+        assert_eq!(
+            pending_update(),
+            Some(PendingUpdate {
+                version: "0.2.51 Nightly 5".to_owned(),
+                downloaded: true,
+            }),
+            "a failed install of an older build keeps the newer offer another check made meanwhile"
+        );
+        platform::held_for_quit(&backend, NIGHTLY, 7500, Err(Failure::Checksum));
+        assert_eq!(pending_update(), None);
+        NOTED.with(|noted| noted.borrow_mut().clear());
+        platform::attach_for_test(None, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_installer_that_wouldnt_start_is_told_once_on_the_next_launch() {
+        let data = tempfile::tempdir().unwrap();
+        platform::attach_for_test(Some(data.path().to_path_buf()), None);
+        remember_install_failure(7400);
+        assert_eq!(
+            platform::default_string(platform::INSTALL_FAILED_KEY).as_deref(),
+            Some("7400")
+        );
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("install-failed"),
+        ));
+        let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =
+            std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = crate::coordinator::AppCoordinator::new(
+            store,
+            engine,
+            crate::CoordinatorConfig::default(),
+        );
+        app.set_waker(|| {});
+        app.start();
+        for _ in 0..12 {
+            if app.pump().rounds == 0 && app.poll_parked() == 0 {
+                break;
+            }
+        }
+        let shown = |app: &crate::coordinator::AppCoordinator| {
+            let state = app.store().snapshot();
+            state
+                .window_order
+                .iter()
+                .filter_map(|id| state.window(id.as_str()))
+                .flat_map(|window| window.chrome.toasts.iter())
+                .filter(|toast| toast.message == crate::windows_updates::install_failure_notice())
+                .count()
+        };
+        platform::after_launch(&app);
+        assert_eq!(shown(&app), 1);
+        assert_eq!(platform::default_string(platform::INSTALL_FAILED_KEY), None);
+        platform::after_launch(&app);
+        assert_eq!(shown(&app), 1, "it is told once");
+        platform::attach_for_test(None, None);
     }
 
     #[cfg(not(target_os = "macos"))]

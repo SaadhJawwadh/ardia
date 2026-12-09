@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,13 @@ packaging = module('packaging', REPO / 'scripts/linux/package.py')
 elf_fixture = module('elf_fixture', REPO / 'scripts/linux/elf_fixture.py')
 formats = packaging.linux_formats
 
+
+def bash_shells():
+    found = {}
+    for candidate in (shutil.which('bash'), '/bin/bash'):
+        if candidate and os.path.exists(candidate):
+            found.setdefault(os.path.realpath(candidate), candidate)
+    return list(found.values())
 
 
 class RetireSeriesBaseTests(unittest.TestCase):
@@ -212,6 +220,60 @@ class TargetTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class BuildStepTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = pathlib.Path(scratch.name)
+        self.repo = root / 'repo'
+        self.build = self.repo / 'engine/patches/build'
+        self.build.mkdir(parents=True)
+        (self.repo / 'engine/patches/series').write_text('')
+        for name in ('05-build.sh', 'env.sh', 'target_config.py'):
+            shutil.copy2(BUILD / name, self.build / name)
+        (self.build / 'step-guard.sh').write_text('')
+        (self.build / 'pathguard.py').write_text('')
+        game = self.build / 'game-resource.sh'
+        game.write_text('#!/usr/bin/env bash\nexit 0\n')
+        game.chmod(0o755)
+        self.cb = root / 'chromium-build'
+        (self.cb / 'chromium_git/chromium/src').mkdir(parents=True)
+        (self.cb / 'depot_tools').mkdir()
+        autoninja = self.cb / 'depot_tools/autoninja'
+        autoninja.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+        autoninja.chmod(0o755)
+        self.platform = 'mac' if sys.platform == 'darwin' else 'linux'
+        self.config = target.configuration(self.platform, 'arm64', {})
+
+    def autoninja_args(self, shell, **extra):
+        env = {key: value for key, value in os.environ.items() if key not in ('JOBS', 'TARGETS', 'KEEP_GOING', 'GN_OUT_CONFIGS')}
+        env.update(AC_CHROMIUM_BUILD=str(self.cb), AC_REPO=str(self.repo), AC_TARGET_OS=self.platform, AC_TARGET_CPU='arm64', **extra)
+        result = subprocess.run([shell, str(self.build / '05-build.sh'), '--apply'], env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, f'{shell}: {result.stderr}')
+        return result.stdout.split()
+
+    def autoninja_tail(self):
+        return ['-k', '0', '-C', f'out/{self.config["GN_OUT_CONFIGS"]}', *self.config['AC_CHROMIUM_TARGET'].split()]
+
+    def test_autoninja_takes_no_job_flag_when_jobs_is_unset(self):
+        for shell in bash_shells():
+            with self.subTest(shell=shell):
+                self.assertEqual(self.autoninja_args(shell), self.autoninja_tail())
+
+    def test_jobs_becomes_the_job_flag(self):
+        for shell in bash_shells():
+            with self.subTest(shell=shell):
+                self.assertEqual(self.autoninja_args(shell, JOBS='8'), ['-j', '8', *self.autoninja_tail()])
+
+    def test_a_step_never_expands_an_array_that_can_stay_empty_without_the_guard(self):
+        for script in sorted(BUILD.glob('*.sh')):
+            text = script.read_text()
+            for name in sorted(set(re.findall(r'^\s*(?:local\s+)?(\w+)=\(\)', text, re.M))):
+                guarded = f'${{{name}[@]+"${{{name}[@]}}"}}'
+                bare = re.findall(r'\$\{' + name + r'\[[@*]\]\}', text.replace(guarded, ''))
+                self.assertEqual(bare, [], f'{script.name}: {name}=() can stay empty, and bash older than 4.4 (macOS /bin/bash 3.2) stops with "{name}[@]: unbound variable" under set -u; expand it as {guarded}')
+
+
 class SeriesFixtureTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -290,6 +352,51 @@ cp "$here/../external.h" "$src/shared/external.h"
         self.run_command('materialize', '--until', 'mac.patch', self.root / 'inactive', success=False)
         (self.tree / 'value').write_text('drift\n')
         self.run_command('check', success=False)
+
+    def test_a_relative_materialize_dir_gets_the_layers_too(self):
+        self.run_command('capture-base')
+        work = self.root / 'work'
+        work.mkdir()
+        result = subprocess.run([sys.executable, str(self.here / 'series.py'), 'materialize', '--platform', 'linux',
+                                 '--cpu', 'x64', '--until', 'engine/linux', 'relative'],
+                                env=self.env, cwd=work, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((work / 'relative/shared/external.h').read_text(), 'replacement header\n')
+        self.assertEqual((work / 'relative/owned/name').read_text(), 'linux')
+        self.assertFalse((self.repo / 'relative').exists())
+
+    def test_a_materialize_dir_through_a_symlink_and_dot_dot_is_where_the_filesystem_puts_it(self):
+        self.run_command('capture-base')
+        (self.root / 'a').mkdir()
+        (self.root / 'b/subdir').mkdir(parents=True)
+        (self.root / 'a/link').symlink_to(self.root / 'b/subdir')
+        self.run_command('materialize', '--until', 'engine/linux', f'{self.root}/a/link/../out')
+        self.assertEqual((self.root / 'b/out/value').read_text(), 'linux\n')
+        self.assertEqual((self.root / 'b/out/shared/external.h').read_text(), 'replacement header\n')
+        self.assertEqual((self.root / 'b/out/owned/name').read_text(), 'linux')
+        self.assertFalse((self.root / 'a/out').exists())
+        (self.root / 'c').mkdir()
+        (self.root / 'c/link').symlink_to(self.tree / 'shared')
+        refused = self.run_command('materialize', '--until', 'engine/linux', f'{self.root}/c/link/../fresh', success=False)
+        self.assertIn('overlaps', refused.stderr)
+        self.assertFalse((self.tree / 'fresh').exists())
+        self.assertFalse((self.root / 'c/fresh').exists())
+
+    def test_a_platform_set_selects_each_platform_it_names(self):
+        (self.here / 'both.patch').write_text('--- a/other\n+++ b/other\n@@ -1 +1 @@\n-base\n+both\n')
+        (self.here / 'win.patch').write_text('--- a/third\n+++ b/third\n@@ -1 +1 @@\n-base\n+win\n')
+        (self.here / 'series').write_text('chromium mac.patch mac\nchromium linux.patch linux\nchromium both.patch mac,linux\n'
+                                          'chromium win.patch linux,win\nlayer engine/mac mac\nlayer engine/linux linux\n')
+        linux = self.run_command('files', platform='linux').stdout
+        mac = self.run_command('files', platform='mac').stdout
+        self.assertIn('chromium both.patch:', linux)
+        self.assertIn('chromium win.patch:', linux)
+        self.assertIn('chromium both.patch:', mac)
+        self.assertNotIn('chromium win.patch:', mac)
+        for selector in ('windows', 'mac,', 'all,linux', 'linux,linux'):
+            (self.here / 'series').write_text(f'chromium mac.patch mac\nchromium linux.patch linux\nchromium both.patch {selector}\n'
+                                              'chromium win.patch win\n')
+            self.assertIn('unknown platform', self.run_command('files', success=False).stderr, selector)
 
     def test_a_patch_added_after_others_that_edit_the_same_file_applies_to_a_tree_holding_them(self):
         (self.tree / 'value').write_text('a\nb\nc\nd\ne\nf\ng\n')
@@ -416,14 +523,11 @@ class PackagingTests(unittest.TestCase):
             (output / 'libEGL.so').write_bytes(b'library')
             app_lib = root / 'libardia_app_host.so'
             app_lib.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host = root / 'ardia-plugin-host'
-            plugin_host.write_bytes(elf_fixture.elf_needing('GLIBC_2.2.5', 'GLIBC_2.28'))
-            plugin_host.chmod(0o755)
-            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz', plugin_host=plugin_host)
+            archive = packaging.package(output, app_lib, root / 'ardia.tar.xz')
             with tarfile.open(archive) as packed:
                 names = packed.getnames()
                 self.assertIn('ardia/lib/ardia/libardia_app.so', names)
-                self.assertIn('ardia/lib/ardia/ardia-plugin-host', names)
+                self.assertFalse(any('ardia-plugin' in name for name in names))
                 self.assertIn('ardia/lib/ardia/libEGL.so', names)
                 self.assertFalse(any('ardia-ui' in name for name in names))
                 self.assertNotIn('--no-sandbox', packed.extractfile('ardia/bin/ardia').read().decode())
@@ -784,6 +888,7 @@ class PackagingTests(unittest.TestCase):
             self.assertTrue((pkgdir / 'usr/share/polkit-1/actions/dev.ardia.linux.policy').is_file())
             self.assertTrue((pkgdir / 'usr/bin/ardia').is_file())
             self.assertTrue((pkgdir / 'usr/lib/ardia/ardia').is_file())
+            self.assertEqual((pkgdir / 'usr/lib/ardia/package-manager').read_text(), 'pacman\n')
         if shutil.which('makepkg'):
             with tempfile.TemporaryDirectory() as scratch:
                 shutil.copy(REPO / 'scripts/linux/arch/PKGBUILD', scratch)

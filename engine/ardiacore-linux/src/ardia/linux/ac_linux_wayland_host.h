@@ -22,6 +22,7 @@ struct WaylandHooks {
   void (*after_dispatch)() = nullptr;
   void (*page_focused)(void* page_surface) = nullptr;
   void (*page_gone)(void* page_surface) = nullptr;
+  void (*page_committed)(void* page_surface, uint64_t seq) = nullptr;
 };
 
 bool IsRunningOnWayland();
@@ -44,7 +45,8 @@ bool PlaceWaylandPage(BrowserWindowInterface* browser,
                       uint64_t parent,
                       const gfx::Rect& frame,
                       const gfx::Rect& clip_in_frame,
-                      double scale);
+                      double scale,
+                      uint64_t seq);
 bool WaylandPageAttachedTo(BrowserWindowInterface* browser, uint64_t parent);
 void HideWaylandPage(BrowserWindowInterface* browser, bool detach);
 void SetWaylandPageKeyboard(BrowserWindowInterface* browser, bool wanted);

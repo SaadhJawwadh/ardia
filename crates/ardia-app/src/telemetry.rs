@@ -689,8 +689,7 @@ pub(crate) mod test_client {
                 at_ns: 1,
                 us: 600_000,
                 culprit: span.name(),
-                input_wait_us: 0,
-                action_in_flight: "none",
+                ..ardia_profile::Hang::default()
             };
             let raw =
                 ardia_profile::report::freeze_event(&hang, std::time::Duration::from_secs(10));
@@ -707,8 +706,7 @@ pub(crate) mod test_client {
                 at_ns: 1,
                 us: 600_000,
                 culprit: name,
-                input_wait_us: 0,
-                action_in_flight: "none",
+                ..ardia_profile::Hang::default()
             };
             let raw =
                 ardia_profile::report::freeze_event(&hang, std::time::Duration::from_secs(10));

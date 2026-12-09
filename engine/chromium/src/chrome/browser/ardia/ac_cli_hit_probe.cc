@@ -2,6 +2,7 @@
 
 #include "chrome/browser/ardia/ac_cli_hit_probe.h"
 #include "chrome/browser/ardia/ac_cli_hit_probe_internal.h"
+#include "chrome/browser/ardia/ac_cli_mojo_hit_probe.h"
 
 #include <algorithm>
 #include <cmath>
@@ -560,7 +561,8 @@ base::ScopedClosureRunner StartHitProbe(content::WebContents* contents,
                                         double y,
                                         std::optional<int> target,
                                         PageSignalReply reply) {
-  return HitProbe::Start(contents, x, y, target, std::move(reply));
+  return StartHitProbeWithMojoFallback(contents, x, y, target, std::move(reply),
+                                       base::BindOnce(&HitProbe::Start));
 }
 
 }

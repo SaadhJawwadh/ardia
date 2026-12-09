@@ -72,11 +72,11 @@ class PageKeysTests(unittest.TestCase):
         self.assertIn('kPageKeyCapabilities[] = {"tab.unhandledEscape"}', (DESKTOP / 'ac_desktop_page_keys.h').read_text())
         self.assertIn('"ac_desktop_page_keys.h"', (DESKTOP / 'BUILD.gn').read_text())
 
-    def test_the_hook_patch_is_linux_only_and_after_the_scroll_bar_patch(self):
+    def test_the_hook_patch_is_for_linux_and_windows_and_after_the_scroll_bar_patch(self):
         steps = [line.split() for line in (PATCHES / 'series').read_text().splitlines() if line.startswith('chromium ')]
         names = [step[1] for step in steps]
         at = names.index('chromium-linux-unhandled-key.patch')
-        self.assertEqual(steps[at], ['chromium', 'chromium-linux-unhandled-key.patch', 'linux'])
+        self.assertEqual(steps[at], ['chromium', 'chromium-linux-unhandled-key.patch', 'linux,win'])
         self.assertGreater(at, names.index('chromium-linux-thin-scroll-bars.patch'))
         self.assertEqual(names.count('chromium-linux-unhandled-key.patch'), 1)
 

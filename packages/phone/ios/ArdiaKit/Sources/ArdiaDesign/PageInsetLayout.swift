@@ -58,11 +58,12 @@ public enum PageInsetLayout {
     let activePin = pinsSafeArea && inWindow && isTransformed && !isEditing && heldSafeArea != nil
     let measured = heldSafeArea ?? .zero
     let topObscured = (obscuresSafeTop ? (activePin ? measured.top : safeAreaTop) : obscuredTop) + topClearance
+    let obscuresSides = pinsSafeArea && inWindow && heldSafeArea != nil
     let obscured = PageEdgeInsets(
       top: topObscured,
-      left: activePin ? measured.left : 0,
+      left: obscuresSides ? measured.left : 0,
       bottom: obscuredBottom,
-      right: activePin ? measured.right : 0
+      right: obscuresSides ? measured.right : 0
     )
     let contentInset: PageEdgeInsets
     if activePin {

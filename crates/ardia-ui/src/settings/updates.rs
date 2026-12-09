@@ -187,10 +187,11 @@ pub fn header_detail(view: &SettingsWindowView, title: &str) -> Option<&'static 
     if title != "Updates" {
         return None;
     }
-    view.host
-        .updater()
-        .filter(|state| !state.configured)
-        .map(|_| NOT_SET_UP)
+    not_set_up(view.host.updater().as_ref())
+}
+
+pub fn not_set_up(state: Option<&UpdaterState>) -> Option<&'static str> {
+    state.filter(|state| !state.configured).map(|_| NOT_SET_UP)
 }
 
 pub fn version_title(view: &SettingsWindowView) -> SharedString {
@@ -297,7 +298,10 @@ pub fn run(view: &mut SettingsWindowView, command: &str, cx: &mut Context<Settin
     match action {
         "auto:true" | "auto:false" => {
             if state.configured {
-                view.host.set_automatic_updates(action == "auto:true");
+                view.host
+                    .update_command(crate::host::UpdateCommand::SetAutomatic(
+                        action == "auto:true",
+                    ));
             }
         }
         "channel:stable" | "channel:nightly" => {
@@ -307,12 +311,13 @@ pub fn run(view: &mut SettingsWindowView, command: &str, cx: &mut Context<Settin
                 } else {
                     UpdateChannel::Stable
                 };
-                view.host.set_update_channel(channel);
+                view.host
+                    .update_command(crate::host::UpdateCommand::SetChannel(channel));
                 follow(cx, true);
             }
         }
         "check" if check_now(Some(&state)).pressable => {
-            view.host.check_for_updates();
+            view.host.update_command(crate::host::UpdateCommand::Check);
             follow(cx, false);
         }
         _ => {}

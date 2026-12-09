@@ -51,13 +51,52 @@ fn listed(root: &Path) -> Vec<String> {
     names
 }
 
+pub fn broken(dir: &Path) -> Option<Vec<String>> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let Some(text) = read_manifest_text(dir) else {
+        return Some(vec![format!("{MANIFEST_FILE} is missing or unreadable")]);
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Err(error) => Some(vec![format!("{MANIFEST_FILE}: {error}")]),
+        Ok(doc)
+            if doc
+                .get("manifest")
+                .is_some_and(|version| version.as_i64() != Some(3)) =>
+        {
+            None
+        }
+        Ok(_) => Some(vec![format!(
+            "{MANIFEST_FILE}: it needs \"manifest\": 3 and the fields a plugin declares"
+        )]),
+    }
+}
+
+pub fn keep_broken(found: &mut Vec<Found>, known: Vec<(String, PathBuf, Source)>) {
+    for (id, dir, source) in known {
+        if found.iter().any(|listed| listed.id == id) {
+            continue;
+        }
+        if let Some(problems) = broken(&dir) {
+            found.push(Found {
+                id,
+                dir,
+                source,
+                manifest: Err(problems),
+            });
+        }
+    }
+}
+
 pub fn load(dir: &Path, name: &str) -> Option<Result<ManifestV3, Vec<String>>> {
     let text = read_manifest_text(dir)?;
     if !declares_v3(&text) {
         return None;
     }
-    Some(parse(&text).and_then(|manifest| {
+    Some(parse(&text).and_then(|mut manifest| {
         if manifest.id == name {
+            super::extension_access::load(dir, &mut manifest).map_err(|problem| vec![problem])?;
             Ok(manifest)
         } else {
             Err(vec![format!(
@@ -130,5 +169,38 @@ mod tests {
         assert!(found[1].manifest.as_ref().unwrap_err()[0].contains("folder's name"));
         assert!(is_v3_folder(&roots[0].0.join("chat")));
         assert!(!is_v3_folder(&roots[1].0.join("notes")));
+    }
+
+    #[test]
+    fn a_known_folder_stays_found_through_a_bad_save_but_not_once_deleted_or_moved_to_v2() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("chat");
+        let known = || vec![("chat".to_owned(), dir.clone(), Source::Installed)];
+        for text in ["{}", "{ not json", r#"{"manifest":3}"#] {
+            write(&dir, text);
+            let mut found = Vec::new();
+            keep_broken(&mut found, known());
+            assert_eq!(found.len(), 1, "{text} keeps the plugin known");
+            assert!(found[0].manifest.is_err());
+        }
+        std::fs::remove_file(dir.join(MANIFEST_FILE)).unwrap();
+        let mut found = Vec::new();
+        keep_broken(&mut found, known());
+        assert_eq!(
+            found.len(),
+            1,
+            "a briefly missing plugin.json keeps it known"
+        );
+        write(&dir, r#"{"manifest":2,"name":"chat"}"#);
+        let mut found = Vec::new();
+        keep_broken(&mut found, known());
+        assert!(
+            found.is_empty(),
+            "a folder that became a v2 plugin is let go"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut found = Vec::new();
+        keep_broken(&mut found, known());
+        assert!(found.is_empty(), "a deleted folder is let go");
     }
 }

@@ -109,7 +109,8 @@ impl BrowserWindowView {
         self.capture.press = None;
         self.capture.ending = true;
         self.capture.lookup_timer = None;
-        self.host.end_capture(&self.window_id);
+        self.host
+            .capture_command(crate::host::CaptureCommand::End(self.window_id.clone()));
     }
 
     pub(crate) fn sync_capture(
@@ -143,7 +144,8 @@ impl BrowserWindowView {
         if fits {
             self.capture.refreshes.settled();
         } else if self.capture.refreshes.asks_again(size, shown.frame) {
-            self.host.refresh_capture(&self.window_id);
+            self.host
+                .capture_command(crate::host::CaptureCommand::Refresh(self.window_id.clone()));
         }
         if let Some(press) = self.capture.press.as_mut() {
             press.bounds = size;
@@ -325,7 +327,10 @@ impl BrowserWindowView {
             return;
         }
         self.capture.blocks.scrolled();
-        self.host.capture_scrolled(&self.window_id);
+        self.host
+            .capture_command(crate::host::CaptureCommand::Scrolled(
+                self.window_id.clone(),
+            ));
         cx.notify();
     }
 }

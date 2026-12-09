@@ -30,6 +30,7 @@ while [ $# -gt 0 ]; do
       rest=${{spec#*:}}
       guest=${{rest%%:*}}
       mounts[$guest]=$host
+      [ -z "${{MOUNTS_SEEN:-}}" ] || echo "$guest" >> "$MOUNTS_SEEN"
       if [ "$guest" = /work ]; then work_dir=$host; fi
       shift 2 ;;
     --name|--network|--network-alias) shift 2 ;;
@@ -72,7 +73,7 @@ SCRIPTS = {
 }
 
 
-def run_with_stub_engine(script, package, root):
+def run_with_stub_engine(script, package, root, repo=False):
     tools = root / 'bin'
     tools.mkdir()
     for name in HOST_TOOLS:
@@ -80,18 +81,26 @@ def run_with_stub_engine(script, package, root):
     engine = tools / 'docker'
     engine.write_text(CONTAINER_ENGINE.format(bash=shutil.which('bash')))
     engine.chmod(0o755)
-    (root / package).write_bytes(b'stand-in')
+    if repo:
+        (root / package / 'objects').mkdir(parents=True)
+        (root / package / 'refs/heads/app/dev.ardia.Ardia/x86_64').mkdir(parents=True)
+        (root / package / 'refs/heads/app/dev.ardia.Ardia/x86_64/stable').write_text('0' * 64 + '\n')
+        (root / package / 'config').write_text('[core]\nmode=archive-z2\n')
+    else:
+        (root / package).write_bytes(b'stand-in')
     seen = root / 'seen'
     seen.write_text('')
+    mounts = root / 'mounts'
+    mounts.write_text('')
     result = subprocess.run(
         ['/usr/bin/env', 'bash', str(script), str(root / package)],
         cwd=root,
-        env={'PATH': str(tools), 'HOME': str(root), 'SCRIPTS_SEEN': str(seen)},
+        env={'PATH': str(tools), 'HOME': str(root), 'SCRIPTS_SEEN': str(seen), 'MOUNTS_SEEN': str(mounts)},
         capture_output=True,
         text=True,
         timeout=60,
     )
-    return result, seen.read_text().split('\n')[:-1]
+    return result, seen.read_text().split('\n')[:-1], mounts.read_text().split('\n')[:-1]
 
 
 MISSING_TOOLS = [name for name in HOST_TOOLS if shutil.which(name) is None]
@@ -106,9 +115,32 @@ class InstallTestScriptTests(unittest.TestCase):
     def test_every_script_the_install_tests_run_in_a_container_parses(self):
         for name, (package, expected) in SCRIPTS.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as scratch:
-                result, seen = run_with_stub_engine(HERE / name, package, pathlib.Path(scratch))
+                result, seen, _ = run_with_stub_engine(HERE / name, package, pathlib.Path(scratch))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(sorted(seen), sorted(expected), result.stdout + result.stderr)
+
+    def test_the_flatpak_test_installs_a_bundle_or_an_exported_repo(self):
+        for package, repo, guest, absent in (('ardia.flatpak', False, '/pkg/ardia.flatpak', '/pkg/ardia-repo'),
+                                             ('flatpak-repo', True, '/pkg/ardia-repo', '/pkg/ardia.flatpak')):
+            with self.subTest(package), tempfile.TemporaryDirectory() as scratch:
+                result, _, mounts = run_with_stub_engine(HERE / 'flatpak-install-test.sh', package, pathlib.Path(scratch), repo=repo)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(guest, mounts)
+                self.assertNotIn(absent, mounts)
+
+    def test_the_flatpak_test_refuses_a_folder_without_the_stable_app_ref(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            empty = pathlib.Path(scratch) / 'empty'
+            empty.mkdir()
+            no_stable = pathlib.Path(scratch) / 'no-stable'
+            (no_stable / 'objects').mkdir(parents=True)
+            (no_stable / 'refs/heads/app/dev.ardia.Ardia/x86_64').mkdir(parents=True)
+            (no_stable / 'config').write_text('[core]\nmode=archive-z2\n')
+            for folder in (empty, no_stable):
+                with self.subTest(folder.name):
+                    result = subprocess.run(['bash', str(HERE / 'flatpak-install-test.sh'), str(folder)], capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('is not an OSTree repository with app/dev.ardia.Ardia/x86_64/stable', result.stderr)
 
     def test_the_stub_engine_rejects_a_stray_brace_in_a_container_script(self):
         for name, (package, _) in SCRIPTS.items():
@@ -124,7 +156,7 @@ class InstallTestScriptTests(unittest.TestCase):
                     broken.write_text(text)
                     check_file = root / 'rpm/install-check.sh'
                     check_file.write_text(check_file.read_text().replace('set -euo pipefail\n', 'set -euo pipefail\n}\n', 1))
-                result, _ = run_with_stub_engine(broken, package, root)
+                result, _, _ = run_with_stub_engine(broken, package, root)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("syntax error near unexpected token `}'", result.stdout + result.stderr)
 

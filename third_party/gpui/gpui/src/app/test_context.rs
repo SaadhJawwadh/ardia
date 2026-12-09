@@ -744,6 +744,11 @@ impl TestAppContext {
             .set_native_view_placements_shown(shown);
     }
 
+    #[allow(missing_docs)]
+    pub fn set_shades_foreign_windows(&self, window: AnyWindowHandle, shades: bool) {
+        self.test_window(window).set_shades_foreign_windows(shades);
+    }
+
     /// Returns a stream of notifications whenever the Entity is updated.
     pub fn notifications<T: 'static>(
         &mut self,
@@ -1002,6 +1007,11 @@ impl VisualTestContext {
         self.cx.test_window(self.window).0.lock().deep_color
     }
 
+    #[allow(missing_docs)]
+    pub fn window_kind(&mut self) -> crate::WindowKind {
+        self.cx.test_window(self.window).0.lock().kind.clone()
+    }
+
     /// Read the document path off the window (set by `Window#set_document_path`)
     pub fn document_path(&mut self) -> Option<std::path::PathBuf> {
         self.cx
@@ -1131,8 +1141,19 @@ impl VisualTestContext {
     }
 
     #[allow(missing_docs)]
+    pub fn window_control_under_mouse(&self) -> Option<crate::WindowControlArea> {
+        self.cx.test_window(self.window).hit_test_window_control()
+    }
+
+    #[allow(missing_docs)]
     pub fn window_minimizes(&self) -> usize {
         self.cx.test_window(self.window).minimizes()
+    }
+
+    #[allow(missing_docs)]
+    pub fn titlebar_double_click_counter(&self) -> impl Fn() -> usize + 'static {
+        let window = self.cx.test_window(self.window);
+        move || window.titlebar_double_clicks()
     }
 
     /// Returns the bounds of the element with the given debug selector.

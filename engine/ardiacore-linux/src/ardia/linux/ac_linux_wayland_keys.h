@@ -104,6 +104,7 @@ inline KeyboardRequest PlanKeyboardRequest(const KeyboardPageState& page) {
 struct PageNotice {
   uint64_t page = 0;
   bool gone = false;
+  uint64_t committed = 0;
 };
 
 class PageNotices {
@@ -115,13 +116,25 @@ class PageNotices {
       return;
     }
     if (!gone && !notices_.empty() && notices_.back().page == page &&
-        !notices_.back().gone) {
+        !notices_.back().gone && notices_.back().committed == 0) {
       return;
     }
-    notices_.push_back(PageNotice{page, gone});
-    while (notices_.size() > kKept) {
-      notices_.pop_front();
+    notices_.push_back(PageNotice{page, gone, 0});
+    Trim();
+  }
+
+  void PushCommitted(uint64_t page, uint64_t seq) {
+    if (page == 0 || seq == 0) {
+      return;
     }
+    for (PageNotice& notice : notices_) {
+      if (notice.page == page && notice.committed != 0) {
+        notice.committed = std::max(notice.committed, seq);
+        return;
+      }
+    }
+    notices_.push_back(PageNotice{page, false, seq});
+    Trim();
   }
 
   std::optional<PageNotice> Pop() {
@@ -137,10 +150,59 @@ class PageNotices {
   size_t size() const { return notices_.size(); }
 
  private:
+  static bool IsFocus(const PageNotice& notice) {
+    return !notice.gone && notice.committed == 0;
+  }
+
+  bool EraseFirst(bool (*evictable)(const std::deque<PageNotice>&, size_t)) {
+    for (size_t index = 0; index < notices_.size(); ++index) {
+      if (evictable(notices_, index)) {
+        notices_.erase(notices_.begin() + static_cast<std::ptrdiff_t>(index));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void Trim() {
+    while (notices_.size() > kKept) {
+      if (EraseFirst([](const std::deque<PageNotice>& notices, size_t index) {
+            return notices[index].committed != 0;
+          })) {
+        continue;
+      }
+      if (EraseFirst([](const std::deque<PageNotice>& notices, size_t index) {
+            return notices[index].gone;
+          })) {
+        continue;
+      }
+      if (EraseFirst([](const std::deque<PageNotice>& notices, size_t index) {
+            if (!IsFocus(notices[index])) {
+              return false;
+            }
+            for (size_t later = index + 1; later < notices.size(); ++later) {
+              if (IsFocus(notices[later]) &&
+                  notices[later].page == notices[index].page) {
+                return true;
+              }
+            }
+            return false;
+          })) {
+        continue;
+      }
+      return;
+    }
+  }
+
   std::deque<PageNotice> notices_;
 };
 
 inline std::string PageNoticeJson(const PageNotice& notice) {
+  if (notice.committed != 0) {
+    return std::string("{\"page\":\"") + std::to_string(notice.page) +
+           "\",\"event\":\"committed\",\"seq\":\"" +
+           std::to_string(notice.committed) + "\"}";
+  }
   return std::string("{\"page\":\"") + std::to_string(notice.page) +
          "\",\"event\":\"" + (notice.gone ? "gone" : "focused") + "\"}";
 }

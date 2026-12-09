@@ -300,9 +300,22 @@ pub enum SleepOutcome {
     Asleep,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextTick {
+    Idle,
+    Immediate,
+    At(Millis),
+}
+
 impl BusyBook {
-    pub(crate) fn next_tick_at(&self) -> Option<Option<Millis>> {
-        (!self.unsupported && !self.ticking).then(|| self.last_tick_at.map(|at| at + BUSY_TICK_MS))
+    pub(crate) fn next_tick_at(&self) -> NextTick {
+        if self.unsupported || self.ticking {
+            return NextTick::Idle;
+        }
+        match self.last_tick_at {
+            Some(at) => NextTick::At(at + BUSY_TICK_MS),
+            None => NextTick::Immediate,
+        }
     }
 }
 

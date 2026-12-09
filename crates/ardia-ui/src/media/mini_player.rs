@@ -652,27 +652,31 @@ pub fn hover_player(c: &Chrome, tab: &Tab) -> Option<AnyElement> {
         emit.send(crate::msg::Msg::SwitchToTab(id.clone()), window, cx);
     })?;
     Some(
-        div()
-            .w(px(WIDTH))
-            .h(px(HEIGHT))
-            .rounded(px(radius::panel()))
-            .bg(hsla(theme.roles.panel))
-            .shadow(vec![crate::primitives::controls::shadow(
-                Hsla::black().opacity(shadow_alpha),
-                6.,
-                32.,
-            )])
-            .relative()
-            .child(body)
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(radius::panel()))
-                    .border(px(0.5))
-                    .border_color(hsla(theme.roles.panel_border)),
-            )
-            .into_any_element(),
+        if c.p.glass {
+            crate::primitives::glass::liquid_glass_shell(radius::panel(), c.p.glass_panel_tint)
+        } else {
+            div()
+                .rounded(px(radius::panel()))
+                .bg(hsla(theme.roles.panel))
+                .shadow(vec![crate::primitives::controls::shadow(
+                    Hsla::black().opacity(shadow_alpha),
+                    6.,
+                    32.,
+                )])
+                .relative()
+        }
+        .w(px(WIDTH))
+        .h(px(HEIGHT))
+        .child(body)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius::panel()))
+                .border(px(0.5))
+                .border_color(hsla(theme.roles.panel_border)),
+        )
+        .into_any_element(),
     )
 }
 

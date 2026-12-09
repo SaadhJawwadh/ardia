@@ -3,7 +3,7 @@ use std::time::Duration;
 
 pub const PEEK_IN_MS: u64 = 150;
 pub const ARC_PEEK_OUT_MS: u64 = 150;
-pub const ARC_HIDE_MS: u64 = 100;
+pub const ARC_DOCK_MS: u64 = 100;
 pub const TAB_SLIDE_MS: u64 = 140;
 pub const TAB_FADE_MS: u64 = 100;
 pub const TAB_APPEAR_MS: u64 = 140;
@@ -72,6 +72,7 @@ impl CubicBezier {
     pub const EASE_IN: Self = Self::new(0.42, 0.0, 1.0, 1.0);
     pub const EASE_IN_OUT: Self = Self::new(0.42, 0.0, 0.58, 1.0);
     pub const EASE_OUT_CUBIC: Self = Self::new(0.215, 0.61, 0.355, 1.0);
+    pub const EMIL_EASE_OUT: Self = Self::new(0.23, 1.0, 0.32, 1.0);
     pub const HOVER_CARD: Self = Self::new(0.25, 0.46, 0.45, 0.94);
 
     pub const fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
@@ -87,6 +88,20 @@ impl CubicBezier {
         }
         let t = self.solve_x(progress);
         sample(self.y1, self.y2, t)
+    }
+
+    pub fn invert(&self, target: f64) -> f64 {
+        let goal = target.clamp(0.0, 1.0);
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            if self.ease(mid) < goal {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
     }
 
     fn solve_x(&self, x: f64) -> f64 {
@@ -142,7 +157,7 @@ pub struct Spring {
 
 impl Spring {
     pub const SIDEBAR_SHOW: Self = Self::new(0.215, 0.79);
-    pub const GROUP_EXPAND: Self = Self::new(0.30, 0.82);
+    pub const GROUP_EXPAND: Self = Self::new(0.30, 1.0);
     pub const REORDER: Self = Self::new(TAU / 90.0, 1.0);
     pub const PROFILE_SETTLE: Self = Self::new(0.25, 1.0);
     pub const SPLIT_SIZE: Self = Self::new(0.2, 0.9);

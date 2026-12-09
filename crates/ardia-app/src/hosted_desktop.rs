@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ardia_engine::BrowserEngine;
 use futures::channel::mpsc::unbounded;
 
-use crate::boot::{HostedBoot, QUIT_DRAIN, drain_profile_writers_within, hosted_coordinator};
+use crate::boot::{HostedBoot, QUIT_DRAIN, drain_profile_writers_by, hosted_coordinator};
 use crate::cli::{self, CliOutcome, LaunchConfig};
 use crate::coordinator::AppCoordinator;
 use crate::shell::{self, ShellMode};
@@ -196,8 +196,31 @@ pub fn stop() -> bool {
         app,
         kept,
     } = hosted;
+    let deadline = std::time::Instant::now() + QUIT_DRAIN.total;
+    let channel = crate::updater::current_channel();
+    if catch_unwind(AssertUnwindSafe(|| {
+        let install = crate::windows_updates::install_at_quit(
+            &coordinator,
+            crate::windows_updates::session_ending,
+            channel,
+        );
+        crate::windows_updates::reopen_after_refused_install(
+            install,
+            crate::windows_updates::session_ending,
+        );
+        #[cfg(target_os = "linux")]
+        crate::updater::relaunch_into_update(&coordinator);
+        crate::updater::flush_settings(
+            crate::windows_updates::PREFS_FLUSH_AT_QUIT
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+    }))
+    .is_err()
+    {
+        log::error!("the app panicked while it saved update settings or started the held update");
+    }
     let drained = catch_unwind(AssertUnwindSafe(|| {
-        drain_profile_writers_within(&coordinator, QUIT_DRAIN)
+        drain_profile_writers_by(&coordinator, QUIT_DRAIN, deadline)
     }))
     .unwrap_or(false);
     let instance = if drained {
@@ -243,6 +266,291 @@ pub fn stop() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows_updates::{QuitInstall, install_at_quit, reopens_after};
+
+    fn held_update_app() -> Arc<AppCoordinator> {
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("held-update"),
+        ));
+        let engine: Arc<dyn ardia_engine::BrowserEngine> =
+            Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        app.set_waker(|| {});
+        app.start();
+        for _ in 0..12 {
+            if app.pump().rounds == 0 && app.poll_parked() == 0 {
+                break;
+            }
+        }
+        app
+    }
+
+    fn held_installer(
+        folder: &std::path::Path,
+        build: u64,
+        channel: ardia_ui::host::UpdateChannel,
+    ) -> crate::windows_updates::Held {
+        use crate::windows_updates::{Offer, Ready, hold};
+        use sha2::{Digest, Sha256};
+        let path = folder.join(format!("Ardia-Setup-{build}.exe"));
+        std::fs::write(&path, b"not a program").unwrap();
+        hold(
+            &Ready {
+                offer: Offer {
+                    version: "0.2.51-nightly.4".to_owned(),
+                    build,
+                    url: String::new(),
+                    sha256: Sha256::digest(b"not a program").into(),
+                    bytes: 13,
+                },
+                path,
+            },
+            channel,
+        )
+        .unwrap()
+    }
+
+    const NIGHTLY: ardia_ui::host::UpdateChannel = ardia_ui::host::UpdateChannel::Nightly;
+    const STABLE: ardia_ui::host::UpdateChannel = ardia_ui::host::UpdateChannel::Stable;
+
+    #[test]
+    fn stopping_the_app_starts_the_update_held_for_its_committed_quit_once() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(
+            install_at_quit(&app, || false, NIGHTLY),
+            QuitInstall::NothingHeld,
+            "nothing held, nothing starts"
+        );
+        let attempt = app.commit_quit_for_test();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7401, NIGHTLY)));
+        assert_eq!(
+            install_at_quit(&app, || false, NIGHTLY),
+            QuitInstall::Refused,
+            "the held installer is taken and started (this stand-in isn't a program, so it fails to)"
+        );
+        assert!(app.bridge.lock().windows_installer.is_none());
+        assert_eq!(
+            install_at_quit(&app, || false, NIGHTLY),
+            QuitInstall::NothingHeld,
+            "it starts once"
+        );
+    }
+
+    #[test]
+    fn a_refused_installer_keeps_its_verified_download_and_reopens_ardia_unless_the_session_ends() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.commit_quit_for_test();
+        let held = held_installer(folder.path(), 7414, NIGHTLY);
+        let ready = held.ready().clone();
+        app.bridge.lock().windows_installer = Some((attempt, held));
+        let install = install_at_quit(&app, || false, NIGHTLY);
+        assert_eq!(install, QuitInstall::Refused);
+        assert!(
+            crate::windows_updates::matches_offer(&ready.path, &ready.offer),
+            "the verified installer stays for the next Update to reuse"
+        );
+        assert!(reopens_after(install, || false));
+        assert!(
+            !reopens_after(install, || true),
+            "nothing reopens while Windows ends the session"
+        );
+        for quiet in [
+            QuitInstall::NothingHeld,
+            QuitInstall::Started,
+            QuitInstall::SessionEnding,
+        ] {
+            assert!(!reopens_after(quiet, || false), "{quiet:?} reopens nothing");
+        }
+    }
+
+    #[test]
+    fn a_held_update_never_starts_while_windows_ends_the_session() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.commit_quit_for_test();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7402, NIGHTLY)));
+        assert_eq!(
+            install_at_quit(&app, || true, NIGHTLY),
+            QuitInstall::SessionEnding
+        );
+        assert!(app.bridge.lock().windows_installer.is_none());
+    }
+
+    #[test]
+    fn a_quit_that_ends_without_quitting_drops_the_update_held_for_it() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.claim_quit_attempt(false).unwrap();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7403, NIGHTLY)));
+        app.end_quit_attempt(attempt);
+        assert!(
+            app.bridge.lock().windows_installer.is_none(),
+            "a refused or cancelled Update quit disarms its installer"
+        );
+        assert_eq!(
+            install_at_quit(&app, || false, NIGHTLY),
+            QuitInstall::NothingHeld
+        );
+    }
+
+    #[test]
+    fn a_native_quit_refusal_drops_the_held_update() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.commit_quit_for_test();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7404, NIGHTLY)));
+        app.quit_cancelled_by_engine();
+        assert!(
+            app.bridge.lock().windows_installer.is_none(),
+            "Chromium's quitCancelled (a page or download kept a window open) disarms it"
+        );
+    }
+
+    #[test]
+    fn any_later_quit_that_isnt_the_updates_disarms_a_stale_held_update() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.commit_quit_for_test();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7405, NIGHTLY)));
+        app.request_quit();
+        assert!(app.bridge.lock().windows_installer.is_none());
+
+        let stale = app.commit_quit_for_test();
+        app.bridge.lock().windows_installer =
+            Some((stale + 1000, held_installer(folder.path(), 7406, NIGHTLY)));
+        assert_eq!(
+            install_at_quit(&app, || false, NIGHTLY),
+            QuitInstall::NothingHeld,
+            "a held update never starts for a quit it didn't ask for"
+        );
+    }
+
+    #[test]
+    fn a_held_installer_waits_past_the_hand_off_to_chromium_until_shutdown() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.claim_quit_attempt(false).unwrap();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7413, NIGHTLY)));
+        app.continue_quit(attempt);
+        assert!(app.bridge.lock().windows_installer.is_some());
+        assert_eq!(
+            install_at_quit(&app, || false, NIGHTLY),
+            QuitInstall::Refused
+        );
+    }
+
+    #[test]
+    fn a_quit_the_engine_fails_to_take_leaves_ardia_running_with_nothing_armed() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.claim_quit_attempt(false).unwrap();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7414, NIGHTLY)));
+        app.continue_quit(attempt);
+        assert!(app.is_shutting_down());
+        assert!(app.bridge.lock().windows_installer.is_some());
+        app.engine()
+            .unwrap()
+            .events()
+            .publish(ardia_engine::EngineEvent::QuitCancelled);
+        for _ in 0..12 {
+            if app.pump().rounds == 0 && app.poll_parked() == 0 {
+                break;
+            }
+        }
+        assert!(
+            app.bridge.lock().windows_installer.is_none(),
+            "the installer is dropped without starting while Ardia stays open"
+        );
+        assert!(
+            !app.is_shutting_down(),
+            "Ardia leaves shutdown so the next quit works"
+        );
+        assert_eq!(
+            install_at_quit(&app, || false, NIGHTLY),
+            QuitInstall::NothingHeld
+        );
+    }
+
+    #[test]
+    fn a_failed_update_is_told_in_a_window() {
+        let app = held_update_app();
+        let notice = crate::windows_updates::install_failure_notice();
+        assert!(app.show_update_notice(notice.clone()));
+        let state = app.store().snapshot();
+        let window = crate::approval_notices::notice_window(&state).unwrap();
+        assert!(
+            state
+                .window(window.as_str())
+                .unwrap()
+                .chrome
+                .toasts
+                .iter()
+                .any(|toast| toast.message == notice)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_ordinary_quit_under_way_never_carries_the_update() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        app.claim_quit_attempt(false).unwrap();
+        assert!(!app.hold_update_for_quit(held_installer(folder.path(), 7411, NIGHTLY), NIGHTLY));
+        assert!(
+            app.bridge.lock().windows_installer.is_none(),
+            "confirming a quit the user started while Update was checking installs nothing"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_check_that_finishes_after_a_switch_to_stable_holds_nothing() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        assert!(!app.hold_update_for_quit(held_installer(folder.path(), 7409, NIGHTLY), STABLE));
+        assert!(app.bridge.lock().windows_installer.is_none());
+        assert!(app.hold_update_for_quit(held_installer(folder.path(), 7410, NIGHTLY), NIGHTLY));
+        assert!(app.bridge.lock().windows_installer.is_some());
+    }
+
+    #[test]
+    fn a_held_update_only_installs_on_the_channel_it_was_verified_for() {
+        let app = held_update_app();
+        let folder = tempfile::tempdir().unwrap();
+        let attempt = app.commit_quit_for_test();
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7407, NIGHTLY)));
+        app.drop_held_update_off_channel(NIGHTLY);
+        assert!(app.bridge.lock().windows_installer.is_some());
+        app.drop_held_update_off_channel(STABLE);
+        assert!(
+            app.bridge.lock().windows_installer.is_none(),
+            "switching to Stable while the quit question is open disarms a Nightly installer"
+        );
+
+        app.bridge.lock().windows_installer =
+            Some((attempt, held_installer(folder.path(), 7408, NIGHTLY)));
+        assert_eq!(
+            install_at_quit(&app, || false, STABLE),
+            QuitInstall::NothingHeld,
+            "the active channel is checked again before it starts"
+        );
+    }
 
     fn env_with_data_dir(name: &str) -> Option<String> {
         match name {

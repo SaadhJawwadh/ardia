@@ -992,6 +992,41 @@ fn the_plugins_step_installs_the_picked_plugins_then_continues(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn onboarding_at_outro_does_not_requery_official_plugins_on_every_redraw(cx: &mut TestAppContext) {
+    let _clock = stepped_clock();
+    let mut cli = official_cli("Drive Ardia from your terminal or an agent.", Some("0.8.0"));
+    cli[0].state = crate::host::OfficialPluginState::Installed;
+    let mut o = Win::onboarding(cx, |h| h.set_official_plugins(Some(cli), None));
+    o.update(|v, _, cx| {
+        v.flow.go_to(Step::Outro, 0);
+        cx.notify();
+    });
+    o.settle();
+    o.host.reset_official_plugins_calls();
+    for _ in 0..4 {
+        o.update(|_, _, cx| cx.notify());
+        o.settle();
+    }
+    assert_eq!(
+        o.host.official_plugins_calls(),
+        0,
+        "redraws at Outro must not re-query official_plugins"
+    );
+    let updated = official_cli("Drive Ardia from your terminal or an agent.", Some("0.9.0"));
+    o.host.set_official_plugins(Some(updated), None);
+    o.settle();
+    assert_eq!(
+        o.host.official_plugins_calls(),
+        1,
+        "a PLUGINS host change refreshes the cached catalog once"
+    );
+    o.host.reset_official_plugins_calls();
+    o.update(|_, _, cx| cx.notify());
+    o.settle();
+    assert_eq!(o.host.official_plugins_calls(), 0);
+}
+
+#[gpui::test]
 fn onboarding_imports_watch_only_their_own_run_and_keep_completed_results(cx: &mut TestAppContext) {
     fn start_safari(cx: &mut TestAppContext) -> Win<'_, OnboardingWindowView> {
         let prev = Some(import_run(7, "Chrome", true));
@@ -1020,4 +1055,43 @@ fn onboarding_imports_watch_only_their_own_run_and_keep_completed_results(cx: &m
             .map(|p| (p.run, p.source.clone(), p.succeeded()))
     });
     assert_eq!(shown, Some((8, "Safari".to_owned(), true)));
+}
+
+fn opened_kind<V: 'static>(w: &mut Win<'_, V>) -> gpui::WindowKind {
+    VisualTestContext::from_window(w.handle.into(), w.cx).window_kind()
+}
+
+#[gpui::test]
+fn settings_import_and_little_ardia_float_over_the_browser_on_linux(cx: &mut TestAppContext) {
+    let floating = if cfg!(target_os = "linux") {
+        gpui::WindowKind::Floating
+    } else {
+        gpui::WindowKind::Normal
+    };
+    {
+        let mut settings = Win::settings(cx);
+        assert_eq!(opened_kind(&mut settings), floating, "Settings");
+    }
+    {
+        let mut import = Win::<ImportWindowView>::open_with(
+            cx,
+            |h| h.set_import_browsers(None),
+            open_import_window,
+        );
+        assert_eq!(opened_kind(&mut import), floating, "Import");
+    }
+    {
+        let (mut little, _) = open_little(cx, |_| {});
+        assert_eq!(opened_kind(&mut little), floating, "Little Ardia");
+    }
+    {
+        let mut onboarding = Win::onboarding(cx, |_| {});
+        assert_eq!(
+            opened_kind(&mut onboarding),
+            gpui::WindowKind::Normal,
+            "Onboarding opens before any browser window, so it stays an ordinary window"
+        );
+    }
+    let alert = crate::alert::window_options(gpui::Bounds::default());
+    assert_eq!(alert.kind, floating, "an alert");
 }

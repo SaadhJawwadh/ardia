@@ -40,7 +40,15 @@ const RESERVED_OVER_A_FULL_SCREEN_PAGE: &[&str] = &["std:toggleFullScreen:"];
 
 pub const SAFE_MODE_COMMAND: &str = "chromeSafeMode";
 pub const PAGE_ESCAPE_COMMAND: &str = "chromePageEscape";
-pub const SAFE_MODE_KEYS: &str = "ctrl-alt-shift-s";
+pub const SAFE_MODE_KEYS: &str = safe_mode_keys_on(Platform::current());
+
+pub const fn safe_mode_keys_on(platform: Platform) -> &'static str {
+    if platform.is_mac() {
+        "cmd-alt-shift-r"
+    } else {
+        "ctrl-alt-shift-r"
+    }
+}
 
 const RESERVED: &[&str] = &[
     SAFE_MODE_COMMAND,
@@ -86,6 +94,8 @@ pub const MENU_RESERVED: &[&str] = &[
     "devTools",
     "toggleDevTools",
 ];
+
+const UNDO_HISTORY: &[&str] = &["std:undo:", "std:redo:"];
 
 const LEFT_TO_THE_PLATFORM: &[&str] = &[
     "std:undo:",
@@ -481,7 +491,9 @@ pub fn handled_by_platform(id: &str) -> bool {
 }
 
 fn handled_by_platform_on(platform: Platform, id: &str) -> bool {
-    LEFT_TO_THE_PLATFORM.contains(&id) || (id == Command::Quit.id() && platform.is_mac())
+    let ardia_runs_undo = !platform.is_mac() && UNDO_HISTORY.contains(&id);
+    (LEFT_TO_THE_PLATFORM.contains(&id) && !ardia_runs_undo)
+        || (id == Command::Quit.id() && platform.is_mac())
 }
 
 pub fn action_for(id: &str) -> Box<dyn Action> {
@@ -793,7 +805,7 @@ pub fn page_command_for_keys_on(
     if !little_ardia
         && keys
             .iter()
-            .any(|pressed| pressed.eq_ignore_ascii_case(SAFE_MODE_KEYS))
+            .any(|pressed| pressed.eq_ignore_ascii_case(safe_mode_keys_on(platform)))
     {
         return Some(SAFE_MODE_COMMAND.to_owned());
     }
@@ -1032,7 +1044,19 @@ mod tests {
             );
         }
         assert_eq!(command("ctrl-j", PageKeyReach::Reserved), None);
-        for keys in ["ctrl-c", "ctrl-v", "ctrl-a", "ctrl-z"] {
+        for (keys, id) in [("ctrl-z", "std:undo:"), ("ctrl-shift-z", "std:redo:")] {
+            assert_eq!(
+                command(keys, PageKeyReach::Unhandled).as_deref(),
+                Some(id),
+                "{keys} the page had nothing to undo with reaches tab history"
+            );
+            assert_eq!(
+                command(keys, PageKeyReach::Reserved),
+                None,
+                "{keys} reaches the page first"
+            );
+        }
+        for keys in ["ctrl-c", "ctrl-v", "ctrl-a"] {
             assert_eq!(
                 command(keys, PageKeyReach::Unhandled),
                 None,
@@ -1518,6 +1542,111 @@ mod tests {
             None,
             "a window with no browser context takes nothing from a page"
         );
+    }
+
+    #[gpui::test]
+    fn desktop_undo_keys_reach_ardia_after_a_focused_text_field_passes_them_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mac_sources = default_sources(Platform::Mac, &[]);
+        let mac_map = resolve_bindings(&mac_sources, std::iter::empty());
+        let mac_undo = cx.read(|cx| command_bindings_on(Platform::Mac, &mac_sources, &mac_map, cx));
+        assert!(
+            !mac_undo.iter().any(|binding| {
+                binding
+                    .action()
+                    .as_any()
+                    .downcast_ref::<RunCommand>()
+                    .is_some_and(|run| UNDO_HISTORY.contains(&run.id.as_ref()))
+            }),
+            "the Mac Edit menu owns Undo and Redo"
+        );
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(!handled_by_platform_on(platform, "std:undo:"));
+            assert!(!handled_by_platform_on(platform, "std:redo:"));
+            assert!(handled_by_platform_on(platform, "std:copy:"));
+            let sources = default_sources(platform, &[]);
+            let map = resolve_bindings(&sources, std::iter::empty());
+            cx.update(|cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys(command_bindings_on(platform, &sources, &map, cx));
+                cx.bind_keys([
+                    KeyBinding::new("ctrl-z", text_input::Undo, Some(text_input::CONTEXT)),
+                    KeyBinding::new("ctrl-shift-z", text_input::Redo, Some(text_input::CONTEXT)),
+                ]);
+            });
+            let window = gpui::KeyContext::parse(&format!("{APP_CONTEXT} {BROWSER_CONTEXT}"))
+                .expect("window context");
+            let field = gpui::KeyContext::parse(text_input::CONTEXT).expect("field context");
+            let little = gpui::KeyContext::parse(&format!("{APP_CONTEXT} {LITTLE_CONTEXT}"))
+                .expect("little context");
+            let actions = |keys: &'static str, contexts: Vec<gpui::KeyContext>| {
+                let keystroke = gpui::Keystroke::parse(keys).expect("keys");
+                cx.read(move |cx| {
+                    let (bindings, _) = cx
+                        .key_bindings()
+                        .borrow()
+                        .bindings_for_input(std::slice::from_ref(&keystroke), &contexts);
+                    bindings
+                        .iter()
+                        .map(|binding| {
+                            let action = binding.action();
+                            match action.as_any().downcast_ref::<RunCommand>() {
+                                Some(run) => run.id.to_string(),
+                                None if action
+                                    .as_any()
+                                    .downcast_ref::<RunReservedCommand>()
+                                    .is_some() =>
+                                {
+                                    "reserved".to_owned()
+                                }
+                                None => action.name().to_owned(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            for (keys, id, field_action) in [
+                ("ctrl-z", "std:undo:", text_input::Undo.name()),
+                ("ctrl-shift-z", "std:redo:", text_input::Redo.name()),
+            ] {
+                assert_eq!(
+                    actions(keys, vec![window.clone()]),
+                    vec![id.to_owned()],
+                    "{keys} runs {id} on {platform:?} when no text field has focus"
+                );
+                assert_eq!(
+                    actions(keys, vec![little.clone()]),
+                    vec![id.to_owned()],
+                    "{keys} runs {id} in Little Ardia on {platform:?}"
+                );
+                assert_eq!(
+                    actions(keys, vec![window.clone(), field.clone()]),
+                    vec![field_action.to_owned(), id.to_owned()],
+                    "a focused text field undoes its own typing first on {platform:?}"
+                );
+            }
+            assert_eq!(
+                map.primary("reopenClosedTab")
+                    .and_then(|shortcut| keystroke_on(platform, shortcut))
+                    .as_deref(),
+                Some("ctrl-shift-t")
+            );
+            for keys in ["ctrl-z", "ctrl-shift-z"] {
+                assert_eq!(
+                    page_command_on(
+                        platform,
+                        &sources,
+                        &map,
+                        &[keys.to_owned()],
+                        false,
+                        PageKeyReach::Reserved,
+                    ),
+                    None,
+                    "{keys} reaches a focused page first on {platform:?}"
+                );
+            }
+        }
     }
 
     #[gpui::test]

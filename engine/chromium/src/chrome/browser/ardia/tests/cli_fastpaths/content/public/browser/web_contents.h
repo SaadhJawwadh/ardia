@@ -13,6 +13,7 @@
 #include "base/termination_status.h"
 #include "base/time/time.h"
 #include "base/types/expected.h"
+#include "content/public/browser/render_widget_host.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
@@ -26,6 +27,8 @@ struct UnguessableToken {
 
 namespace content {
 
+class Page {};
+
 class RenderFrameHost {
  public:
   enum class FrameIterationAction { kContinue, kSkipChildren, kStop };
@@ -34,16 +37,26 @@ class RenderFrameHost {
   RenderFrameHost* parent = nullptr;
   bool live = true;
   bool cross_process = false;
+  RenderWidgetHost* widget_host = nullptr;
   std::vector<RenderFrameHost*> children;
   std::vector<base::OnceCallback<void(bool)>> visual_callbacks;
 
   base::UnguessableToken GetDevToolsFrameToken() const { return {token}; }
   const GURL& GetLastCommittedURL() const { return url; }
   bool IsRenderFrameLive() const { return live; }
+  bool IsInPrimaryMainFrame() const { return parent == nullptr; }
   RenderFrameHost* GetParentOrOuterDocument() const { return parent; }
   bool IsCrossProcessSubframe() const { return cross_process; }
+  RenderWidgetHost* GetRenderWidgetHost() const { return widget_host; }
   void InsertVisualStateCallback(base::OnceCallback<void(bool)> cb) {
     visual_callbacks.push_back(std::move(cb));
+  }
+  template <typename Fn>
+  void ForEachRenderFrameHost(Fn&& fn) {
+    ForEachRenderFrameHostWithAction([&](RenderFrameHost* f) {
+      fn(f);
+      return FrameIterationAction::kContinue;
+    });
   }
   template <typename Fn>
   void ForEachRenderFrameHostWithAction(Fn&& fn) {
@@ -142,11 +155,14 @@ class WebContents {
  public:
   RenderFrameHost* main_frame = nullptr;
   RenderWidgetHostView view;
+  GURL committed_url;
+  std::u16string title;
   bool destroyed = false;
   bool loading = false;
   Visibility visibility = Visibility::VISIBLE;
   std::vector<WebContentsObserver*> observers;
   std::map<std::type_index, std::unique_ptr<UserDataHolder>> user_data;
+  base::WeakPtrFactory<WebContents> weak_factory_{this};
 
   ~WebContents() {
     destroyed = true;
@@ -155,7 +171,10 @@ class WebContents {
   }
 
   RenderFrameHost* GetPrimaryMainFrame() { return main_frame; }
+  const GURL& GetLastCommittedURL() const { return committed_url; }
+  const std::u16string& GetTitle() const { return title; }
   RenderWidgetHostView* GetRenderWidgetHostView() { return &view; }
+  base::WeakPtr<WebContents> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
   bool IsBeingDestroyed() const { return destroyed; }
   bool IsLoading() const { return loading; }
   Visibility GetVisibility() const { return visibility; }
@@ -185,6 +204,8 @@ class WebContentsObserver {
   virtual void DidFinishNavigation(NavigationHandle*) {}
   virtual void DidStartLoading() {}
   virtual void DidStopLoading() {}
+  virtual void PrimaryPageChanged(Page&) {}
+  virtual void RenderFrameHostChanged(RenderFrameHost*, RenderFrameHost*) {}
   virtual void WebContentsDestroyed() {}
   virtual void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) {}
  private:

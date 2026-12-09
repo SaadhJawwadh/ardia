@@ -61,10 +61,129 @@ pub fn row_away(row_top: f32, row_height: f32, view_top: f32, view_bottom: f32) 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PillPose {
+    pub opacity: f32,
+    pub travel: f32,
+    pub scale: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PillTransition {
+    pub side: Side,
+    pub tab: TabId,
+    pub entering: bool,
+    from: PillPose,
+    started: Instant,
+    span: Duration,
+}
+
+impl PillTransition {
+    fn enter_start(side: Side) -> PillPose {
+        PillPose {
+            opacity: 0.0,
+            travel: ENTER_SCALE_RISE * side.outward(),
+            scale: ENTER_SCALE,
+        }
+    }
+
+    fn rest() -> PillPose {
+        PillPose {
+            opacity: 1.0,
+            travel: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    fn exit_end(side: Side) -> PillPose {
+        PillPose {
+            opacity: 0.0,
+            travel: EXIT_DROP * side.outward(),
+            scale: EXIT_SCALE,
+        }
+    }
+
+    pub fn enter_fresh(side: Side, tab: TabId, now: Instant, still: bool) -> Self {
+        Self {
+            side,
+            tab,
+            entering: true,
+            from: Self::enter_start(side),
+            started: now,
+            span: if still {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(ENTER_MS)
+            },
+        }
+    }
+
+    pub fn retarget(&self, entering: bool, now: Instant, still: bool) -> Self {
+        let from = self.pose(now, still);
+        let distance = if entering {
+            (1.0 - from.opacity).clamp(0.0, 1.0)
+        } else {
+            from.opacity.clamp(0.0, 1.0)
+        };
+        let base = if entering { ENTER_MS } else { EXIT_MS };
+        let ms = if still || distance < 1e-4 {
+            0
+        } else {
+            ((base as f32) * distance).round().max(1.0) as u64
+        };
+        Self {
+            side: self.side,
+            tab: self.tab.clone(),
+            entering,
+            from,
+            started: now,
+            span: Duration::from_millis(ms),
+        }
+    }
+
+    pub fn pose(&self, now: Instant, still: bool) -> PillPose {
+        if still || self.span.is_zero() {
+            return if self.entering {
+                Self::rest()
+            } else {
+                Self::exit_end(self.side)
+            };
+        }
+        let t = (now.saturating_duration_since(self.started).as_secs_f32()
+            / self.span.as_secs_f32())
+        .clamp(0.0, 1.0);
+        if self.entering {
+            let (o, rest) = enter_progress(t);
+            let done = 1.0 - rest;
+            let target = Self::rest();
+            PillPose {
+                opacity: self.from.opacity + (target.opacity - self.from.opacity) * o,
+                travel: self.from.travel + (target.travel - self.from.travel) * done,
+                scale: self.from.scale + (target.scale - self.from.scale) * done,
+            }
+        } else {
+            let (o, gone) = exit_progress(t);
+            let target = Self::exit_end(self.side);
+            PillPose {
+                opacity: self.from.opacity * o,
+                travel: self.from.travel + (target.travel - self.from.travel) * gone,
+                scale: self.from.scale + (target.scale - self.from.scale) * gone,
+            }
+        }
+    }
+
+    pub fn running(&self, now: Instant, still: bool) -> bool {
+        !still && !self.span.is_zero() && now.saturating_duration_since(self.started) < self.span
+    }
+
+    pub fn finished_exit(&self, now: Instant, still: bool) -> bool {
+        !self.entering && !self.running(now, still)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct PillState {
-    shown: Option<(Side, TabId, Instant)>,
-    leaving: Option<(Side, TabId, Instant)>,
+    transition: Option<PillTransition>,
     selected: Option<TabId>,
     quiet_until: Option<Instant>,
     woken_for: Option<Instant>,
@@ -180,19 +299,21 @@ fn page_key(c: &Chrome) -> String {
 
 pub fn active_on_page(c: &Chrome, slot_key: &str, active: Option<&TabId>) -> bool {
     let now = crate::sidebar::motion_clock::now();
-    let (shown, leaving, quiet) = PILLS.with(|cell| {
+    let still = crate::sidebar::motion_clock::still();
+    let (active_pill, quiet) = PILLS.with(|cell| {
         let pills = cell.borrow();
         let Some(state) = pills.get(slot_key) else {
-            return (false, false, false);
+            return (false, false);
         };
-        let leaving = state.leaving.as_ref().is_some_and(|(_, _, at)| {
-            crate::sidebar::motion_clock::since(*at) < Duration::from_millis(EXIT_MS)
-        });
+        let visible = state
+            .transition
+            .as_ref()
+            .is_some_and(|tr| !tr.finished_exit(now, still));
         let selected_changed = state.selected.is_some() && state.selected.as_ref() != active;
         let quiet = selected_changed || state.quiet_until.is_some_and(|until| now < until);
-        (state.shown.is_some(), leaving, quiet)
+        (visible, quiet)
     });
-    if shown || leaving {
+    if active_pill {
         return true;
     }
     if quiet {
@@ -237,7 +358,8 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
             f32::from(view.bottom()),
         )
     });
-    let (shown, leaving) = PILLS.with(|cell| {
+    let still = crate::sidebar::motion_clock::still();
+    let transition = PILLS.with(|cell| {
         let mut pills = cell.borrow_mut();
         let state = pills.entry(pill_key.clone()).or_default();
         if state.selected != active {
@@ -252,24 +374,29 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
         } else {
             side.zip(active.clone())
         };
-        match (&state.shown, wanted) {
-            (Some((s, t, _)), Some((side, tab))) if *s == side && *t == tab => {}
+        match (state.transition.as_ref(), wanted) {
+            (Some(tr), Some((side, tab))) if tr.side == side && tr.tab == tab => {
+                if !tr.entering {
+                    ardia_telemetry::counts::count("selected_row_pill_shows");
+                    state.transition = Some(tr.retarget(true, now, still));
+                }
+            }
             (_, Some((side, tab))) => {
                 ardia_telemetry::counts::count("selected_row_pill_shows");
-                state.shown = Some((side, tab, now));
+                state.transition = Some(PillTransition::enter_fresh(side, tab, now, still));
             }
-            (Some(shown), None) => {
-                state.leaving = Some((shown.0, shown.1.clone(), now));
-                state.shown = None;
+            (Some(tr), None) if tr.entering => {
+                let next = tr.retarget(false, now, still);
+                state.transition = (!next.finished_exit(now, still)).then_some(next);
+            }
+            (Some(tr), None) => {
+                if tr.finished_exit(now, still) {
+                    state.transition = None;
+                }
             }
             (None, None) => {}
         }
-        if state.leaving.as_ref().is_some_and(|(_, _, at)| {
-            crate::sidebar::motion_clock::since(*at) >= Duration::from_millis(EXIT_MS)
-        }) {
-            state.leaving = None;
-        }
-        (state.shown.clone(), state.leaving.clone())
+        state.transition.clone()
     });
     let quiet_until = PILLS.with(|cell| {
         cell.borrow()
@@ -279,42 +406,19 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
     });
     let quiet_wake = quiet_until
         .map(|until| settle_wake(window_key.clone(), pill_key.clone(), listed.clone(), until));
-    let (side, tab, since, entering) = match (shown, leaving) {
-        (Some((side, tab, since)), _) => (side, tab, since, true),
-        (None, Some((side, tab, since))) => (side, tab, since, false),
-        (None, None) => {
-            return quiet_wake;
-        }
+    let Some(transition) = transition else {
+        return quiet_wake;
     };
-    let still = crate::sidebar::motion_clock::still();
-    if still && !entering {
+    if transition.finished_exit(now, still) {
         return quiet_wake;
     }
-    let tab = c.state.tab(tab.as_str())?.clone();
-    let elapsed = if still {
-        f32::INFINITY
-    } else {
-        crate::sidebar::motion_clock::since(since).as_secs_f32() * 1000.0
-    };
-    let (opacity, travel, scale_now, running) = if entering {
-        let t = elapsed / ENTER_MS as f32;
-        let (o, rest) = enter_progress(t);
-        (
-            o,
-            rest * ENTER_SCALE_RISE * side.outward(),
-            1.0 - rest * (1.0 - ENTER_SCALE),
-            t < 1.0,
-        )
-    } else {
-        let t = elapsed / EXIT_MS as f32;
-        let (o, gone) = exit_progress(t);
-        (
-            o,
-            gone * EXIT_DROP * side.outward(),
-            1.0 - gone * (1.0 - EXIT_SCALE),
-            t < 1.0,
-        )
-    };
+    let side = transition.side;
+    let tab = c.state.tab(transition.tab.as_str())?.clone();
+    let pose = transition.pose(now, still);
+    let opacity = pose.opacity;
+    let travel = pose.travel;
+    let scale_now = pose.scale;
+    let running = transition.running(now, still);
     let tokens_dark = c.p.dark;
     let fill: Hsla = if tokens_dark {
         gpui::rgb(0x141617).into()

@@ -92,6 +92,7 @@ pub struct WindowsWindowState {
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
+    pub(crate) window_icon: crate::window_icon::WindowIcon,
     pub mouse_position: Cell<Point<Pixels>>,
     pub exited: Cell<bool>,
     pub exit_after_capture: Cell<bool>,
@@ -110,12 +111,14 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) is_resizable: bool,
     pub(crate) is_minimizable: bool,
     rounds_corners: bool,
+    extends_frame: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
     pub(crate) native_views: NativeViews,
+    pub(crate) foreign_shades: crate::foreign_window_shade::ForeignShades,
 }
 
 impl WindowsWindowState {
@@ -203,6 +206,7 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
+            window_icon: crate::window_icon::WindowIcon::default(),
             mouse_position: Cell::new(Point::default()),
             exited: Cell::new(false),
             exit_after_capture: Cell::new(false),
@@ -311,6 +315,7 @@ impl WindowsWindowInner {
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
             rounds_corners: context.rounds_corners,
+            extends_frame: context.extends_frame,
             executor: context.executor.clone(),
             validation_number: context.validation_number,
             main_receiver: context.main_receiver.clone(),
@@ -318,6 +323,7 @@ impl WindowsWindowInner {
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
             native_views: NativeViews::default(),
+            foreign_shades: Default::default(),
         }))
     }
 
@@ -384,6 +390,9 @@ impl WindowsWindowInner {
                     )
                 }
                 .log_err();
+                if this.extends_frame && !this.state.is_fullscreen() {
+                    extend_frame(this.hwnd);
+                }
             })
             .detach();
     }
@@ -443,6 +452,7 @@ struct WindowCreateContext {
     is_resizable: bool,
     is_minimizable: bool,
     rounds_corners: bool,
+    extends_frame: bool,
     min_size: Option<Size<Pixels>>,
     executor: ForegroundExecutor,
     current_cursor: Option<HCURSOR>,
@@ -514,27 +524,12 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
-        } else {
-            let mut dwstyle = WS_SYSMENU;
-
-            if params.is_resizable {
-                dwstyle |= WS_THICKFRAME | WS_MAXIMIZEBOX;
-            }
-
-            if params.is_minimizable {
-                dwstyle |= WS_MINIMIZEBOX;
-            }
-            let dwexstyle = if params.kind == WindowKind::Dialog {
-                dwstyle |= WS_POPUP | WS_CAPTION;
-                WS_EX_DLGMODALFRAME
-            } else {
-                WS_EX_APPWINDOW
-            };
-
-            (dwexstyle, dwstyle)
-        };
+        let (mut dwexstyle, dwstyle) = crate::window_frame::window_styles(
+            &params.kind,
+            params.is_resizable,
+            params.is_minimizable,
+            hide_title_bar,
+        );
         if !disable_direct_composition {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
@@ -557,6 +552,7 @@ impl WindowsWindow {
             is_resizable: params.is_resizable,
             is_minimizable: params.is_minimizable,
             rounds_corners: rounds_corners(&params.kind),
+            extends_frame: hide_title_bar && crate::window_frame::keeps_system_frame(&params.kind),
             min_size: params.window_min_size,
             executor,
             current_cursor,
@@ -599,6 +595,9 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
+        if this.extends_frame {
+            extend_frame(hwnd);
+        }
         set_corner_preference(hwnd, window_corner_preference(this.rounds_corners, false));
         this.state.border_offset.update(hwnd)?;
         let placement =
@@ -614,6 +613,9 @@ impl WindowsWindow {
                 placement,
                 state: WindowOpenState::Windowed,
             }));
+        }
+        if params.icon.is_some() {
+            this.state.window_icon.show(hwnd, params.icon);
         }
 
         Ok(Self(this))
@@ -640,6 +642,7 @@ impl Drop for WindowsWindow {
     fn drop(&mut self) {
         self.0.dialog_owner.close();
         self.0.native_views.detach_all(self.0.hwnd);
+        self.0.foreign_shades.clear();
         crate::fast::teardown::hide_window(&self.0.state.fast_teardown, self.0.hwnd);
         // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
         // resulting visibility report has nothing to notify.
@@ -678,19 +681,16 @@ fn window_corner_preference(
     })
 }
 
+fn extend_frame(hwnd: HWND) {
+    crate::window_frame::extend_frame(hwnd)
+        .context("failed to extend the DWM frame into the client area")
+        .log_err();
+}
+
 fn set_corner_preference(hwnd: HWND, preference: Option<DWM_WINDOW_CORNER_PREFERENCE>) {
-    let Some(preference) = preference else {
-        return;
-    };
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const preference).cast(),
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        )
-    }
-    .ok();
+    crate::window_frame::set_corner_preference(hwnd, preference)
+        .context("failed to set the window corner preference")
+        .log_err();
 }
 
 fn zoom_show_command(is_maximized: bool) -> SHOW_WINDOW_CMD {
@@ -821,7 +821,7 @@ impl PlatformWindow for WindowsWindow {
                 unsafe {
                     let mut config = TASKDIALOGCONFIG::default();
                     config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as _;
-                    config.hwndParent = handle;
+                    config.hwndParent = handle.unwrap_or_default();
                     config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
                     let title;
                     let main_icon;
@@ -869,6 +869,10 @@ impl PlatformWindow for WindowsWindow {
                     }
                     config.cButtons = buttons.len() as _;
                     config.pButtons = buttons.as_ptr();
+                    config.nDefaultButton = button_id_map
+                        .get(default_prompt_answer(level, &answers))
+                        .copied()
+                        .unwrap_or_default();
 
                     config.pfCallback = Some(crate::dialog::task_dialog_callback);
                     config.lpCallbackData = button_id_map.contains(&IDCANCEL.0) as isize;
@@ -990,6 +994,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_subpixel_rendering_supported(&self) -> bool {
         true
+    }
+
+    fn set_icon(&mut self, icon: Option<Arc<image::RgbaImage>>) -> bool {
+        self.state.window_icon.show(self.0.hwnd, icon)
     }
 
     fn set_title(&mut self, title: &str) {
@@ -1218,6 +1226,14 @@ impl PlatformWindow for WindowsWindow {
         callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
     ) {
         self.native_views.set_hit_test_callback(callback);
+    }
+
+    fn shades_foreign_windows(&self) -> bool {
+        true
+    }
+
+    fn set_foreign_window_shades(&self, shades: &[gpui::ForeignWindowShade]) {
+        self.foreign_shades.set(self.hwnd, shades);
     }
 
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {

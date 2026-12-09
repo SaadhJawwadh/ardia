@@ -69,6 +69,8 @@ struct PageModel {
   bool frames_truncated = false;
   bool documents_changed = false;
   bool items_truncated = false;
+  std::string main_frame_id;
+  uint64_t main_nav_seq = 0;
 
   bool IsAncestor(int ancestor, int item) const;
   int Find(int frame, int dom) const;
@@ -125,6 +127,8 @@ std::vector<DismissChoice> DismissChoices(const PageModel& model,
 
 base::ListValue BoxValue(const gfx::RectF& box);
 
+std::string NormalizeRef(std::string_view ref);
+
 class RefStore : public content::WebContentsUserData<RefStore>,
                  public content::WebContentsObserver {
  public:
@@ -148,7 +152,10 @@ class RefStore : public content::WebContentsUserData<RefStore>,
 
   std::string RefFor(const PageModel& model, int item);
   Resolved Resolve(const std::string& ref, const PageModel& model);
+  std::optional<gfx::RectF> LookupBox(std::string_view ref) const;
   int generation() const { return generation_; }
+  uint64_t main_nav_seq() const { return main_nav_seq_; }
+  static uint64_t MainNavSeqOf(content::WebContents* contents);
 
   void DidFinishNavigation(content::NavigationHandle* navigation) override;
 
@@ -163,6 +170,7 @@ class RefStore : public content::WebContentsUserData<RefStore>,
   std::map<std::pair<std::string, int>, std::string> keys_;
   int next_ = 1;
   int generation_ = 1;
+  uint64_t main_nav_seq_ = 1;
   uint64_t clock_ = 0;
 
   WEB_CONTENTS_USER_DATA_KEY_DECL();

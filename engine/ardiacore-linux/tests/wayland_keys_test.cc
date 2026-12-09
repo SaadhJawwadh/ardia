@@ -103,6 +103,63 @@ void TestPageNoticesKeepOrderAndDropRepeatedFocus() {
   assert(notices.Pop()->page == 6);
 }
 
+void TestACommittedPageKeepsOnlyItsNewestPlacement() {
+  PageNotices notices;
+  notices.PushCommitted(0, 3);
+  notices.PushCommitted(7, 0);
+  assert(notices.size() == 0);
+  notices.PushCommitted(7, 3);
+  notices.Push(9, false);
+  notices.PushCommitted(7, 5);
+  notices.PushCommitted(7, 4);
+  assert(notices.size() == 2);
+  std::optional<PageNotice> committed = notices.Pop();
+  assert(committed && committed->page == 7 && committed->committed == 5);
+  assert(PageNoticeJson(*committed) ==
+         "{\"page\":\"7\",\"event\":\"committed\",\"seq\":\"5\"}");
+  std::optional<PageNotice> focused = notices.Pop();
+  assert(focused && focused->page == 9 && focused->committed == 0);
+  assert(!notices.Pop());
+}
+
+void TestACommitNoticeNeverSwallowsTheFocusNoticeAfterIt() {
+  PageNotices notices;
+  notices.PushCommitted(7, 3);
+  notices.Push(7, false);
+  assert(notices.size() == 2);
+  std::optional<PageNotice> committed = notices.Pop();
+  assert(committed && committed->page == 7 && committed->committed == 3);
+  std::optional<PageNotice> focused = notices.Pop();
+  assert(focused && focused->page == 7 && !focused->gone &&
+         focused->committed == 0);
+  notices.Push(7, false);
+  notices.Push(7, false);
+  assert(notices.size() == 1);
+}
+
+void TestCommitNoticesNeverEvictAQueuedFocusNotice() {
+  PageNotices notices;
+  notices.Push(5, false);
+  for (uint64_t page = 100; page < 100 + 3 * PageNotices::kKept; ++page) {
+    notices.PushCommitted(page, 1);
+  }
+  assert(notices.size() == PageNotices::kKept);
+  std::optional<PageNotice> first = notices.Pop();
+  assert(first && first->page == 5 && !first->gone && first->committed == 0);
+  for (uint64_t page = 1; page <= PageNotices::kKept + 8; ++page) {
+    notices.Push(page, false);
+  }
+  for (uint64_t page = 1; page <= 8; ++page) {
+    notices.Push(page, false);
+  }
+  size_t focused = 0;
+  while (std::optional<PageNotice> notice = notices.Pop()) {
+    assert(!notice->gone && notice->committed == 0);
+    ++focused;
+  }
+  assert(focused >= PageNotices::kKept);
+}
+
 void TestPlacementsClampTheClipIntoTheFrame() {
   std::optional<PagePlacement> whole =
       ValidPagePlacement({10, 20, 800, 600, 0, 0, 800, 600});
@@ -193,6 +250,9 @@ int main() {
   TestStaleClaimsExpireAcrossTheClockWrap();
   TestTypingAfterTheChromeTakesTheKeyboardNeverReachesThePage();
   TestPageNoticesKeepOrderAndDropRepeatedFocus();
+  TestACommittedPageKeepsOnlyItsNewestPlacement();
+  TestACommitNoticeNeverSwallowsTheFocusNoticeAfterIt();
+  TestCommitNoticesNeverEvictAQueuedFocusNotice();
   TestPlacementsClampTheClipIntoTheFrame();
   TestPopupsAnchorOnTheFullFrameOfAPageClippedAtTheLeftAndTop();
   TestANewPageGetsTheKeyboardItWasPromisedOnceShown();

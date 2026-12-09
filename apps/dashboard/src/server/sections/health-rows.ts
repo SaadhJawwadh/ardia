@@ -1,8 +1,8 @@
 import { compareVersions, isNightly } from "../../lib/versions.ts";
 
-export type VersionUsage = { version: string; users: number; launches: number; unclean: number; uncleanPeople: number };
+export type VersionUsage = { version: string; users: number; launches: number; unclean: number; uncleanPeople: number; totalLaunches?: number };
 
-const noUsage = (version: string): VersionUsage => ({ version, users: 0, launches: 0, unclean: 0, uncleanPeople: 0 });
+const noUsage = (version: string): VersionUsage => ({ version, users: 0, launches: 0, unclean: 0, uncleanPeople: 0, totalLaunches: 0 });
 
 export function healthVersionRows(usage: VersionUsage[], crashesByVersion: Map<string, number>, jsByVersion: Map<string, number>) {
   const byVersion = new Map(usage.filter((u) => u.version !== "").map((u) => [u.version, u]));
@@ -10,8 +10,10 @@ export function healthVersionRows(usage: VersionUsage[], crashesByVersion: Map<s
   return [...byVersion.values()]
     .map((u) => {
       const crashes = crashesByVersion.get(u.version) ?? 0;
+      const totalLaunches = u.totalLaunches ?? u.launches;
       return {
         ...u,
+        totalLaunches,
         nightly: isNightly(u.version),
         uncleanRate: u.launches ? u.unclean / u.launches : null,
         crashes,

@@ -47,8 +47,26 @@ pub trait V3Env: Send + Sync {
 
     fn changed(&self);
 
+    fn theme_stale(&self) {}
+
     fn toast(&self, title: &str, message: &str);
+
+    fn engine_call(&self, _profile: &str, _service: &str, _args: Value, done: Done) {
+        done(Err(NO_ENGINE.into()));
+    }
+
+    fn extension_profiles(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn theme_overlay(&self, _overlay: Option<ardia_theme::plugin_overlay::Overlay>) {}
+
+    fn webkit_scripts(&self, _owner: &str, _plan: super::webkit_bridge::WebKitPlan) {}
+
+    fn webkit_bridge(&self, _owner: &str, _frame: Value) {}
 }
+
+pub const NO_ENGINE: &str = "Ardia's engine isn't running";
 
 pub struct CoordinatorV3Env {
     coordinator: Weak<AppCoordinator>,
@@ -325,6 +343,88 @@ impl V3Env for CoordinatorV3Env {
         });
     }
 
+    fn theme_stale(&self) {
+        self.with(|c| c.theme_stale());
+    }
+
+    fn engine_call(&self, profile: &str, service: &str, args: Value, done: Done) {
+        let Some(coordinator) = self.coordinator.upgrade() else {
+            return done(Err("Ardia is closing".into()));
+        };
+        let (profile, service) = (profile.to_owned(), service.to_owned());
+        coordinator.post(move |c| {
+            let Some(engine) = c.engine() else {
+                return done(Err(NO_ENGINE.into()));
+            };
+            let state = c.store().snapshot();
+            let directory = state
+                .profile_order
+                .iter()
+                .filter(|id| !id.is_incognito() && state.profiles.contains_key(*id))
+                .filter(|id| c.engine_profile(id).is_some())
+                .find(|id| crate::reconcile::canonical_profile_folder(&state, id) == profile)
+                .and_then(|id| c.service_profile_dir(id));
+            let Some(directory) = directory else {
+                return done(Err("the extension's profile is no longer loaded".into()));
+            };
+            let reply = engine.call_service(&service, &directory, &args.to_string());
+            c.spawn(async move { done(reply.await.map_err(|error| error.to_string())) });
+        });
+    }
+
+    fn extension_profiles(&self) -> Vec<String> {
+        self.with(|c| {
+            let state = c.store().snapshot();
+            let mut folders: Vec<String> = state
+                .profile_order
+                .iter()
+                .filter(|id| !id.is_incognito() && state.profiles.contains_key(*id))
+                .filter(|id| c.engine_profile(id).is_some())
+                .map(|id| crate::reconcile::canonical_profile_folder(&state, id))
+                .collect();
+            folders.sort();
+            folders.dedup();
+            folders
+        })
+        .unwrap_or_default()
+    }
+
+    fn theme_overlay(&self, overlay: Option<ardia_theme::plugin_overlay::Overlay>) {
+        if ardia_theme::plugin_overlay::set_overlay(overlay) {
+            self.with(|c| {
+                c.theme_stale();
+                c.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+                c.wake();
+            });
+        }
+    }
+
+    fn webkit_scripts(&self, owner: &str, plan: super::webkit_bridge::WebKitPlan) {
+        #[cfg(target_os = "macos")]
+        {
+            let owner = owner.to_owned();
+            self.with(|c| c.post(move |_| crate::webkit::plugin_scripts::set(&owner, plan)));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (owner, plan);
+        }
+    }
+
+    fn webkit_bridge(&self, owner: &str, frame: Value) {
+        #[cfg(target_os = "macos")]
+        {
+            let owner = owner.to_owned();
+            self.with(|c| {
+                c.post(move |_| crate::webkit::plugin_scripts::bridge_frame(&owner, &frame))
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (owner, frame);
+        }
+    }
+
     fn toast(&self, title: &str, message: &str) {
         let text = if message.is_empty() {
             title.to_owned()
@@ -359,157 +459,5 @@ impl V3Env for CoordinatorV3Env {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ardia_state::tabs::Tab;
-    use ardia_state::{ProfileId, WindowId};
-
-    fn tab(profile: ProfileId, url: &str) -> Tab {
-        Tab::new(TabId::new("t1"), WindowId::new("w1"), profile, url, 0)
-    }
-
-    #[test]
-    fn an_engine_that_does_not_confirm_a_file_free_session_has_it_closed() {
-        for reply in [
-            json!({ "session": 7, "targetId": "t" }),
-            json!({ "session": 7, "targetId": "t", "localFiles": true }),
-            json!({ "session": 7, "targetId": "t", "localFiles": "false" }),
-            json!({ "session": 7, "targetId": "t", "localFiles": false }),
-            json!({ "session": 7, "targetId": "t", "localFiles": false, "visibleUrl": "https://example.com/" }),
-            json!({ "session": 7, "targetId": "t", "localFiles": false, "committedUrl": "https://example.com/" }),
-        ] {
-            let mut closed = None;
-            let shaped = shape_opened(&reply, "p".into(), |session| closed = Some(session));
-            assert_eq!(shaped, Err(FILE_ACCESS_UNCONFIRMED.to_owned()), "{reply}");
-            assert_eq!(
-                closed,
-                Some(7),
-                "the unconfirmed session is closed: {reply}"
-            );
-        }
-        let mut closed = None;
-        let shaped = shape_opened(
-            &json!({
-                "session": 7,
-                "targetId": "t",
-                "localFiles": false,
-                "visibleUrl": "https://example.com/",
-                "committedUrl": "https://example.com/"
-            }),
-            "p".into(),
-            |session| closed = Some(session),
-        );
-        assert_eq!(
-            shaped,
-            Ok(json!({ "session": 7, "targetId": "t", "profile": "p" }))
-        );
-        assert_eq!(closed, None);
-        let mut closed = None;
-        assert!(shape_opened(&json!({}), "p".into(), |session| closed = Some(session)).is_err());
-        assert_eq!(closed, None);
-    }
-
-    #[test]
-    fn stale_tab_state_still_closes_and_refuses_privileged_or_file_live_targets() {
-        let normal = ProfileId::default_profile();
-        let stale = tab(normal, "https://example.com/");
-        assert_eq!(open_refusal(Some(&stale)), None);
-
-        for (visible, committed, expected) in [
-            (
-                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.html",
-                "https://example.com/",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            (
-                "https://example.com/",
-                "chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.html",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            (
-                "ardia://settings",
-                "https://example.com/",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            (
-                "https://example.com/",
-                "devtools://devtools/bundled/inspector.html",
-                PRIVILEGED_PAGE_TAB,
-            ),
-            ("https://example.com/", "file:///etc/passwd", LOCAL_FILE_TAB),
-            ("file:///etc/passwd", "https://example.com/", LOCAL_FILE_TAB),
-        ] {
-            let mut closed = None;
-            let reply = json!({
-                "session": 11,
-                "targetId": "t",
-                "localFiles": false,
-                "visibleUrl": visible,
-                "committedUrl": committed,
-            });
-            let shaped = shape_opened(&reply, "p".into(), |session| closed = Some(session));
-            assert_eq!(shaped, Err(expected.to_owned()), "{visible} / {committed}");
-            assert_eq!(
-                closed,
-                Some(11),
-                "stale tab attach must close refused live target: {visible} / {committed}"
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_devtools_never_open_on_a_tab_showing_a_local_file() {
-        let normal = ProfileId::default_profile();
-        for url in [
-            "file:///etc/passwd",
-            "  FILE:///Users/me/.ssh/id_ed25519",
-            "File://localhost/tmp/x.html",
-        ] {
-            assert_eq!(
-                open_refusal(Some(&tab(normal.clone(), url))),
-                Some(LOCAL_FILE_TAB),
-                "{url}"
-            );
-        }
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "https://example.com/"))),
-            None
-        );
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "https://example.com/file:x"))),
-            None
-        );
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "data:text/html,hello"))),
-            None
-        );
-        assert_eq!(
-            open_refusal(Some(&tab(normal.clone(), "blob:https://example.com/1234"))),
-            None
-        );
-        for url in [
-            "ardia://settings",
-            "ARDIA://plugins",
-            "ardia://newtab",
-            "chrome://settings",
-            "chrome-untrusted://terminal",
-            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.html",
-            "blob:chrome-extension://abcdefghijklmnopabcdefghijklmnop/1234",
-            "blob:file:///etc/passwd",
-            "devtools://devtools/bundled/inspector.html",
-            "view-source:https://example.com/",
-        ] {
-            assert_eq!(
-                open_refusal(Some(&tab(normal.clone(), url))),
-                Some(PRIVILEGED_PAGE_TAB),
-                "{url}"
-            );
-        }
-        let private = ProfileId::incognito(&WindowId::new("w1"), &normal);
-        assert_eq!(
-            open_refusal(Some(&tab(private, "https://example.com/"))),
-            Some(PRIVATE_OR_MISSING)
-        );
-        assert_eq!(open_refusal(None), Some(PRIVATE_OR_MISSING));
-    }
-}
+#[path = "env_tests.rs"]
+mod tests;

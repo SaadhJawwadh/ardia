@@ -251,7 +251,6 @@ fn malformed_snapshots_and_panicking_widgets_materialize_totally(app: &mut TestA
     let snapshot = Arc::new(Snapshot {
         generation: 1,
         event_seq: 0,
-        origin_seq: 0,
         nodes: vec![
             node(NodeKind::Div, &[0, 1, 2, 3, 4, 5, 999, u32::MAX]),
             node(
@@ -259,7 +258,6 @@ fn malformed_snapshots_and_panicking_widgets_materialize_totally(app: &mut TestA
                     name: "Exploding".into(),
                     props: json!({ "deep": [[[[]]]] }),
                     events: Vec::new(),
-                    value_origin: 0,
                 })),
                 &[],
             ),

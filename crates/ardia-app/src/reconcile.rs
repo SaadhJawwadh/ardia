@@ -19,6 +19,38 @@ const PROFILE_ATTEMPTS: u32 = 3;
 const WINDOW_ATTEMPTS: u32 = 2;
 const DEFERRED_ACTIVATE_DEADLINE: std::time::Duration =
     ardia_ui::window::switch_hold::SWITCH_ACTIVATE_AFTER;
+const BLOCKED_RESTORE_CHROME_HOSTS: &[&str] = &[
+    "badcastcrash",
+    "checkcrash",
+    "crash",
+    "crashdump",
+    "gpuclean",
+    "gpucrash",
+    "gpuhang",
+    "hang",
+    "inducebrowsercrashforrealz",
+    "inducebrowserdcheckforrealz",
+    "kill",
+    "memory-exhaust",
+    "memory-pressure-critical",
+    "memory-pressure-moderate",
+    "quit",
+    "restart",
+    "shorthang",
+    "webuijserror",
+];
+
+fn engine_restore_url(url: &str) -> String {
+    let target = ardia_state::omnibox::url::to_engine_url(url);
+    let lower = target.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("chrome://") {
+        let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        if BLOCKED_RESTORE_CHROME_HOSTS.contains(&host) {
+            return String::new();
+        }
+    }
+    target
+}
 
 #[cfg(test)]
 thread_local! {
@@ -831,7 +863,14 @@ impl AppCoordinator {
         let confirmed = {
             let mut bridge = self.bridge.lock();
             bridge.closing_tabs.insert(engine_tab);
-            bridge.leave_confirmed.remove(&engine_tab)
+            if bridge.leave_states.get(&engine_tab)
+                == Some(&crate::coordinator::LeaveState::Confirmed)
+            {
+                bridge.leave_states.remove(&engine_tab);
+                true
+            } else {
+                false
+            }
         };
         let closed = if confirmed {
             engine.close_now(engine_tab)
@@ -1428,7 +1467,7 @@ impl AppCoordinator {
         active_tab: Option<&TabId>,
         current: Option<EngineTabId>,
         now: std::time::Instant,
-    ) {
+    ) -> bool {
         self.bridge
             .lock()
             .strip_follow
@@ -1455,10 +1494,12 @@ impl AppCoordinator {
                 if let Some(tab) = active_tab {
                     self.note_front_tab(window_id, tab);
                 }
+                true
             }
             Err(problem) => {
                 ardia_telemetry::counts::count("tab_strip_commands_refused");
-                log::debug!("{window_id} couldn't show its tab: {problem}")
+                log::debug!("{window_id} couldn't show its tab: {problem}");
+                false
             }
         }
     }
@@ -1596,7 +1637,7 @@ impl AppCoordinator {
         let Some(engine) = self.engine() else {
             return;
         };
-        self.activate_engine_tab(
+        let shown = self.activate_engine_tab(
             window_id,
             &engine,
             pending.0,
@@ -1605,6 +1646,9 @@ impl AppCoordinator {
             pending.3,
             std::time::Instant::now(),
         );
+        if shown {
+            self.ask_to_refocus_page(&pending.2);
+        }
     }
 
     pub(crate) fn forget_engine_profile(&self, engine_profile: EngineProfileId) -> Vec<ProfileId> {
@@ -1764,7 +1808,6 @@ impl AppCoordinator {
         if listed.page.is_asleep()
             || matches!(listed.page.kind, PageKind::Frozen { .. })
             || ardia_ui::InternalPage::of(url).is_some()
-            || self.plugin_page_title(url).is_some()
             || self.is_webkit_page(tab)
             || (self.offers_webkit()
                 && ardia_state::engines::tab_engine(&state, tab.as_str())
@@ -2311,18 +2354,6 @@ impl AppCoordinator {
             }
         }
         let listed = state.tab(tab.as_str())?;
-        let candidate_url = listed
-            .live
-            .navigation
-            .as_deref()
-            .filter(|url| !url.is_empty())
-            .unwrap_or(&listed.url);
-        if self.plugins_discovering()
-            && ardia_ui::InternalPage::of(candidate_url).is_none()
-            && ardia_ui::plugins::overlays::plugin_page_name(candidate_url).is_some()
-        {
-            return None;
-        }
         let profile = self.resolve_profile(&listed.profile_id)?;
         let restore = listed
             .page
@@ -2346,14 +2377,10 @@ impl AppCoordinator {
             .clone()
             .unwrap_or_else(|| listed.url.clone());
         let internal = ardia_ui::InternalPage::of(&url);
-        let plugin_page = self
-            .plugin_page_title(&url)
-            .filter(|_| internal.is_none())
-            .map(|title| (url.clone(), title));
-        let url = if internal.is_some() || plugin_page.is_some() {
+        let url = if internal.is_some() {
             String::new()
         } else {
-            ardia_state::omnibox::url::to_engine_url(&url)
+            engine_restore_url(&url)
         };
         match engine.open_tab(
             engine_window,
@@ -2369,9 +2396,6 @@ impl AppCoordinator {
                 self.tag_for_restore(tab, engine_tab, &listed.profile_id, engine);
                 if let Some(page) = internal {
                     self.show_internal_page(tab, &page);
-                }
-                if let Some((url, title)) = plugin_page {
-                    self.show_plugin_page(tab, &url, title);
                 }
                 Some(engine_tab)
             }
@@ -2491,12 +2515,8 @@ impl AppCoordinator {
         }
         let navigation = listed.live.navigation.clone().filter(|url| !url.is_empty());
         let internal = ardia_ui::InternalPage::of(navigation.as_deref().unwrap_or(&listed.url));
-        let plugin_page = internal
-            .is_none()
-            .then(|| navigation.clone().unwrap_or_else(|| listed.url.clone()))
-            .and_then(|url| self.plugin_page_title(&url).map(|title| (url, title)));
-        let navigation = navigation.filter(|_| internal.is_none() && plugin_page.is_none());
-        if !reopening && saved.is_some() && internal.is_none() && plugin_page.is_none() {
+        let navigation = navigation.filter(|_| internal.is_none());
+        if !reopening && saved.is_some() && internal.is_none() {
             ardia_telemetry::counts::count(if restored.is_some() {
                 crate::saved_history::LAUNCH_HISTORY_RESTORED
             } else {
@@ -2506,8 +2526,10 @@ impl AppCoordinator {
         let engine_tab = match restored {
             Some(engine_tab) => {
                 if let Some(url) = navigation.as_deref() {
-                    let target = ardia_state::omnibox::url::to_engine_url(url);
-                    if let Err(problem) = engine.load_url(engine_tab, &target, true) {
+                    let target = engine_restore_url(url);
+                    if !target.is_empty()
+                        && let Err(problem) = engine.load_url(engine_tab, &target, true)
+                    {
                         log::warn!("{tab} couldn't load {url} after it was restored: {problem}");
                     }
                 }
@@ -2516,11 +2538,11 @@ impl AppCoordinator {
             None => match engine.open_tab(
                 engine_window,
                 OpenTab {
-                    url: match (&internal, &plugin_page) {
-                        (None, None) => ardia_state::omnibox::url::to_engine_url(
-                            &navigation.unwrap_or_else(|| listed.url.clone()),
-                        ),
-                        _ => String::new(),
+                    url: match &internal {
+                        None => {
+                            engine_restore_url(&navigation.unwrap_or_else(|| listed.url.clone()))
+                        }
+                        Some(_) => String::new(),
                     },
                     profile,
                     foreground: false,
@@ -2553,7 +2575,7 @@ impl AppCoordinator {
                 );
             }
             self.tag_for_restore(tab, engine_tab, &listed.profile_id, &engine);
-            if reopening && internal.is_none() && plugin_page.is_none() {
+            if reopening && internal.is_none() {
                 self.bridge
                     .lock()
                     .lifecycle
@@ -2562,9 +2584,6 @@ impl AppCoordinator {
             }
             if let Some(page) = internal.as_ref() {
                 self.show_internal_page(tab, page);
-            }
-            if let Some((url, title)) = plugin_page {
-                self.show_plugin_page(tab, &url, title);
             }
         }
         self.mark_dirty();
@@ -2829,6 +2848,7 @@ impl AppCoordinator {
                 shown.retain(|known| known != tab);
             }
             if let Some(engine_tab) = engine_tab {
+                bridge.resize_acks.forget(engine_tab);
                 bridge
                     .engine_active
                     .retain(|_, active| *active != engine_tab);
@@ -3006,6 +3026,7 @@ impl AppCoordinator {
         bridge.toolbar_snapshots.remove(window);
         bridge.snapshots_pending.remove(window);
         bridge.pin_dialogs.remove(window);
+        bridge.pages_to_refocus.remove(window);
     }
 }
 
@@ -3362,6 +3383,301 @@ mod little_frame_tests {
     }
 
     #[test]
+    fn a_shown_page_is_refocused_after_its_document_commits_or_its_deferred_switch_lands() {
+        let world = SwitchWorld::new();
+        let take = |world: &SwitchWorld| {
+            ardia_ui::UiHost::take_pages_to_refocus(world.app.as_ref(), &world.window)
+        };
+        world.select(1);
+        let ticket = world.defer(1).expect("deferred");
+        world.app.reconcile();
+        take(&world);
+        world.release(1, ticket);
+        assert_eq!(world.shown(), Some(world.tabs[1].1));
+        assert_eq!(take(&world), vec![world.tabs[1].0.clone()]);
+        assert!(take(&world).is_empty(), "a request is handed over once");
+
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[1].1,
+        });
+        world.app.pump();
+        assert_eq!(take(&world), vec![world.tabs[1].0.clone()]);
+
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[0].1,
+        });
+        world.app.pump();
+        assert!(
+            take(&world).is_empty(),
+            "a tab the window doesn't show never asks for focus"
+        );
+    }
+
+    #[test]
+    fn tab_activated_in_another_profile_leaves_engine_active_on_the_shown_tab() {
+        let world = SwitchWorld::new();
+        let shown = world.tabs[2].clone();
+        assert_eq!(world.shown(), Some(shown.1));
+        let work = world
+            .app
+            .dispatch_action(Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap();
+        let other = world
+            .app
+            .dispatch_action(Action::NewTab {
+                window: world.window.clone(),
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://work.example/".into()),
+                    profile: Some(work),
+                    background: true,
+                    ..ardia_state::actions::NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        world.app.pump();
+        let other_engine = world
+            .app
+            .engine_tab(&other)
+            .expect("bound other-profile tab");
+        let default_profile = world
+            .app
+            .store()
+            .snapshot()
+            .window(world.window.as_str())
+            .unwrap()
+            .profile_id
+            .clone();
+
+        world.engine.take_calls();
+        world.engine.emit(EngineEvent::TabActivated {
+            window: world.engine_window,
+            tab: other_engine,
+        });
+        world.app.pump();
+
+        assert_eq!(
+            world.shown(),
+            Some(shown.1),
+            "other-profile strip activation must not overwrite engine_active"
+        );
+        let reactivated = world.engine.take_calls().into_iter().any(|call| {
+            matches!(
+                call,
+                MockCall::Window(_, ardia_engine::WindowCommand::ActivateTab { .. })
+            )
+        });
+        assert!(
+            !reactivated,
+            "other-profile strip activation must not trigger a spurious engine activate_tab"
+        );
+        let state = world.app.store().snapshot();
+        assert_eq!(
+            state
+                .active_tab(world.window.as_str())
+                .map(|t| t.id.clone()),
+            Some(shown.0)
+        );
+        assert_eq!(
+            state.window(world.window.as_str()).unwrap().profile_id,
+            default_profile
+        );
+    }
+
+    #[test]
+    fn tab_activated_in_a_profile_sharing_the_shown_strip_still_tracks_engine_active() {
+        let world = SwitchWorld::new();
+        let shown = world.tabs[2].clone();
+        let default_profile = world
+            .app
+            .store()
+            .snapshot()
+            .window(world.window.as_str())
+            .unwrap()
+            .profile_id
+            .clone();
+        let side = world
+            .app
+            .dispatch_action(Action::CreateProfile {
+                name: "Side".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap();
+        world
+            .app
+            .dispatch_action(Action::ShareProfileData {
+                profile: side.clone(),
+                with: default_profile.clone(),
+            })
+            .unwrap();
+        let sibling = world
+            .app
+            .dispatch_action(Action::NewTab {
+                window: world.window.clone(),
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://side.example/".into()),
+                    profile: Some(side),
+                    background: true,
+                    ..ardia_state::actions::NewTab::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        world.app.pump();
+        world.app.reconcile();
+        let sibling_engine = world.app.engine_tab(&sibling).expect("bound sibling tab");
+        assert_eq!(world.shown(), Some(shown.1));
+
+        world.engine.take_calls();
+        world.engine.emit(EngineEvent::TabActivated {
+            window: world.engine_window,
+            tab: sibling_engine,
+        });
+        world.app.pump();
+
+        assert_eq!(
+            world.activations(2),
+            1,
+            "a profile sharing the shown profile's data shares its Chromium strip, so the shown tab is put back"
+        );
+        assert_eq!(world.shown(), Some(shown.1));
+        let state = world.app.store().snapshot();
+        assert_eq!(
+            state
+                .active_tab(world.window.as_str())
+                .map(|t| t.id.clone()),
+            Some(shown.0)
+        );
+        assert_eq!(
+            state.window(world.window.as_str()).unwrap().profile_id,
+            default_profile
+        );
+    }
+
+    #[test]
+    fn tab_activated_on_a_peek_in_the_shown_profile_still_tracks_engine_active() {
+        let world = SwitchWorld::new();
+        let shown = world.tabs[2].clone();
+        let peek = world
+            .app
+            .dispatch_action(Action::OpenPeek {
+                window: world.window.clone(),
+                url: "https://peek.example/".into(),
+                source: Some(shown.0.clone()),
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        world.app.pump();
+        world.app.reconcile();
+        let peek_engine = world.app.engine_tab(&peek).expect("bound peek tab");
+        assert_eq!(world.shown(), Some(shown.1));
+
+        world.engine.take_calls();
+        world.engine.emit(EngineEvent::TabActivated {
+            window: world.engine_window,
+            tab: peek_engine,
+        });
+        world.app.pump();
+
+        assert_eq!(
+            world.activations(2),
+            1,
+            "a same-profile strip activation moves what the engine shows, so the shown tab is put back"
+        );
+        assert_eq!(world.shown(), Some(shown.1));
+        assert_eq!(
+            world
+                .app
+                .store()
+                .snapshot()
+                .active_tab(world.window.as_str())
+                .map(|t| t.id.clone()),
+            Some(shown.0)
+        );
+    }
+
+    #[test]
+    fn refocus_requests_go_with_an_engine_closed_window_and_never_queue_for_little_ardia() {
+        let world = SwitchWorld::new();
+        world.engine.emit(EngineEvent::DocumentCommitted {
+            tab: world.tabs[2].1,
+        });
+        world.app.pump();
+        assert!(
+            world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&world.window),
+            "the shown page's commit is queued"
+        );
+        world.engine.emit(EngineEvent::WindowClosed {
+            window: world.engine_window,
+        });
+        world.app.pump();
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&world.window),
+            "a window the engine closed leaves nothing queued"
+        );
+
+        let world = SwitchWorld::new();
+        let little = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::LittleArdia,
+                profile: None,
+                url: Some("https://little.test/".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("Little Ardia");
+        world.app.pump();
+        let page = world
+            .app
+            .store()
+            .snapshot()
+            .window(little.as_str())
+            .and_then(|window| window.active_tab())
+            .cloned()
+            .expect("Little Ardia's page");
+        world
+            .app
+            .bridge
+            .lock()
+            .shown
+            .insert(little.clone(), vec![page.clone()]);
+        world.app.ask_to_refocus_page(&page);
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .pages_to_refocus
+                .contains_key(&little),
+            "Little Ardia never takes the queue, so nothing is left in it"
+        );
+    }
+
+    #[test]
     fn deferred_tab_switch_tickets_releases_and_echoes() {
         let world = SwitchWorld::new();
         assert_eq!(world.shown(), Some(world.tabs[2].1));
@@ -3532,6 +3848,44 @@ mod little_frame_tests {
 
     #[test]
     fn shared_profile_shortcuts_private_replies_download_settings_and_tab_binding() {
+        use crate::plugins::v3::env::{CoordinatorV3Env, V3Env};
+
+        let (shared, mock) = coordinator_with_mock();
+        let loaded = shared.store().snapshot().profile_order[0].clone();
+        let alias = create_profile(&shared, "Unloaded alias");
+        share_profile(&shared, &alias, &loaded);
+        let mut state = (*shared.store().snapshot()).clone();
+        state.profile_order = vec![alias.clone(), loaded.clone()].into();
+        let folder = canonical_profile_folder(&state, &loaded);
+        shared.store().replace_settled(state);
+        assert!(shared.engine_profile(&alias).is_none());
+        let directory = shared.service_profile_dir(&loaded).unwrap();
+        mock.set_service_handler("ac_extensions_list", |directory, _| {
+            Ok(serde_json::json!({"directory": directory}))
+        });
+        let env = CoordinatorV3Env::new(Arc::downgrade(&shared));
+        for expected in [
+            Ok(serde_json::json!({"directory": directory})),
+            Err("the extension's profile is no longer loaded".into()),
+        ] {
+            let (send, receive) = std::sync::mpsc::channel();
+            env.engine_call(
+                &folder,
+                "ac_extensions_list",
+                serde_json::json!({}),
+                Box::new(move |reply| send.send(reply).unwrap()),
+            );
+            shared.pump();
+            assert_eq!(
+                receive
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                expected
+            );
+            shared.forget_profile_binding(&loaded);
+            shared.forget_profile_binding(&alias);
+        }
+
         let (app, engine) = coordinator_with_mock();
         let default = app.store().snapshot().profile_order[0].clone();
         let work = create_profile(&app, "Work");
@@ -4167,22 +4521,15 @@ mod tests {
             };
             assert_eq!((window, command.as_str()), (&h.window, id));
         }
-        let safe_mode_key = press(0x53, "S", ctrl | Modifiers::OPTION | Modifiers::SHIFT);
+        let safe_mode_key = press(0x52, "R", ctrl | Modifiers::OPTION | Modifiers::SHIFT);
         assert!(
-            !h.app
-                .take_linux_page_shortcut(engine_window, &safe_mode_key),
-            "stock window leaves safe mode shortcut to the page"
+            !h.app.bridge.lock().chrome_recoverable.contains(&h.window),
+            "no plugin chrome is showing"
         );
-        assert!(h.app.take_effects().is_empty());
-        h.app
-            .bridge
-            .lock()
-            .chrome_recoverable
-            .insert(h.window.clone());
         assert!(
             h.app
                 .take_linux_page_shortcut(engine_window, &safe_mode_key),
-            "recoverable window claims safe mode shortcut from the page"
+            "a focused page always hands the Safe Mode chord to Ardia"
         );
         let safe_effects = h.app.take_effects();
         assert!(matches!(
@@ -4268,6 +4615,105 @@ mod tests {
     }
 
     #[test]
+    fn the_safe_mode_chord_is_taken_from_a_focused_mac_page_before_it_can_swallow_it() {
+        use ardia_engine::{KeyEvent, KeyEventKind, Modifiers};
+        let key = |characters: &str, modifiers: Modifiers, kind: KeyEventKind| KeyEvent {
+            kind,
+            key_code: 15,
+            characters: String::new(),
+            characters_ignoring_modifiers: characters.to_owned(),
+            modifiers,
+            is_repeat: false,
+        };
+        let safe = Modifiers::COMMAND | Modifiers::OPTION | Modifiers::SHIFT;
+        let h = SlotApp::build(EngineBackend::Mac, false);
+        let engine_window = h.app.engine_window(&h.window).expect("attached");
+        h.app.take_effects();
+        let policy = crate::policy::AppPolicy::new(Arc::downgrade(&h.app), Vec::new());
+        assert!(ardia_engine::HostPolicy::pre_handle_key(
+            &policy,
+            engine_window,
+            &key("R", safe, KeyEventKind::Down)
+        ));
+        let effects = h.app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [ShellEffect::RunCommand { window, command, .. }]
+                    if window == &h.window && command == ardia_ui::keybindings::SAFE_MODE_COMMAND
+            ),
+            "{effects:?}"
+        );
+        for (characters, modifiers, kind) in [
+            ("R", safe, KeyEventKind::Up),
+            (
+                "R",
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                KeyEventKind::Down,
+            ),
+            ("S", safe, KeyEventKind::Down),
+        ] {
+            assert!(
+                !h.app
+                    .take_mac_safe_mode_key(engine_window, &key(characters, modifiers, kind))
+            );
+        }
+        assert!(h.app.take_effects().is_empty());
+        let linux = SlotApp::build(EngineBackend::Linux, false);
+        let linux_window = linux.app.engine_window(&linux.window).expect("attached");
+        assert!(
+            !linux
+                .app
+                .take_mac_safe_mode_key(linux_window, &key("R", safe, KeyEventKind::Down))
+        );
+    }
+
+    #[test]
+    fn undo_keys_reach_a_linux_page_first_and_tab_history_only_when_it_has_nothing_to_undo() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        use ardia_engine::{KeyEvent, KeyEventKind, Modifiers};
+        let press = |characters: &str, modifiers: Modifiers| KeyEvent {
+            kind: KeyEventKind::Down,
+            key_code: 0x5A,
+            characters: String::new(),
+            characters_ignoring_modifiers: characters.to_owned(),
+            modifiers,
+            is_repeat: false,
+        };
+        let h = SlotApp::build(EngineBackend::Linux, false);
+        let engine_window = h.app.engine_window(&h.window).expect("attached");
+        let policy = crate::policy::AppPolicy::new(Arc::downgrade(&h.app), Vec::new());
+        h.app.take_effects();
+        for (event, id) in [
+            (press("z", Modifiers::CONTROL), "std:undo:"),
+            (
+                press("Z", Modifiers::CONTROL | Modifiers::SHIFT),
+                "std:redo:",
+            ),
+        ] {
+            assert!(
+                !ardia_engine::HostPolicy::pre_handle_key(&policy, engine_window, &event),
+                "{id}: the page gets the key first, so its own edits undo"
+            );
+            assert!(h.app.take_effects().is_empty());
+            assert!(
+                ardia_engine::HostPolicy::handle_key(&policy, engine_window, &event),
+                "{id}: a key the page had nothing to undo with comes back to Ardia"
+            );
+            let effects = h.app.take_effects();
+            let [
+                ShellEffect::RunPageShortcut {
+                    window, command, ..
+                },
+            ] = effects.as_slice()
+            else {
+                panic!("{id} runs as a page shortcut: {effects:?}");
+            };
+            assert_eq!((window, command.as_str()), (&h.window, id));
+        }
+    }
+
+    #[test]
     fn a_shortcut_a_linux_page_leaves_alone_runs_ardias_command_not_chromiums() {
         let _scope = crate::control_scope::ControlScope::isolated();
         use ardia_engine::{KeyEvent, KeyEventKind, Modifiers};
@@ -4337,6 +4783,72 @@ mod tests {
                 .app
                 .take_linux_unhandled_page_key(engine_window, &press(0x4A, "j", ctrl)),
             "only the Linux engine hands Ardia the keys a page left alone"
+        );
+    }
+
+    #[test]
+    fn chrome_extensions_opened_from_chrome_settings_joins_ardias_tabs_on_windows() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let _telemetry = crate::telemetry::test_client::start_isolated(true);
+        let h = SlotApp::build(EngineBackend::Windows, false);
+        h.slots(Vec::new());
+        let settings = h.calls_of("tab.create")[0]["key"]
+            .as_str()
+            .expect("the first tab has a key")
+            .to_owned();
+        let tabs_in_window = |h: &SlotApp| {
+            h.app
+                .store()
+                .snapshot()
+                .window(h.window.as_str())
+                .map_or(0, |w| w.tab_ids.len())
+        };
+        let before = tabs_in_window(&h);
+        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        h.engine_sends(
+            "tab.opened",
+            json!({
+                "adopt": "ardiacore:71", "url": "chrome://extensions/", "foreground": true,
+                "window": false, "profile": "", "opener": settings, "parent": "0", "fromClick": false
+            }),
+        );
+        h.wait_until(|h| tabs_in_window(h) == before + 1);
+        assert_eq!(
+            tabs_in_window(&h),
+            before + 1,
+            "chrome://extensions, opened from chrome://settings, is listed in the window"
+        );
+        assert!(
+            h.calls_of("tab.create")
+                .iter()
+                .any(|args| args["adopt"] == "ardiacore:71"),
+            "the Windows engine moves Chromium's tab into Ardia's tab instead of closing it"
+        );
+        assert!(h.calls_of("tab.discard").is_empty());
+        let state = h.app.store().snapshot();
+        let settings_tab = state
+            .tab(h.tab.as_str())
+            .expect("the chrome://settings tab");
+        let adopted = state
+            .active_tab(h.window.as_str())
+            .expect("the window shows a tab");
+        assert_ne!(adopted.id, h.tab, "the adopted tab comes to the front");
+        assert_eq!(
+            crate::webui_pages::webui_page(&adopted.url).as_deref(),
+            Some("extensions"),
+            "the front tab is chrome://extensions, not {}",
+            adopted.url
+        );
+        assert_eq!(adopted.window_id, h.window);
+        assert_eq!(
+            adopted.profile_id, settings_tab.profile_id,
+            "it stays in the space chrome://settings was open in"
+        );
+        assert_eq!(adopted.opener_id.as_ref(), Some(&h.tab));
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert!(
+            counts.get("linux_engine_tabs_adopted").is_none(),
+            "a Windows adoption never counts as a Linux one: {counts:?}"
         );
     }
 
@@ -5622,5 +6134,30 @@ mod tests {
         assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
         world.pump();
         assert_eq!(hard_reload_count(&world, opening), 1);
+    }
+
+    #[test]
+    fn engine_restore_url_blocks_destructive_chrome_commands_but_keeps_pages() {
+        for blocked in [
+            "ardia://restart",
+            "ARDIA://Restart/now",
+            "chrome://restart",
+            "about:restart",
+            "ardia://quit",
+            "ardia://crash",
+            "chrome://kill",
+            "chrome://inducebrowsercrashforrealz",
+        ] {
+            assert_eq!(engine_restore_url(blocked), "", "{blocked}");
+        }
+        assert_eq!(engine_restore_url("ardia://flags"), "chrome://flags");
+        assert_eq!(
+            engine_restore_url("chrome://extensions"),
+            "chrome://extensions"
+        );
+        assert_eq!(
+            engine_restore_url("https://example.com"),
+            "https://example.com"
+        );
     }
 }

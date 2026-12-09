@@ -162,6 +162,7 @@ int32_t ValidateWindowSurface(const ArdiaEngineWindowSurface* surface,
   }
   if (surface->kind == ARDIA_ENGINE_SURFACE_WAYLAND) {
     if (surface->size < sizeof(ArdiaEngineWindowSurface) ||
+        IsHiddenParent(surface->windowHandle) ||
         !surface->nativeSurface || !surface->nativeShellSurface ||
         surface->windowHandle !=
             static_cast<uint64_t>(
@@ -201,6 +202,17 @@ void AttachedWindows::Clear() {
 
 size_t AttachedWindows::Count() const {
   return handles_.size();
+}
+
+bool IsHiddenParent(uint64_t handle) {
+  return handle >= kFirstHiddenParent && handle < kHiddenParentEnd;
+}
+
+std::optional<uint64_t> HiddenParents::Mint() {
+  if (minted_ >= kHiddenParentEnd - kFirstHiddenParent) {
+    return std::nullopt;
+  }
+  return kFirstHiddenParent + minted_++;
 }
 
 std::optional<int> CheckedInt(double value) {

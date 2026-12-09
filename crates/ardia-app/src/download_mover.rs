@@ -860,7 +860,7 @@ impl DownloadMover {
                     staged_path,
                     stray_path: Some(final_path),
                 },
-                moved => moved,
+                moved @ MoveResult::Moved { .. } => moved,
             };
         }
         if landed.is_some_and(|l| l.st_nlink != 1) {

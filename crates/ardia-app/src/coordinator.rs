@@ -51,6 +51,7 @@ pub struct CoordinatorConfig {
     pub default_frame: Rect,
     pub data_dir: Option<std::path::PathBuf>,
     pub scratch: bool,
+    pub data_dir_from_env: bool,
     pub force_low_power: bool,
     pub favicon_dir: Option<PathBuf>,
     pub delays_new_tab_pages: bool,
@@ -60,6 +61,7 @@ pub struct CoordinatorConfig {
     pub release_notes_launch: Option<ardia_state::ntp_extras::InspectedReleaseNotes>,
     pub release_notes_page: Option<String>,
     pub app_version: Option<String>,
+    pub safe_mode: bool,
 }
 
 impl Default for CoordinatorConfig {
@@ -71,6 +73,7 @@ impl Default for CoordinatorConfig {
             default_frame: Rect::new(0.0, 0.0, 1360.0, 860.0),
             data_dir: None,
             scratch: false,
+            data_dir_from_env: false,
             force_low_power: false,
             favicon_dir: None,
             delays_new_tab_pages: false,
@@ -80,6 +83,7 @@ impl Default for CoordinatorConfig {
             release_notes_launch: None,
             release_notes_page: None,
             app_version: None,
+            safe_mode: false,
         }
     }
 }
@@ -143,6 +147,11 @@ pub enum ShellEffect {
         prompt: &'static str,
     },
     OpenPluginSettings(String),
+    #[cfg(target_os = "linux")]
+    UpdateNotice(
+        crate::linux_update_kind::UpdateNotice,
+        crate::counted::Carried,
+    ),
     ConfirmCloseWithDownloads {
         window: Option<WindowId>,
         request: u64,
@@ -238,6 +247,22 @@ pub struct TabSwitchTicket {
     pub released: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaveState {
+    Asking,
+    Prompting,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyncRefreshState {
+    #[default]
+    Idle,
+    Running {
+        queued: bool,
+    },
+}
+
 #[derive(Default)]
 pub struct Bridge {
     pub linux_page_holds: crate::linux_page_keys::PageHolds,
@@ -276,8 +301,10 @@ pub struct Bridge {
     pub(crate) page_slots: HashMap<WindowId, Vec<(TabId, Rect)>>,
     pub(crate) page_holes: HashMap<WindowId, Vec<(TabId, ardia_engine::PageHole)>>,
     pub(crate) mounted_viewports: HashMap<WindowId, Vec<TabId>>,
+    pub resize_acks: crate::resize_acks::ResizeAcks,
     pub(crate) chrome_recoverable: HashSet<WindowId>,
     pub(crate) page_presses: HashSet<WindowId>,
+    pub(crate) pages_to_refocus: HashMap<WindowId, Vec<TabId>>,
     #[cfg(windows)]
     pub(crate) page_inert_wanted: HashSet<WindowId>,
     pub(crate) placed_slots:
@@ -285,6 +312,7 @@ pub struct Bridge {
     pub(crate) page_slot_retries: HashMap<WindowId, std::time::Instant>,
     pub offscreen: crate::control_ops::offscreen::Offscreen,
     pub(crate) gpu_access: crate::gpu_access::GpuAccess,
+    pub(crate) windows_installer: Option<(u64, crate::windows_updates::Held)>,
     pub hidden: crate::hidden_windows::HiddenWindows,
     pub confirm_hold: Option<Vec<futures::channel::oneshot::Sender<bool>>>,
     pub control_wait_cap: Option<std::time::Duration>,
@@ -327,8 +355,7 @@ pub struct Bridge {
     pub devtools_open: HashSet<TabId>,
     pub closing_windows: HashMap<EngineWindowId, crate::counted::Token>,
     pub closing_tabs: HashSet<EngineTabId>,
-    pub leave_confirmed: HashSet<EngineTabId>,
-    pub asking_to_leave: HashSet<EngineTabId>,
+    pub leave_states: HashMap<EngineTabId, LeaveState>,
     pub closing_rows: HashSet<TabId>,
     pub strays: HashMap<WindowId, EngineTabId>,
     pub gpui: HashMap<WindowId, AnyWindowHandle>,
@@ -337,14 +364,13 @@ pub struct Bridge {
     pub extension_lists: HashMap<ProfileId, Vec<(ExtensionItem, bool)>>,
     pub extension_lists_revision: u64,
     pub password_app_asks: crate::password_app_pairing::Asks,
+    pub password_app_told: Option<crate::password_app_pairing::ToldState>,
     pub(crate) extension_loads: HashMap<ProfileId, crate::extensions::ExtensionLoad>,
     pub extension_watched: HashSet<ProfileId>,
     pub(crate) extension_install_notices: crate::extensions::ExtensionInstallNotices,
     pub(crate) crx_installs: Arc<AtomicUsize>,
     pub action_states: HashMap<TabId, ardia_engine::ExtensionActionStates>,
-    pub action_refresh_at: Option<std::time::Instant>,
-    pub action_refresh_pending: bool,
-    pub action_refresh_gen: u64,
+    pub(crate) action_refresh: crate::extensions::ActionRefresh,
     pub toolbar_snapshots: HashMap<WindowId, (Option<TabId>, ExtensionList)>,
     pub snapshots_pending: HashSet<WindowId>,
     pub popups: HashMap<WindowId, crate::extensions::PopupEntry>,
@@ -368,8 +394,7 @@ pub struct Bridge {
     pub import_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub import_browsers: Option<Vec<ardia_ui::host_data::ImportBrowser>>,
     pub sync_status: SyncStatus,
-    pub sync_refreshing: bool,
-    pub sync_refresh_queued: bool,
+    pub sync_refresh: SyncRefreshState,
     pub sync_folder_probe: crate::sync_status::FolderProbe,
     pub cast_screens: HashSet<i32>,
     pub imported_folders: Option<crate::bookmark_merge::ImportedFolders>,
@@ -420,7 +445,17 @@ struct ControlSocketSlot {
     epoch: u64,
     retry_scheduled: bool,
     retries: u32,
+    retry_token: u64,
     retry_delay: std::time::Duration,
+}
+
+#[cfg(any(unix, windows))]
+impl ControlSocketSlot {
+    fn cancel_retry(&mut self) {
+        self.retry_scheduled = false;
+        self.retries = 0;
+        self.retry_token += 1;
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -434,6 +469,7 @@ impl Default for ControlSocketSlot {
             epoch: 0,
             retry_scheduled: false,
             retries: 0,
+            retry_token: 0,
             retry_delay: CONTROL_SOCKET_RETRY,
         }
     }
@@ -491,12 +527,14 @@ pub struct AppCoordinator {
     store_subscription: Mutex<Option<ardia_state::Subscription>>,
     pub(crate) signal: HostSignal,
     pub(crate) icon_disk: Option<crate::favicons::DiskCache>,
-    pub(crate) plugins: Mutex<Option<Arc<crate::plugins::PluginService>>>,
     pub(crate) plugins_v3: Mutex<Option<Arc<crate::plugins::v3::Manager>>>,
+    theme_bell: Arc<crate::plugins::v3::ThemeBell>,
     pub(crate) plugin_ui: Arc<crate::plugins::v3::ui::ChannelSink>,
     pub(crate) user_scripts: Mutex<Option<Arc<crate::user_scripts::UserScripts>>>,
     #[cfg(any(unix, windows))]
     control_socket: Mutex<ControlSocketSlot>,
+    #[cfg(any(unix, windows))]
+    control_socket_start: Mutex<()>,
     pub(crate) file_arms: Arc<crate::file_arms::FileArms>,
     pub(crate) retiring_owner: u64,
 }
@@ -620,12 +658,14 @@ impl AppCoordinator {
             settings_window: Mutex::new(None),
             store_subscription: Mutex::new(None),
             signal: HostSignal::new(),
-            plugins: Mutex::new(None),
             plugins_v3: Mutex::new(None),
+            theme_bell: Arc::default(),
             plugin_ui: Arc::default(),
             user_scripts: Mutex::new(None),
             #[cfg(any(unix, windows))]
             control_socket: Mutex::new(ControlSocketSlot::default()),
+            #[cfg(any(unix, windows))]
+            control_socket_start: Mutex::new(()),
             file_arms: Arc::default(),
         });
         coordinator.bridge.lock().launch_cards = launch_cards(&coordinator.store.snapshot());
@@ -767,14 +807,7 @@ impl AppCoordinator {
         if let Some(scripts) = scripts {
             scripts.stop();
         }
-        let plugins = self.plugins.lock().take();
-        if let Some(plugins) = plugins {
-            plugins.stop_all();
-        }
-        let programmable = self.plugins_v3.lock().take();
-        if let Some(programmable) = programmable {
-            programmable.shutdown();
-        }
+        self.retire_plugins_v3();
         self.plugin_ui.disconnect();
         self.stop_control_socket();
     }
@@ -813,11 +846,13 @@ impl AppCoordinator {
             slot.path = path;
             slot.scope = crate::control_scope::ControlScope::current();
             slot.epoch += 1;
-            slot.retry_scheduled = false;
-            slot.retries = 0;
+            slot.cancel_retry();
             slot.server.take()
         };
-        drop(old);
+        {
+            let _restarts_wait = self.control_socket_start.lock();
+            drop(old);
+        }
         crate::control_signals::register_wake(self);
         let _ = self.ensure_control_socket();
     }
@@ -836,6 +871,16 @@ impl AppCoordinator {
             .map(crate::ipc::socket::ControlServer::scope)
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn control_socket_fd_copies(&self) -> Vec<std::os::fd::OwnedFd> {
+        self.control_socket
+            .lock()
+            .server
+            .as_ref()
+            .map(crate::ipc::socket::ControlServer::fd_copies)
+            .unwrap_or_default()
+    }
+
     #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn control_socket_epoch(&self) -> u64 {
         self.control_socket.lock().epoch
@@ -852,9 +897,14 @@ impl AppCoordinator {
         (slot.retry_scheduled, slot.retries)
     }
 
+    #[cfg(all(test, any(unix, windows)))]
+    pub(crate) fn control_socket_retry_token(&self) -> u64 {
+        self.control_socket.lock().retry_token
+    }
+
     #[cfg(any(unix, windows))]
     fn schedule_control_socket_retry(self: &Arc<Self>, epoch: u64) {
-        let (delay, scope) = {
+        let (delay, scope, token) = {
             let mut slot = self.control_socket.lock();
             if slot.epoch != epoch
                 || slot.retry_scheduled
@@ -866,28 +916,26 @@ impl AppCoordinator {
             }
             slot.retry_scheduled = true;
             slot.retries += 1;
-            (slot.retry_delay, slot.scope)
+            (slot.retry_delay, slot.scope, slot.retry_token)
         };
         let weak = self.weak();
         let started = crate::counted::schedule_under("control socket retry", delay, move || {
             let Some(coordinator) = weak.upgrade() else {
                 return;
             };
-            {
-                let mut slot = coordinator.control_socket.lock();
-                if slot.epoch != epoch {
-                    return;
-                }
-                slot.retry_scheduled = false;
-            }
             scope.run(|| {
-                let _ = coordinator.ensure_control_socket_for(epoch);
+                let _ = coordinator.run_control_socket_retry(epoch, token);
             });
         });
         if !started {
             log::warn!("the control socket retry couldn't be scheduled");
             self.control_socket.lock().retry_scheduled = false;
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn run_control_socket_retry(self: &Arc<Self>, epoch: u64, token: u64) -> bool {
+        self.start_control_socket(epoch, Some(token))
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -913,12 +961,24 @@ impl AppCoordinator {
 
     #[cfg(any(unix, windows))]
     pub(crate) fn ensure_control_socket_for(self: &Arc<Self>, epoch: u64) -> bool {
-        if self.is_shutting_down() {
-            return false;
-        }
+        self.start_control_socket(epoch, None)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn start_control_socket(self: &Arc<Self>, epoch: u64, retry: Option<u64>) -> bool {
+        let one_start_at_a_time = self.control_socket_start.lock();
         let (path, data_dir, stale) = {
             let mut slot = self.control_socket.lock();
             if slot.epoch != epoch {
+                return false;
+            }
+            if let Some(token) = retry {
+                if slot.retry_token != token {
+                    return false;
+                }
+                slot.retry_scheduled = false;
+            }
+            if self.is_shutting_down() {
                 return false;
             }
             if slot
@@ -942,20 +1002,22 @@ impl AppCoordinator {
         }
         match crate::ipc::socket::ControlServer::start(path.clone(), self) {
             Ok(server) => {
-                let installed = {
+                let superseded = {
                     let mut slot = self.control_socket.lock();
                     if self.is_shutting_down()
                         || slot.epoch != epoch
                         || slot.path.as_ref() != Some(&path)
                     {
-                        false
+                        Some(server)
                     } else {
                         slot.server = Some(server);
-                        slot.retry_scheduled = false;
-                        slot.retries = 0;
-                        true
+                        slot.cancel_retry();
+                        None
                     }
                 };
+                let installed = superseded.is_none();
+                drop(superseded);
+                drop(one_start_at_a_time);
                 if installed {
                     if let Some(dir) = data_dir {
                         crate::instance::deliver_queued(&dir, None, self);
@@ -966,6 +1028,7 @@ impl AppCoordinator {
                 }
             }
             Err(problem) => {
+                drop(one_start_at_a_time);
                 log::warn!("the control socket isn't available: {problem}");
                 if problem.kind() == std::io::ErrorKind::AddrInUse {
                     self.schedule_control_socket_retry(epoch);
@@ -1000,8 +1063,7 @@ impl AppCoordinator {
             let mut slot = self.control_socket.lock();
             slot.path = None;
             slot.epoch += 1;
-            slot.retry_scheduled = false;
-            slot.retries = 0;
+            slot.cancel_retry();
             slot.server.take()
         };
         drop(server);
@@ -1043,16 +1105,23 @@ impl AppCoordinator {
 
     pub fn start_plugins(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
         let started = std::time::Instant::now();
-        let service = crate::plugins::start(self, data_dir, scratch);
+        crate::plugins::after_update::take_quit_stops(
+            data_dir,
+            &crate::counted::token()
+                .map(|c| c.epoch().to_owned())
+                .unwrap_or_default(),
+        );
+        let home = crate::plugins::folders::home_dir();
+        let config_dir =
+            crate::plugins::folders::config_dir_for(data_dir, scratch, home.as_deref());
+        crate::control_events::record_launch(&self.store().snapshot());
+        self.start_plugins_v3(data_dir, scratch);
+        crate::config_problems::start(self);
+        crate::config_theme::start(self, config_dir);
         ardia_telemetry::counts::add(
             PLUGIN_START_MS,
             started.elapsed().as_millis().min(u128::from(u32::MAX)) as u64,
         );
-        let config_dir = service.folders().config_dir.clone();
-        *self.plugins.lock() = Some(service);
-        self.start_plugins_v3(data_dir, scratch);
-        crate::config_problems::start(self);
-        crate::config_theme::start(self, config_dir);
     }
 
     fn start_plugins_v3(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
@@ -1061,49 +1130,28 @@ impl AppCoordinator {
         if let Some(previous) = previous {
             previous.shutdown();
         }
-        crate::plugins::v3::start_in_background(&manager);
+        let safe_mode = crate::plugins::v3::launch_safe_mode(self, &manager, data_dir);
+        crate::plugins::v3::start_in_background(&manager, safe_mode);
     }
 
     pub fn plugins_v3(&self) -> Option<Arc<crate::plugins::v3::Manager>> {
         self.plugins_v3.lock().clone()
     }
 
-    pub fn start_plugins_async(self: &Arc<Self>, data_dir: &std::path::Path, scratch: bool) {
-        let started = std::time::Instant::now();
-        let service = crate::plugins::create(self, data_dir, scratch);
-        service.begin_async_start();
-        let config_dir = service.folders().config_dir.clone();
-        *self.plugins.lock() = Some(service.clone());
-        self.start_plugins_v3(data_dir, scratch);
-        crate::config_problems::start(self);
-        crate::config_theme::start(self, config_dir);
-        let bg_service = service.clone();
-        let bg_dir = data_dir.to_path_buf();
-        if crate::counted::thread_under("plugins-start", crate::counted::token(), move || {
-            crate::plugins::finish_start(&bg_service, &bg_dir);
-            ardia_telemetry::counts::add(
-                PLUGIN_START_MS,
-                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u64,
-            );
-        })
-        .is_err()
-        {
-            log::warn!("couldn't start plugins in the background; starting synchronously");
-            crate::plugins::finish_start(&service, data_dir);
-            ardia_telemetry::counts::add(
-                PLUGIN_START_MS,
-                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u64,
-            );
+    pub(crate) fn retire_plugins_v3(&self) {
+        let programmable = self.plugins_v3.lock().take();
+        if let Some(programmable) = programmable {
+            programmable.shutdown();
         }
+        self.theme_stale();
     }
 
-    pub fn plugin_service(&self) -> Option<Arc<crate::plugins::PluginService>> {
-        self.plugins.lock().clone()
+    pub(crate) fn theme_bell(&self) -> &Arc<crate::plugins::v3::ThemeBell> {
+        &self.theme_bell
     }
 
-    pub(crate) fn plugins_discovering(&self) -> bool {
-        self.plugin_service()
-            .is_some_and(|service| service.is_discovering())
+    pub(crate) fn theme_stale(&self) {
+        self.theme_bell.ring();
     }
 
     pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
@@ -1403,6 +1451,7 @@ impl AppCoordinator {
         crate::mouse_shortcuts::install(self.weak());
         crate::mouse_gestures::install(self.weak());
         crate::scroll_phase::install();
+        crate::layout_write_counts::install();
         crate::scroll_zoom::install(self.weak());
         crate::page_window_drag::install(self.weak());
         crate::peek_links::watch_mouse();
@@ -1466,12 +1515,11 @@ impl AppCoordinator {
         for _ in 0..MAX_PUMP_ROUNDS {
             let events = self.feed.take_counted();
             let jobs: Vec<Job> = self.jobs.lock().drain(..).collect();
-            let urls: Vec<crate::counted::Counted<(String, Batch)>> =
-                if self.is_started() && !self.plugins_discovering() {
-                    std::mem::take(&mut *self.pending_urls.lock())
-                } else {
-                    Vec::new()
-                };
+            let urls: Vec<crate::counted::Counted<(String, Batch)>> = if self.is_started() {
+                std::mem::take(&mut *self.pending_urls.lock())
+            } else {
+                Vec::new()
+            };
             let dirty = self.dirty.swap(false, Ordering::AcqRel);
             if events.is_empty() && jobs.is_empty() && urls.is_empty() && !dirty {
                 break;
@@ -1527,9 +1575,13 @@ impl AppCoordinator {
         let name = action_name(&action);
         let closing = self.pages_closed_by(&action);
         let intent = match &action {
-            Action::DeleteProfile { .. } | Action::ShareProfileData { .. } => {
-                Intent::of(&action, self)
-            }
+            Action::DeleteProfile { .. }
+            | Action::ShareProfileData { .. }
+            | Action::SwitchProfile { .. }
+            | Action::OpenWindow { .. }
+            | Action::ReopenClosed { .. }
+            | Action::RestoreClosed { .. }
+            | Action::OpenLastWindowOrNew => Intent::of(&action, self),
             _ => Intent::None,
         };
         match self.store.dispatch(action) {
@@ -1688,6 +1740,13 @@ impl AppCoordinator {
     fn follow_through(&self, intent: Intent, outcome: &Outcome) {
         match intent {
             Intent::None => {}
+            Intent::ShowsProfile => self.password_app_profile_shown(),
+            Intent::MayRevealProfile(before) => {
+                let after = self.store.read(crate::password_app_pairing::shown_profiles);
+                if after.iter().any(|profile| !before.contains(profile)) {
+                    self.password_app_profile_shown();
+                }
+            }
             Intent::Navigate(tab) => self.load_navigation(&tab),
             Intent::NavigateIfMoved => {
                 if let Some(tab) = &outcome.tab {
@@ -1969,19 +2028,32 @@ impl AppCoordinator {
                         .by_left(tab)
                         .map(|engine_tab| (tab.clone(), *engine_tab))
                 })
-                .filter(|(_, engine_tab)| !bridge.leave_confirmed.contains(engine_tab))
+                .filter(|(_, engine_tab)| {
+                    bridge.leave_states.get(engine_tab) != Some(&LeaveState::Confirmed)
+                })
                 .collect()
         };
-        let still_asking = {
+        let (prompting, still_asking) = {
             let bridge = self.bridge.lock();
-            live.iter()
-                .find(|(_, engine_tab)| bridge.asking_to_leave.contains(engine_tab))
-                .map(|(tab, _)| tab.clone())
+            let state_of = |engine_tab: &EngineTabId| bridge.leave_states.get(engine_tab).copied();
+            (
+                live.iter()
+                    .find(|(_, engine_tab)| state_of(engine_tab) == Some(LeaveState::Prompting))
+                    .map(|(tab, _)| tab.clone()),
+                live.iter().any(|(_, engine_tab)| {
+                    matches!(
+                        state_of(engine_tab),
+                        Some(LeaveState::Asking | LeaveState::Prompting)
+                    )
+                }),
+            )
         };
-        if let Some(tab) = still_asking {
+        if let Some(tab) = prompting {
             log::info!("{tab} is still asking before it closes, so it comes forward");
             self.dispatch_quietly(Action::ActivateTab { tab });
             self.mark_dirty();
+        }
+        if still_asking {
             return true;
         }
         let asking: Vec<(TabId, EngineTabId)> = live
@@ -2005,9 +2077,11 @@ impl AppCoordinator {
         };
         {
             let mut bridge = self.bridge.lock();
-            bridge
-                .asking_to_leave
-                .extend(asking.iter().map(|(_, engine_tab)| *engine_tab));
+            bridge.leave_states.extend(
+                asking
+                    .iter()
+                    .map(|(_, engine_tab)| (*engine_tab, LeaveState::Asking)),
+            );
             bridge.closing_rows.extend(all.iter().cloned());
         }
         let me = self.weak();
@@ -2017,21 +2091,17 @@ impl AppCoordinator {
             action,
             Action::SwitchProfile { .. } | Action::ShareProfileData { .. }
         );
+        let asked_tabs: HashSet<TabId> = asking.iter().map(|(tab, _)| tab.clone()).collect();
         self.spawn(ardia_telemetry::counts::counting_in(consent, async move {
             let mut staying = Vec::new();
             let mut leaving = Vec::new();
             let mut asking = asking.into_iter();
-            for (tab, engine_tab) in asking.by_ref() {
-                let Some(coordinator) = me.upgrade() else {
+            while let Some((tab, engine_tab)) = asking.next() {
+                if me.upgrade().is_none() {
                     return;
-                };
-                coordinator.dispatch_quietly(Action::ActivateTab { tab: tab.clone() });
-                if coordinator.is_started() {
-                    coordinator.reconcile();
                 }
                 log::info!("{tab} asks before it closes");
                 let reply = engine.ask_before_leaving(engine_tab);
-                drop(coordinator);
                 let answer = reply.await;
                 log::info!("{tab} answered {answer:?}");
                 let leave = answer.unwrap_or(true);
@@ -2040,17 +2110,22 @@ impl AppCoordinator {
                 };
                 {
                     let mut bridge = coordinator.bridge.lock();
-                    bridge.asking_to_leave.remove(&engine_tab);
                     if leave {
-                        bridge.leave_confirmed.insert(engine_tab);
+                        bridge
+                            .leave_states
+                            .insert(engine_tab, LeaveState::Confirmed);
                     } else {
+                        bridge.leave_states.remove(&engine_tab);
                         bridge.closing_rows.remove(&tab);
                     }
                 }
                 if leave {
-                    leaving.push((tab, engine_tab));
+                    leaving.push((tab.clone(), engine_tab));
                     if !all_or_nothing {
                         coordinator.retire_left(&mut leaving, &engine);
+                        if !asking.as_slice().is_empty() {
+                            coordinator.restore_after_retiring(&tab, &fronts);
+                        }
                     }
                 } else {
                     staying.push(tab);
@@ -2063,7 +2138,7 @@ impl AppCoordinator {
                 return;
             };
             if all_or_nothing {
-                coordinator.bring_forward(&fronts);
+                coordinator.restore_fronts(&fronts, &asked_tabs);
             }
             let goes_ahead = staying.is_empty()
                 && (!all_or_nothing || coordinator.still_closes_the_same_pages(&action, &all));
@@ -2072,22 +2147,64 @@ impl AppCoordinator {
             } else {
                 let mut bridge = coordinator.bridge.lock();
                 for (_, engine_tab) in asking.chain(leaving.drain(..)) {
-                    bridge.asking_to_leave.remove(&engine_tab);
-                    bridge.leave_confirmed.remove(&engine_tab);
+                    bridge.leave_states.remove(&engine_tab);
                 }
             }
-            coordinator.finish_closing(action, all, &staying, fronts);
+            coordinator.finish_closing(action, all, &staying, fronts, &asked_tabs);
         }));
         true
     }
 
-    fn bring_forward(&self, fronts: &[TabId]) {
+    fn restore_fronts(&self, fronts: &[TabId], asked: &HashSet<TabId>) {
         let state = self.store.snapshot();
-        for front in fronts
-            .iter()
-            .filter(|front| state.tab(front.as_str()).is_some())
+        for front in fronts {
+            let Some(listed) = state.tab(front.as_str()) else {
+                continue;
+            };
+            let pulled_by_prompt = state
+                .active_tab(listed.window_id.as_str())
+                .is_some_and(|shown| asked.contains(&shown.id));
+            if pulled_by_prompt {
+                self.dispatch_quietly(Action::ActivateTab { tab: front.clone() });
+            }
+        }
+    }
+
+    fn restore_after_retiring(&self, retired: &TabId, fronts: &[TabId]) {
+        let state = self.store.snapshot();
+        let Some(listed) = state.tab(retired.as_str()) else {
+            return;
+        };
+        if state
+            .active_tab(listed.window_id.as_str())
+            .is_none_or(|shown| shown.id != *retired)
         {
-            self.dispatch_quietly(Action::ActivateTab { tab: front.clone() });
+            return;
+        }
+        let window_id = listed.window_id.as_str();
+        let gone = {
+            let mut gone = self.bridge.lock().closing_rows.clone();
+            gone.insert(retired.clone());
+            gone
+        };
+        let replacement = fronts
+            .iter()
+            .find(|front| {
+                !gone.contains(*front)
+                    && state
+                        .tab(front.as_str())
+                        .is_some_and(|tab| tab.window_id.as_str() == window_id && !tab.live.peek)
+            })
+            .cloned()
+            .or_else(|| {
+                state.close_successor(&listed.window_id, &listed.profile_id, retired, &gone)
+            });
+        if let Some(tab) = replacement {
+            self.dispatch_quietly(Action::ActivateTab { tab });
+            self.mark_dirty();
+            if self.is_started() {
+                self.reconcile();
+            }
         }
     }
 
@@ -2132,6 +2249,7 @@ impl AppCoordinator {
         all: Vec<TabId>,
         staying: &[TabId],
         fronts: Vec<TabId>,
+        asked: &HashSet<TabId>,
     ) {
         let state = self.store.snapshot();
         let expected: Vec<TabId> = all
@@ -2141,7 +2259,7 @@ impl AppCoordinator {
             .collect();
         if !expected.is_empty() {
             if staying.is_empty() {
-                self.bring_forward(&fronts);
+                self.restore_fronts(&fronts, asked);
             }
             let last_closes_window = matches!(
                 action,
@@ -2467,10 +2585,6 @@ impl AppCoordinator {
         self.bridge.lock().engine_new_tabs.remove(tab);
         if let Some(page) = ardia_ui::InternalPage::of(url) {
             self.show_internal_page(tab, &page);
-            return;
-        }
-        if let Some(title) = self.plugin_page_title(url) {
-            self.show_plugin_page(tab, url, title);
             return;
         }
         if self.leaves_internal_page_in_place(tab, url) {
@@ -3021,6 +3135,7 @@ impl AppCoordinator {
     }
 
     pub fn request_quit(&self) {
+        self.disarm_held_update("another quit was asked for");
         if let Some(attempt) = self.claim_quit_attempt(false) {
             self.continue_quit(attempt);
         }
@@ -3059,6 +3174,9 @@ impl AppCoordinator {
         if from_system {
             self.system_quit.lock().bind_app(id);
         }
+        if fresh {
+            self.drop_held_update_if(|held_for, _| held_for != id, "a new quit began");
+        }
         fresh.then_some(id)
     }
 
@@ -3087,8 +3205,126 @@ impl AppCoordinator {
         };
         if let Some(ended) = ended {
             self.effect(ShellEffect::DismissQuitQuestion { attempt: ended.id });
+            self.drop_update_held_for(ended.id);
         }
         ended
+    }
+
+    fn drop_update_held_for(&self, attempt: u64) {
+        self.drop_held_update_if(
+            |held_for, _| held_for == attempt,
+            "the quit ended without quitting",
+        );
+    }
+
+    fn drop_held_update_if(
+        &self,
+        drops: impl FnOnce(u64, &crate::windows_updates::Held) -> bool,
+        why: &str,
+    ) -> bool {
+        let dropped = self
+            .bridge
+            .lock()
+            .windows_installer
+            .take_if(|(held_for, held)| drops(*held_for, held));
+        if dropped.is_none() {
+            return false;
+        }
+        log::info!("[updater] {why}, so the held update won't install");
+        crate::updater::held_update_dropped();
+        true
+    }
+
+    pub(crate) fn disarm_held_update(&self, why: &str) -> bool {
+        self.drop_held_update_if(|_, _| true, why)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn drop_held_update_off_channel(&self, channel: ardia_ui::host::UpdateChannel) {
+        self.drop_held_update_if(
+            |_, held| held.channel() != channel,
+            "the update channel changed",
+        );
+    }
+
+    pub(crate) fn take_update_for_committed_quit(
+        &self,
+        channel: ardia_ui::host::UpdateChannel,
+    ) -> Option<crate::windows_updates::Held> {
+        let committed = self
+            .quit_attempt
+            .lock()
+            .as_ref()
+            .filter(|attempt| attempt.handed_to_engine)
+            .map(|attempt| attempt.id);
+        let (held_for, held) = self.bridge.lock().windows_installer.take()?;
+        if committed != Some(held_for) {
+            log::info!(
+                "[updater] Ardia is stopping without the quit the update asked for, so it won't install"
+            );
+            return None;
+        }
+        if held.channel() != channel {
+            log::info!("[updater] the held update is from another channel, so it won't install");
+            return None;
+        }
+        Some(held)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn show_update_notice(&self, message: String) -> bool {
+        let state = self.store().snapshot();
+        let Some(window) = crate::approval_notices::notice_window(&state) else {
+            return false;
+        };
+        let now = ardia_state::store::now_ms();
+        self.dispatch_quietly(ardia_state::Action::PushToast {
+            window,
+            toast: ardia_state::windows::Toast {
+                id: ardia_ui::popovers::toast::next_toast_id(),
+                kind: ardia_state::windows::ToastKind::Error,
+                message,
+                action: None,
+                icon: None,
+                created_at: now,
+                expires_at: Some(now + ardia_ui::popovers::toast::TOAST_MS),
+            },
+        });
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_quit_for_test(&self) -> u64 {
+        let attempt = self.claim_quit_attempt(false).unwrap_or_default();
+        self.mark_quit_handed(attempt);
+        attempt
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn hold_update_for_quit(
+        &self,
+        held: crate::windows_updates::Held,
+        active_channel: ardia_ui::host::UpdateChannel,
+    ) -> bool {
+        if held.channel() != active_channel {
+            log::info!(
+                "[updater] the channel changed while build {} was checked, so it won't install",
+                held.ready().offer.build
+            );
+            crate::updater::held_update_dropped();
+            return false;
+        }
+        let Some(attempt) = self.claim_quit_attempt(false) else {
+            log::info!(
+                "[updater] another quit is already under way, so build {} stays ready for Update",
+                held.ready().offer.build
+            );
+            crate::updater::held_update_dropped();
+            return false;
+        };
+        self.bridge.lock().windows_installer = Some((attempt, held));
+        self.continue_quit(attempt);
+        true
     }
 
     pub(crate) fn quit_attempt_is_live(&self, id: u64) -> bool {
@@ -3745,6 +3981,8 @@ enum Intent {
         previous_folder: String,
         previous_engine: Option<EngineProfileId>,
     },
+    ShowsProfile,
+    MayRevealProfile(Vec<ProfileId>),
 }
 
 impl Intent {
@@ -3753,6 +3991,14 @@ impl Intent {
             Action::Navigate { tab, .. } => Intent::Navigate(tab.clone()),
             Action::SetPinnedUrl { url: Some(_), .. } => Intent::NavigateIfMoved,
             Action::DuplicateTab { tab, .. } => Intent::Duplicate(tab.clone()),
+            Action::SwitchProfile { .. } | Action::OpenWindow { .. } => Intent::ShowsProfile,
+            Action::ReopenClosed { .. }
+            | Action::RestoreClosed { .. }
+            | Action::OpenLastWindowOrNew => Intent::MayRevealProfile(
+                coordinator
+                    .store
+                    .read(crate::password_app_pairing::shown_profiles),
+            ),
             Action::DeleteProfile { profile } => {
                 let state = coordinator.store.snapshot();
                 let folder = crate::reconcile::canonical_profile_folder(&state, profile);
@@ -3845,6 +4091,12 @@ impl ClosingPages {
     }
 }
 
+fn plugin_route(
+    v3: Option<&Arc<crate::plugins::v3::Manager>>,
+) -> crate::plugins::v3::settings_route::Route<'_> {
+    crate::plugins::v3::settings_route::Route { v3 }
+}
+
 fn same_tabs(left: &[TabId], right: &[TabId]) -> bool {
     let left: HashSet<&TabId> = left.iter().collect();
     let right: HashSet<&TabId> = right.iter().collect();
@@ -3879,26 +4131,6 @@ pub fn action_name(action: &Action) -> String {
     let shown = format!("{action:?}");
     let end = shown.find([' ', '{', '(']).unwrap_or(shown.len());
     shown[..end].to_owned()
-}
-
-fn password_action(action: &str) -> Option<PasswordPromptAction> {
-    Some(match action {
-        "save" => PasswordPromptAction::Save,
-        "update" => PasswordPromptAction::Update,
-        "never" => PasswordPromptAction::Never,
-        "nope" | "notNow" => PasswordPromptAction::Nope,
-        "dismiss" => PasswordPromptAction::Dismiss,
-        _ => return None,
-    })
-}
-
-fn autofill_action(action: &str) -> Option<AutofillPromptAction> {
-    Some(match action {
-        "accept" => AutofillPromptAction::Accept,
-        "decline" => AutofillPromptAction::Decline,
-        "dismiss" => AutofillPromptAction::Dismiss,
-        _ => return None,
-    })
 }
 
 fn press_clock_seconds() -> f64 {
@@ -4049,20 +4281,16 @@ impl AppCoordinator {
         &self,
         tab: TabId,
         generation: Option<u64>,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
-        if self.webkit_resolve_password(&tab, &action, username.as_deref(), password.as_deref()) {
+        if self.webkit_resolve_password(&tab, action, username.as_deref(), password.as_deref()) {
             if self.bridge.lock().prompts.clear_password(&tab) {
                 self.publish_prompts(&tab);
             }
             return;
         }
-        let Some(action) = password_action(&action) else {
-            log::warn!("{action} isn't a password prompt answer");
-            return;
-        };
         let Some(shown) = self.bridge.lock().prompts.shown_password(&tab) else {
             log::info!("{tab} shows no password prompt to answer");
             return;
@@ -4344,10 +4572,7 @@ impl UiHost for AppCoordinator {
 
     fn stop_loading(&self, tab: TabId) {
         self.bridge.lock().hard_reload_on_bind.remove(&tab);
-        if self.internal_page_of(&tab).is_some()
-            || self.shows_plugin_page(&tab)
-            || self.webkit_stop(&tab)
-        {
+        if self.internal_page_of(&tab).is_some() || self.webkit_stop(&tab) {
             return;
         }
         self.with_engine_tab(&tab, "stop", |engine, id| engine.stop(id));
@@ -4460,12 +4685,6 @@ impl UiHost for AppCoordinator {
         });
     }
 
-    fn show_cast(&self, tab: TabId) {
-        self.with_engine_tab(&tab, "cast", |engine, id| {
-            engine.show_cast_dialog(id).map(|_| ())
-        });
-    }
-
     fn copy_screenshot(&self, tab: TabId) {
         if let Err(why) = self.capture_visible_page_in(&tab) {
             log::warn!("copy screenshot refused: {why}");
@@ -4484,30 +4703,33 @@ impl UiHost for AppCoordinator {
         self.share_url(&tab, &url);
     }
 
-    fn open_page_in(&self, tab_id: TabId, engine: ardia_state::model::PageEngine) {
-        self.open_page_in_engine(&tab_id, engine, Some(Some(engine)), true);
-    }
-
-    fn toggle_page_engine(&self, tab_id: TabId) {
-        self.toggle_engine_of(&tab_id);
+    fn page_engine_command(&self, command: ardia_ui::host::PageEngineCommand) {
+        use ardia_ui::host::PageEngineCommand;
+        match command {
+            PageEngineCommand::OpenIn { tab, engine } => {
+                self.open_page_in_engine(&tab, engine, Some(Some(engine)), true);
+            }
+            PageEngineCommand::Toggle(tab) => self.toggle_engine_of(&tab),
+            PageEngineCommand::Reset(tab) => {
+                let state = self.store.snapshot();
+                let url = state
+                    .tab(tab.as_str())
+                    .map(|tab| ardia_state::engines::current_url(tab).to_owned())
+                    .unwrap_or_default();
+                let engine = ardia_state::engines::recommended_engine_for(&state.settings, &url);
+                self.open_page_in_engine(&tab, engine, Some(None), true);
+            }
+            PageEngineCommand::SetMode(mode) => self.change_engine_mode(mode),
+        }
     }
 
     fn retiring_page(&self, tab_id: TabId) -> Option<ardia_ui::host::RetiringPage> {
         self.retiring_page_of(&tab_id)
     }
 
-    fn reset_page_engine(&self, tab_id: TabId) {
-        let state = self.store.snapshot();
-        let url = state
-            .tab(tab_id.as_str())
-            .map(|tab| ardia_state::engines::current_url(tab).to_owned())
-            .unwrap_or_default();
-        let engine = ardia_state::engines::recommended_engine_for(&state.settings, &url);
-        self.open_page_in_engine(&tab_id, engine, Some(None), true);
-    }
-
-    fn set_engine_mode(&self, mode: ardia_state::settings::EngineMode) {
-        self.change_engine_mode(mode);
+    fn resize_ack_latency(&self, tab_id: &TabId) -> Option<std::time::Duration> {
+        let bridge = self.bridge.lock();
+        bridge.resize_acks.latest(*bridge.tabs.by_left(tab_id)?)
     }
 
     fn engine_mode_switching(&self) -> bool {
@@ -4516,6 +4738,14 @@ impl UiHost for AppCoordinator {
 
     fn offers_engine_choice(&self) -> bool {
         self.offers_webkit()
+    }
+
+    fn offers_calendar(&self) -> bool {
+        crate::calendar::has_system_source()
+    }
+
+    fn offers_global_shortcut(&self) -> bool {
+        crate::global_hotkey::WORKS_FROM_OTHER_APPS
     }
 
     fn webkit_passkey_access(&self) -> ardia_ui::settings::engines::PasskeyAccess {
@@ -4537,10 +4767,6 @@ impl UiHost for AppCoordinator {
     fn tracks_page_slots(&self) -> bool {
         self.engine()
             .is_some_and(|engine| engine.app_owns_windows())
-    }
-
-    fn pages_cover_overlays(&self) -> bool {
-        crate::boot::linux_pages_are_wayland_subsurfaces() && self.tracks_page_slots()
     }
 
     fn page_slots(
@@ -4714,7 +4940,7 @@ impl UiHost for AppCoordinator {
     fn resolve_password_prompt(
         &self,
         tab: TabId,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
@@ -4725,21 +4951,17 @@ impl UiHost for AppCoordinator {
         &self,
         tab: TabId,
         generation: u64,
-        action: String,
+        action: PasswordPromptAction,
         username: Option<String>,
         password: Option<String>,
     ) {
         self.answer_password_prompt(tab, Some(generation), action, username, password);
     }
 
-    fn resolve_autofill_prompt(&self, tab: TabId, prompt_id: i64, action: String) {
-        if self.webkit_resolve_autofill(&tab, prompt_id, &action) {
+    fn resolve_autofill_prompt(&self, tab: TabId, prompt_id: i64, action: AutofillPromptAction) {
+        if self.webkit_resolve_autofill(&tab, prompt_id, action) {
             return;
         }
-        let Some(action) = autofill_action(&action) else {
-            log::warn!("{action} isn't an autofill answer");
-            return;
-        };
         if self.engine_tab_refuses(&tab, "answer autofill", |engine, id| {
             engine.resolve_autofill_prompt(id, prompt_id, action)
         }) {
@@ -4756,8 +4978,54 @@ impl UiHost for AppCoordinator {
         }
     }
 
-    fn execute_extension_action(&self, tab: TabId, extension_id: String) {
-        self.run_extension_action(&tab, &extension_id);
+    fn extension_command(&self, command: ardia_ui::host::ExtensionCommand) {
+        use ardia_ui::host::ExtensionCommand;
+        match command {
+            ExtensionCommand::ExecuteAction { tab, extension_id } => {
+                self.run_extension_action(&tab, &extension_id);
+            }
+            ExtensionCommand::SetPinned {
+                window,
+                extension_id,
+                pinned,
+            } => self.pin_extension(&window, &extension_id, pinned),
+            ExtensionCommand::ClosePopup(window) => self.close_popup(&window),
+            ExtensionCommand::Remove {
+                window,
+                extension_id,
+            } => self.uninstall_extension(&window, &extension_id),
+            ExtensionCommand::Move {
+                window,
+                extension_id,
+                to,
+            } => self.reorder_extension(&window, &extension_id, to),
+            ExtensionCommand::ToggleSidePanel {
+                window,
+                extension_id,
+            } => self.flip_side_panel(&window, &extension_id),
+            ExtensionCommand::CloseSidePanel(window) => self.close_side_panel_on_tab(&window),
+            ExtensionCommand::ResolveInstall {
+                request_id,
+                accepted,
+            } => self.answer_install(&request_id, accepted),
+            ExtensionCommand::SetPinDialog { window, open } => {
+                let changed = {
+                    let mut bridge = self.bridge.lock();
+                    if open {
+                        bridge.pin_dialogs.insert(window)
+                    } else {
+                        bridge.pin_dialogs.remove(&window)
+                    }
+                };
+                if changed {
+                    self.signal
+                        .emit(ardia_ui::host_data::HostTopics::EXTENSIONS);
+                }
+            }
+            ExtensionCommand::InstallCrx { window, path } => {
+                self.install_dropped_crx(&window, &path);
+            }
+        }
     }
 
     fn open_little_ardia_in_main(&self, window_id: WindowId) {
@@ -4766,10 +5034,6 @@ impl UiHost for AppCoordinator {
 
     fn open_utility_window(&self, kind: UtilityWindowKind) {
         self.effect(ShellEffect::OpenUtility(kind));
-    }
-
-    fn start_import(&self, source: String, profile_id: ProfileId) {
-        crate::import::start(self, source, profile_id);
     }
 
     fn request_window_close(&self, window_id: WindowId) {
@@ -5050,26 +5314,10 @@ impl UiHost for AppCoordinator {
         self.write_profile_flag(&profile, flag, on);
     }
 
-    fn plugin_rows(&self) -> Vec<ardia_ui::PluginRow> {
-        let Some(service) = self.plugins.lock().clone() else {
-            return Vec::new();
-        };
-        let mut rows: Vec<ardia_ui::PluginRow> = service
-            .listings()
-            .into_iter()
-            .map(|(name, active, problems)| ardia_ui::PluginRow {
-                name,
-                active,
-                problems,
-            })
-            .collect();
-        rows.sort_by(|a, b| a.name.cmp(&b.name));
-        rows
-    }
-
     fn plugin_folder(&self) -> Option<String> {
-        let service = self.plugins.lock().clone()?;
-        Some(service.folders().user_root().to_string_lossy().into_owned())
+        let manager = self.plugins_v3()?;
+        let [_, (config_root, _)] = manager.roots();
+        Some(config_root.to_string_lossy().into_owned())
     }
 
     fn access_disclosures(&self) -> Vec<ardia_ui::plugins::disclosure::AccessDisclosure> {
@@ -5085,10 +5333,27 @@ impl UiHost for AppCoordinator {
     }
 
     fn turn_plugin_off(&self, name: String) {
-        if let Some(service) = self.plugins.lock().clone() {
-            service.turn_plugin_off(&name);
-        }
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).turn_off(&name);
         self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+    }
+
+    fn turn_plugin_on(&self, name: String) {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).turn_on(&name);
+        self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+    }
+
+    fn plugin_programs(&self) -> Vec<ardia_ui::plugins::model::PluginPrograms> {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).plugin_programs()
+    }
+
+    fn relink_programs(&self, plugin: &str) -> Result<(), String> {
+        let v3 = self.plugins_v3();
+        let outcome = plugin_route(v3.as_ref()).relink_programs(plugin);
+        self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+        outcome
     }
 
     fn download_settings(&self, profile: &ProfileId) -> Option<ardia_ui::DownloadSettings> {
@@ -5186,13 +5451,13 @@ impl UiHost for AppCoordinator {
         self.ask_in_window(&window_id, question)
     }
 
-    #[cfg(target_os = "macos")]
     fn confirm_attached(
         &self,
         window: &mut gpui::Window,
+        cx: &mut gpui::App,
         question: ardia_ui::Confirmation,
     ) -> futures::channel::oneshot::Receiver<bool> {
-        self.ask_attached(window, question)
+        self.ask_attached(window, cx, question)
     }
 
     fn clear_browsing_data(
@@ -5371,12 +5636,28 @@ impl UiHost for AppCoordinator {
         self.display_request_for(tab_id)
     }
 
-    fn answer_display_request(&self, tab_id: TabId, source: Option<String>, audio: bool) {
-        AppCoordinator::answer_display_request(self, &tab_id, source, audio);
-    }
-
-    fn share_tab_with(&self, tab_id: TabId, shared: TabId, audio: bool) {
-        AppCoordinator::share_tab_with(self, &tab_id, &shared, audio);
+    fn screen_share_command(&self, command: ardia_ui::host::ScreenShareCommand) {
+        use ardia_ui::host::ScreenShareCommand;
+        match command {
+            ScreenShareCommand::AnswerRequest { tab, source, audio } => {
+                AppCoordinator::answer_display_request(self, &tab, source, audio);
+            }
+            ScreenShareCommand::ShareTabWith { tab, shared, audio } => {
+                AppCoordinator::share_tab_with(self, &tab, &shared, audio);
+            }
+            ScreenShareCommand::RequestRecording => {
+                crate::screen_capture::request_screen_recording();
+            }
+            ScreenShareCommand::StopSharing(capturer) => {
+                AppCoordinator::stop_sharing(self, &capturer);
+            }
+            ScreenShareCommand::ShareInstead { capturer, tab } => {
+                AppCoordinator::share_instead(self, &capturer, &tab);
+            }
+            ScreenShareCommand::DismissBar { capturer, tab } => {
+                AppCoordinator::dismiss_share_bar(self, &capturer, &tab);
+            }
+        }
     }
 
     fn display_sources(&self) -> Vec<ardia_ui::media::share::DisplaySource> {
@@ -5390,10 +5671,6 @@ impl UiHost for AppCoordinator {
 
     fn screen_recording_allowed(&self) -> bool {
         crate::screen_capture::screen_recording_allowed()
-    }
-
-    fn request_screen_recording(&self) {
-        crate::screen_capture::request_screen_recording();
     }
 
     fn display_thumbnails(
@@ -5417,18 +5694,6 @@ impl UiHost for AppCoordinator {
 
     fn share_bar(&self, tab_id: &TabId) -> Option<(TabId, ardia_ui::media::share::TabShare)> {
         self.share_bar_for(tab_id)
-    }
-
-    fn stop_sharing(&self, capturer: TabId) {
-        AppCoordinator::stop_sharing(self, &capturer);
-    }
-
-    fn share_instead(&self, capturer: TabId, tab_id: TabId) {
-        AppCoordinator::share_instead(self, &capturer, &tab_id);
-    }
-
-    fn dismiss_share_bar(&self, capturer: TabId, tab_id: TabId) {
-        AppCoordinator::dismiss_share_bar(self, &capturer, &tab_id);
     }
 
     fn media_access(&self, tab_id: &TabId) -> ardia_ui::host_data::MediaCapture {
@@ -5497,6 +5762,7 @@ impl UiHost for AppCoordinator {
 
     fn note_system_dark(&self, dark: bool) {
         self.note_reader_system_dark(dark);
+        self.theme_stale();
     }
 
     fn onboarding_record(&self) -> Option<ardia_ui::OnboardingRecord> {
@@ -5573,16 +5839,22 @@ impl UiHost for AppCoordinator {
         }
     }
 
-    fn play_intro_music(&self, muted: bool) {
-        crate::intro_music::play(muted, self.config.background);
-    }
-
-    fn set_intro_music_muted(&self, muted: bool) {
-        crate::intro_music::set_muted(muted);
-    }
-
-    fn stop_intro_music(&self, fade: f64) {
-        crate::intro_music::stop(fade);
+    fn intro_music(&self, command: ardia_ui::host::IntroMusicCommand) {
+        use ardia_ui::host::IntroMusicCommand;
+        match command {
+            IntroMusicCommand::Play { muted } => {
+                crate::intro_music::play(muted, self.config.background);
+            }
+            IntroMusicCommand::SetMuted(muted) => crate::intro_music::set_muted(muted),
+            IntroMusicCommand::Stop { fade } => crate::intro_music::stop(fade),
+            IntroMusicCommand::SaveMuted(muted) => {
+                if let Some(dir) = self.config.data_dir.clone() {
+                    std::thread::spawn(move || {
+                        crate::onboarding_doc::save_intro_music_muted(&dir, muted)
+                    });
+                }
+            }
+        }
     }
 
     fn intro_music_muted(&self) -> bool {
@@ -5590,12 +5862,6 @@ impl UiHost for AppCoordinator {
             .data_dir
             .as_deref()
             .is_some_and(crate::onboarding_doc::intro_music_muted)
-    }
-
-    fn save_intro_music_muted(&self, muted: bool) {
-        if let Some(dir) = self.config.data_dir.clone() {
-            std::thread::spawn(move || crate::onboarding_doc::save_intro_music_muted(&dir, muted));
-        }
     }
 
     fn install_id(&self) -> String {
@@ -5680,6 +5946,18 @@ impl UiHost for AppCoordinator {
         self.bridge.lock().page_presses.remove(window)
     }
 
+    fn take_pages_to_refocus(&self, window: &WindowId) -> Vec<TabId> {
+        self.bridge
+            .lock()
+            .pages_to_refocus
+            .remove(window)
+            .unwrap_or_default()
+    }
+
+    fn native_menu_open(&self) -> bool {
+        crate::menu_tracking::is_tracking()
+    }
+
     fn set_page_inert(&self, window: WindowId, inert: bool) {
         #[cfg(windows)]
         {
@@ -5727,8 +6005,16 @@ impl UiHost for AppCoordinator {
         self.start_capture_in(window_id, tab_id)
     }
 
-    fn end_capture(&self, window_id: &WindowId) {
-        self.end_capture_in(window_id);
+    fn capture_command(&self, command: ardia_ui::host::CaptureCommand) {
+        use ardia_ui::host::CaptureCommand;
+        match command {
+            CaptureCommand::End(window) => self.end_capture_in(&window),
+            CaptureCommand::Scrolled(window) => self.capture_scrolled_in(&window),
+            CaptureCommand::Refresh(window) => self.refresh_capture_in(&window),
+            CaptureCommand::Lookup { window, ask, point } => {
+                self.capture_lookup_in(&window, ask, point);
+            }
+        }
     }
 
     fn capture_area(
@@ -5738,18 +6024,6 @@ impl UiHost for AppCoordinator {
         area: ardia_ui::window::capture::CaptureRect,
     ) -> bool {
         self.copy_shown_capture_in(window_id, frame, area, crate::capture::OF_AREAS)
-    }
-
-    fn capture_scrolled(&self, window_id: &WindowId) {
-        self.capture_scrolled_in(window_id);
-    }
-
-    fn refresh_capture(&self, window_id: &WindowId) {
-        self.refresh_capture_in(window_id);
-    }
-
-    fn capture_lookup(&self, window_id: &WindowId, ask: u64, point: (f32, f32)) {
-        self.capture_lookup_in(window_id, ask, point);
     }
 
     fn capture_block(
@@ -5854,91 +6128,84 @@ impl UiHost for AppCoordinator {
         }))
     }
 
-    fn set_automatic_updates(&self, on: bool) {
+    fn update_command(&self, command: ardia_ui::host::UpdateCommand) {
+        use ardia_ui::host::UpdateCommand;
         let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.set_automatic(on));
-    }
-
-    fn set_update_channel(&self, channel: ardia_ui::host::UpdateChannel) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.set_channel(channel));
-    }
-
-    fn check_for_updates(&self) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.check_now());
+        crate::updater::with(scratch, background, |updater| match command {
+            UpdateCommand::SetAutomatic(on) => updater.set_automatic(on),
+            UpdateCommand::SetChannel(channel) => updater.set_channel(channel),
+            UpdateCommand::Check => updater.check_now(),
+            UpdateCommand::Install => updater.install_now(),
+        });
     }
 
     fn pending_update(&self) -> Option<ardia_ui::host::PendingUpdate> {
         crate::updater::pending_update()
     }
 
-    fn install_update(&self) {
-        let (scratch, background) = (self.config.scratch, self.config.background);
-        crate::updater::with(scratch, background, |updater| updater.install_now());
+    fn plugin_detail(&self, name: &str) -> Option<ardia_ui::host::PluginDetail> {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).detail(name)
     }
 
-    fn plugin_detail(&self, name: &str) -> Option<ardia_ui::host::PluginDetail> {
-        self.plugins.lock().clone()?.settings_detail(name)
+    fn plugin_removal_identity(
+        &self,
+        name: &str,
+    ) -> Option<ardia_ui::plugins::model::RemovalIdentity> {
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).removal_identity(name)
+    }
+
+    fn remove_confirmed_plugin(
+        &self,
+        name: &str,
+        confirmed: &ardia_ui::plugins::model::RemovalIdentity,
+    ) -> ardia_ui::plugins::model::PluginRemoval {
+        let v3 = self.plugins_v3();
+        let removal = plugin_route(v3.as_ref()).remove(name, confirmed);
+        self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+        removal
     }
 
     fn plugin_command(&self, name: &str, command: ardia_ui::host::PluginCommand) {
-        let Some(service) = self.plugins.lock().clone() else {
-            return;
-        };
         match command {
-            ardia_ui::host::PluginCommand::Restart => service.restart_plugin(name),
             ardia_ui::host::PluginCommand::Remove => {
-                if service.remove_plugin(name) {
+                let removed = self
+                    .plugin_removal_identity(name)
+                    .is_some_and(|identity| self.remove_confirmed_plugin(name, &identity).removed);
+                if removed {
                     ardia_telemetry::counts::count("plugin_removals");
                 }
             }
-            ardia_ui::host::PluginCommand::ShowLog => {
-                if let Some(log) = service.plugin_log(name) {
-                    self.open_path(log.to_string_lossy().into_owned());
-                }
-            }
+            ardia_ui::host::PluginCommand::Restart | ardia_ui::host::PluginCommand::ShowLog => {}
         }
     }
 
     fn official_plugins(&self) -> Option<Vec<ardia_ui::host::OfficialPlugin>> {
-        self.plugin_service()
-            .map(|service| service.official_plugins())
+        self.plugins_v3().map(|manager| manager.official_plugins())
     }
 
     fn install_official_plugin(
         &self,
         name: String,
     ) -> Option<futures::channel::oneshot::Receiver<Result<(), String>>> {
-        self.plugin_service()
-            .map(|service| service.install_official(&name))
+        let manager = self
+            .plugins_v3()
+            .filter(|manager| manager.serves_official(&name))?;
+        Some(crate::plugins::v3::deliver_official_in_background(
+            &manager, &name,
+        ))
     }
 
     fn cancel_official_install(&self, name: String) {
-        if let Some(service) = self.plugin_service() {
-            service.cancel_official_install(&name);
+        if let Some(manager) = self.plugins_v3() {
+            manager.cancel_official_install(&name);
         }
     }
 
-    fn official_install_progress(
-        &self,
-        name: String,
-    ) -> Option<ardia_ui::host::OfficialInstallPhase> {
-        self.plugin_service()
-            .and_then(|service| service.official_install_progress(&name))
-    }
-
     fn linked_programs(&self, plugin: String) -> Vec<ardia_ui::host::LinkedProgram> {
-        self.plugin_service()
-            .map(|service| service.linked_programs(&plugin))
-            .unwrap_or_default()
-    }
-
-    fn plugins(&self) -> Option<Arc<dyn ardia_ui::plugins::PluginHost>> {
-        self.plugins
-            .lock()
-            .clone()
-            .map(|service| service as Arc<dyn ardia_ui::plugins::PluginHost>)
+        let v3 = self.plugins_v3();
+        plugin_route(v3.as_ref()).linked_programs(&plugin)
     }
 
     fn extensions(&self, window_id: &WindowId) -> ExtensionList {
@@ -5973,36 +6240,38 @@ impl UiHost for AppCoordinator {
         self.open_home_window_now(profile);
     }
 
-    fn set_extension_pinned(&self, window_id: WindowId, extension_id: String, pinned: bool) {
-        self.pin_extension(&window_id, &extension_id, pinned);
-    }
-
     fn extension_popup(&self, window_id: &WindowId) -> Option<ExtensionPopupView> {
         self.popup_view(window_id)
-    }
-
-    fn close_extension_popup(&self, window_id: WindowId) {
-        self.close_popup(&window_id);
-    }
-
-    fn remove_extension(&self, window_id: WindowId, extension_id: String) {
-        self.uninstall_extension(&window_id, &extension_id);
     }
 
     fn cast_panel(&self, tab_id: &TabId) -> Option<CastPanel> {
         self.cast_panel_for(tab_id)
     }
 
-    fn start_casting(&self, tab_id: TabId, device_id: String) {
-        self.cast_to(&tab_id, &device_id);
-    }
-
-    fn stop_casting(&self, tab_id: TabId, device_id: String) {
-        self.stop_cast(&tab_id, &device_id);
-    }
-
-    fn set_cast_source(&self, tab_id: TabId, screen: bool) {
-        self.choose_cast_source(&tab_id, screen);
+    fn cast_command(&self, command: ardia_ui::host::CastCommand) {
+        use ardia_ui::host::CastCommand;
+        match command {
+            CastCommand::Show(tab) => {
+                self.with_engine_tab(&tab, "cast", |engine, id| {
+                    engine.show_cast_dialog(id).map(|_| ())
+                });
+            }
+            CastCommand::Start { tab, device } => self.cast_to(&tab, &device),
+            CastCommand::Stop { tab, device } => self.stop_cast(&tab, &device),
+            CastCommand::Source { tab, screen } => self.choose_cast_source(&tab, screen),
+            CastCommand::StopRoute(route_id) => {
+                let Some(engine) = self.engine() else {
+                    return;
+                };
+                if let Err(problem) =
+                    engine.global(ardia_engine::GlobalCommand::TerminateCastRoute {
+                        route_id: route_id.clone(),
+                    })
+                {
+                    log::warn!("casting to {route_id} didn't stop: {problem}");
+                }
+            }
+        }
     }
 
     fn cast_routes(&self, _window_id: &WindowId) -> Vec<ardia_ui::host_data::CastRouteInfo> {
@@ -6018,31 +6287,8 @@ impl UiHost for AppCoordinator {
             .collect()
     }
 
-    fn stop_cast_route(&self, route_id: String) {
-        let Some(engine) = self.engine() else {
-            return;
-        };
-        if let Err(problem) = engine.global(ardia_engine::GlobalCommand::TerminateCastRoute {
-            route_id: route_id.clone(),
-        }) {
-            log::warn!("casting to {route_id} didn't stop: {problem}");
-        }
-    }
-
-    fn move_extension(&self, window_id: WindowId, extension_id: String, to: usize) {
-        self.reorder_extension(&window_id, &extension_id, to);
-    }
-
     fn side_panel(&self, window_id: &WindowId) -> Option<ardia_ui::host_data::SidePanelView> {
         self.side_panel_view(window_id)
-    }
-
-    fn toggle_side_panel(&self, window_id: WindowId, extension_id: String) {
-        self.flip_side_panel(&window_id, &extension_id);
-    }
-
-    fn close_side_panel(&self, window_id: WindowId) {
-        self.close_side_panel_on_tab(&window_id);
     }
 
     fn side_panel_wanted(&self, window_id: &WindowId) -> bool {
@@ -6054,14 +6300,6 @@ impl UiHost for AppCoordinator {
         window_id: &WindowId,
     ) -> Option<ardia_ui::host_data::ExtensionInstallView> {
         self.install_prompt_for(window_id)
-    }
-
-    fn resolve_extension_install(&self, request_id: String, accepted: bool) {
-        self.answer_install(&request_id, accepted);
-    }
-
-    fn install_crx(&self, window_id: WindowId, path: String) {
-        self.install_dropped_crx(&window_id, &path);
     }
 
     fn tab_capture(&self, tab_id: &TabId) -> Option<ardia_ui::host_data::CaptureBadge> {
@@ -6076,21 +6314,6 @@ impl UiHost for AppCoordinator {
         self.bridge.lock().pin_dialogs.contains(window_id)
     }
 
-    fn set_pin_dialog(&self, window_id: WindowId, open: bool) {
-        let changed = {
-            let mut bridge = self.bridge.lock();
-            if open {
-                bridge.pin_dialogs.insert(window_id)
-            } else {
-                bridge.pin_dialogs.remove(&window_id)
-            }
-        };
-        if changed {
-            self.signal
-                .emit(ardia_ui::host_data::HostTopics::EXTENSIONS);
-        }
-    }
-
     fn import_progress(&self) -> Option<ImportProgress> {
         AppCoordinator::import_progress(self)
     }
@@ -6099,20 +6322,22 @@ impl UiHost for AppCoordinator {
         self.bridge.lock().import_browsers.clone()
     }
 
-    fn refresh_import_browsers(&self) {
-        crate::import::refresh_browsers(self);
-    }
-
-    fn run_import(&self, plan: ardia_ui::host_data::ImportPlan) {
-        crate::import::run_plan(self, plan);
-    }
-
-    fn cancel_import(&self) {
-        self.abort_import();
-    }
-
-    fn forget_import_keys(&self) {
-        self.forget_unlocked_keys();
+    fn import_command(&self, command: ardia_ui::host::ImportCommand) {
+        use ardia_ui::host::ImportCommand;
+        match command {
+            ImportCommand::Start { source, profile } => crate::import::start(self, source, profile),
+            ImportCommand::RefreshBrowsers => crate::import::refresh_browsers(self),
+            ImportCommand::Run(plan) => crate::import::run_plan(self, *plan),
+            ImportCommand::Cancel => self.abort_import(),
+            ImportCommand::ForgetKeys => self.forget_unlocked_keys(),
+            ImportCommand::OpenFullDiskAccess => {
+                crate::import_readers::open_full_disk_access_settings();
+            }
+            ImportCommand::OpenExtensionStorePages { profile, urls } => {
+                self.open_store_pages(&profile, &urls);
+            }
+            ImportCommand::NoteStorePagesOpened => self.mark_store_pages_opened(),
+        }
     }
 
     fn unlock_import(
@@ -6143,18 +6368,6 @@ impl UiHost for AppCoordinator {
             })
     }
 
-    fn open_full_disk_access_settings(&self) {
-        crate::import_readers::open_full_disk_access_settings();
-    }
-
-    fn open_extension_store_pages(&self, profile_id: ProfileId, urls: Vec<String>) {
-        self.open_store_pages(&profile_id, &urls);
-    }
-
-    fn note_store_pages_opened(&self) {
-        self.mark_store_pages_opened();
-    }
-
     fn note_theme_preset(&self, event: ardia_ui::ThemePresetEvent) {
         crate::theme_preset_counts::note(event);
     }
@@ -6163,34 +6376,29 @@ impl UiHost for AppCoordinator {
         crate::sync_engine::ui_bridge::status(self)
     }
 
-    fn refresh_sync_status(&self) {
-        if crate::sync_engine::ui_bridge::running(self).is_none() {
-            self.post(|coordinator| {
-                crate::sync_engine::ui_bridge::engine(coordinator);
-            });
+    fn sync_command(&self, command: ardia_ui::host::SyncCommand) {
+        use ardia_ui::host::SyncCommand;
+        match command {
+            SyncCommand::Refresh => {
+                if crate::sync_engine::ui_bridge::running(self).is_none() {
+                    self.post(|coordinator| {
+                        crate::sync_engine::ui_bridge::engine(coordinator);
+                    });
+                }
+                self.bridge.lock().sync_folder_probe.mark_stale();
+                self.refresh_sync();
+            }
+            SyncCommand::SetType { data_type, on } => self.write_sync_type(&data_type, on),
+            SyncCommand::SetOpenTabs(on) => self.write_open_tabs_synced(on),
+            SyncCommand::SetProfile { profile, on } => self.write_profile_synced(profile, on),
+            SyncCommand::SetProfileTabs { profile, on } => {
+                self.write_profile_tabs_synced(profile, on);
+            }
         }
-        self.bridge.lock().sync_folder_probe.mark_stale();
-        self.refresh_sync();
     }
 
     fn sync_action(&self, action: ardia_ui::sync_api::SyncAction) -> ardia_ui::sync_api::SyncReply {
         crate::sync_engine::ui_bridge::action(self, action)
-    }
-
-    fn set_sync_type(&self, data_type: String, on: bool) {
-        self.write_sync_type(&data_type, on);
-    }
-
-    fn set_open_tabs_synced(&self, on: bool) {
-        self.write_open_tabs_synced(on);
-    }
-
-    fn set_profile_synced(&self, profile: ProfileId, on: bool) {
-        self.write_profile_synced(profile, on);
-    }
-
-    fn set_profile_tabs_synced(&self, profile: ProfileId, on: bool) {
-        self.write_profile_tabs_synced(profile, on);
     }
 
     fn haptic_alignment(&self) {
@@ -6531,12 +6739,6 @@ mod tests {
             }),
             "ActivateTab"
         );
-        assert_eq!(password_action("notNow"), Some(PasswordPromptAction::Nope));
-        assert_eq!(password_action("bogus"), None);
-        assert_eq!(
-            autofill_action("accept"),
-            Some(AutofillPromptAction::Accept)
-        );
         let tabs = |ids: &[&str]| ids.iter().map(|id| TabId::new(*id)).collect::<Vec<_>>();
         assert!(same_tabs(&tabs(&["a", "b"]), &tabs(&["b", "a"])));
         assert!(!same_tabs(&tabs(&["a", "b"]), &tabs(&["a"])));
@@ -6633,73 +6835,6 @@ mod tests {
         app.pump();
         assert_eq!(opened_windows(&app), vec![first]);
         assert!(app.first_window_tabs_shown.load(Ordering::Acquire));
-
-        let dir = tempfile::tempdir().unwrap();
-        let data = std::fs::canonicalize(dir.path()).unwrap();
-        let (app, _) = unstarted_app("unit-primary-plugin-hold");
-        app.show_windows_before_tabs();
-        let service = crate::plugins::create(&app, &data, true);
-        service.begin_async_start();
-        *app.plugins.lock() = Some(Arc::clone(&service));
-        let first = open_window(&app, WindowKind::Main, None, Some("https://first.example/"));
-        let focused = open_window(
-            &app,
-            WindowKind::Main,
-            None,
-            Some("ardia://demo-plugin/home"),
-        );
-        assert_eq!(app.focused_window().as_ref(), Some(&focused));
-        let plugin_tab = app
-            .store()
-            .snapshot()
-            .window(focused.as_str())
-            .and_then(|w| w.active_tab().cloned())
-            .unwrap();
-        app.start();
-        assert_eq!(opened_windows(&app), vec![focused]);
-        for _ in 0..3 {
-            app.mark_dirty();
-            app.pump();
-            assert!(opened_windows(&app).is_empty());
-        }
-        assert!(app.engine_tab(&plugin_tab).is_none());
-        assert!(!app.first_window_tabs_shown.load(Ordering::Acquire));
-        service.finish_discovery();
-        let mut later = Vec::new();
-        for _ in 0..3 {
-            app.mark_dirty();
-            app.pump();
-            later.extend(opened_windows(&app));
-        }
-        assert!(app.engine_tab(&plugin_tab).is_some());
-        assert_eq!(later, vec![first]);
-        assert!(app.first_window_tabs_shown.load(Ordering::Acquire));
-
-        let (app, _) = unstarted_app("unit-plugin-defer");
-        let service = crate::plugins::create(&app, &data, true);
-        service.begin_async_start();
-        *app.plugins.lock() = Some(Arc::clone(&service));
-        let window = open_window(
-            &app,
-            WindowKind::Main,
-            None,
-            Some("ardia://demo-plugin/home"),
-        );
-        let plugin_tab = app
-            .store()
-            .snapshot()
-            .window(window.as_str())
-            .and_then(|w| w.active_tab().cloned())
-            .unwrap();
-        app.queue_urls(["https://launch-link.example/".to_owned()]);
-        app.start();
-        app.pump();
-        assert!(app.engine_tab(&plugin_tab).is_none());
-        assert_eq!(app.pending_urls.lock().len(), 1);
-        service.finish_discovery();
-        app.pump();
-        assert!(app.engine_tab(&plugin_tab).is_some());
-        assert!(app.pending_urls.lock().is_empty());
     }
 
     #[test]
@@ -6866,21 +7001,6 @@ mod tests {
         emit_confirm_downloads(&mock, window, 8);
         app.pump();
         assert_eq!(download_questions(&app), [(2, true)]);
-
-        let (app, mock) = plain_app();
-        let dir = tempfile::tempdir().unwrap();
-        let service = crate::plugins::PluginService::new(
-            crate::plugins::PluginFolders::new(dir.path().to_path_buf(), dir.path().join("config")),
-            Arc::new(crate::plugins::CoordinatorEnv::new(app.weak())),
-        );
-        *app.plugins.lock() = Some(service);
-        app.quit_now();
-        assert!(app.is_shutting_down());
-        mock.emit(EngineEvent::QuitCancelled);
-        app.pump();
-        assert!(!app.is_shutting_down() && app.plugin_service().is_some());
-        app.begin_shutdown();
-        assert!(app.plugin_service().is_none());
     }
 
     #[test]

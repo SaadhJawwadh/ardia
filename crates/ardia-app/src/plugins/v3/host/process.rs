@@ -339,6 +339,7 @@ fn pump(ctx: &PluginCtx, id: u64, stream: &'static str, mut reader: Box<dyn Read
     let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut carry = Vec::new();
     let output = |data: String| {
+        ctx.processes.output(id, stream, &data);
         ctx.emit_waiting(
             MODULE,
             "output",
@@ -392,6 +393,9 @@ pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result
     .inspect_err(|_| ardia_telemetry::plugins_v3::failed(Failure::Process))?;
     let id = table.next.fetch_add(1, Ordering::Relaxed) + 1;
     let pid = spawned.pid;
+    let argv: Vec<String> = std::iter::once(request.command.clone())
+        .chain(request.args.iter().cloned())
+        .collect();
     let proc = Arc::new(Proc {
         id,
         pid,
@@ -405,8 +409,20 @@ pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result
         ending: Condvar::new(),
     });
     table.live.lock().insert(id, Arc::clone(&proc));
+    let killer = Arc::downgrade(&proc);
+    ctx.processes.started(
+        id,
+        pid,
+        argv,
+        Arc::new(move || {
+            if let Some(proc) = killer.upgrade() {
+                proc.tree.kill();
+            }
+        }),
+    );
     if !ctx.alive() {
         table.live.lock().remove(&id);
+        ctx.processes.ended(id);
         proc.tree.kill();
         proc.tree.wait();
         return Err(STOPPED.into());
@@ -440,6 +456,7 @@ pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result
         }
         waited.tree.kill();
         waiter_table.live.lock().remove(&waited.id);
+        ctx.processes.ended(waited.id);
         ctx.emit_waiting(
             MODULE,
             "exit",
@@ -450,6 +467,7 @@ pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result
     if !started {
         proc.tree.kill();
         table.live.lock().remove(&id);
+        ctx.processes.ended(id);
         return Err(STOPPED.into());
     }
     Ok(json!({ "id": id, "pid": pid }))

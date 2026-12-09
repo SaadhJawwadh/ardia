@@ -14,6 +14,7 @@ pub const PROTECTED_VIDEO_SITES: &[&str] = &[
     "hbomax.com",
     "primevideo.com",
     "hulu.com",
+    "hulu.jp",
     "tv.apple.com",
     "music.apple.com",
     "open.spotify.com",
@@ -550,6 +551,10 @@ mod tests {
             PageEngine::Webkit
         );
         assert_eq!(
+            engine_for_url(&s, "https://www.hulu.jp/watch/100154825"),
+            PageEngine::Webkit
+        );
+        assert_eq!(
             engine_for_url(&s, "https://netflix.com.evil.com/"),
             PageEngine::Chromium
         );
@@ -610,7 +615,7 @@ mod tests {
         );
         assert_eq!(
             streaming_sites_description(5),
-            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 27 more open in WebKit, which plays their protected video."
+            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 28 more open in WebKit, which plays their protected video."
         );
     }
 

@@ -45,6 +45,9 @@ class TabOp : public content::WebContentsObserver {
   using HitDone = FrameHitTester::HitDone;
 
   static void Start(content::WebContents* contents, TabOpArgs args, Reply out);
+  static base::ScopedClosureRunner StartCallback(content::WebContents* contents,
+                                                 TabOpArgs args,
+                                                 TabOpDone done);
 
   void WebContentsDestroyed() override;
   void PrimaryMainFrameRenderProcessGone(
@@ -53,7 +56,7 @@ class TabOp : public content::WebContentsObserver {
   ~TabOp() override;
 
  private:
-  TabOp(content::WebContents* contents, TabOpArgs args, Reply out);
+  TabOp(content::WebContents* contents, TabOpArgs args, TabOpDone done);
 
   void Begin();
   void TakeTree();
@@ -102,7 +105,7 @@ class TabOp : public content::WebContentsObserver {
   void Finish(Outcome outcome);
 
   TabOpArgs args_;
-  Reply out_;
+  TabOpDone done_;
   int op_id_ = 0;
   bool finished_ = false;
   double scale_ = 1.0;

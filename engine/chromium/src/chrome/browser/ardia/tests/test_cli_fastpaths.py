@@ -62,6 +62,8 @@ class CliFastpathsTests(unittest.TestCase):
         self.run_scenarios(
             [
                 ROOT / "ac_cli_page_model.cc",
+                ROOT / "ac_cli_mojo_snapshot.cc",
+                ROOT / "ac_cli_mojo_hit_probe.cc",
                 ROOT / "ac_cli_page_reader.cc",
                 ROOT / "ac_cli_hit_tester.cc",
                 ROOT / "ac_cli_hit_probe.cc",

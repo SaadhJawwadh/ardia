@@ -83,7 +83,11 @@ fn password_update_offers_username_choices(cx: &mut TestAppContext) {
     browser.click(cx, "password-save");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        HostCall::Password { action, username: Some(name), .. } if action == "update" && name == "grace"
+        HostCall::Password {
+            action: ardia_engine::PasswordPromptAction::Update,
+            username: Some(name),
+            ..
+        } if name == "grace"
     )));
 }
 
@@ -115,7 +119,11 @@ fn autofill_external_app_and_engine_offer_answer(cx: &mut TestAppContext) {
     browser.click(cx, "autofill-fill");
     assert!(browser.host.calls().iter().any(|call| matches!(
         call,
-        HostCall::Autofill { prompt: 9, action, .. } if action == "accept"
+        HostCall::Autofill {
+            prompt: 9,
+            action: ardia_engine::AutofillPromptAction::Accept,
+            ..
+        }
     )));
     browser.click(cx, "external-app-remember");
     browser.click(cx, "external-app-open");

@@ -16,8 +16,21 @@ pub const AUTOFILL_DECISIONS: [&str; 3] = ["accept", "decline", "dismiss"];
 
 const CLOSED: &str =
     "The prompt closed or changed before Ardia could answer it; list the prompts again.";
-const PERMISSION_NEEDS_ENGINE: &str = "Answering a permission prompt waits for engine support: the engine doesn't report what an answer did (a resolve result and a one-time grant in ac_permissions.mm). permissions.prompts lists them; the prompt on screen answers them.";
-const PASSWORD_NEEDS_ENGINE: &str = "Answering a password prompt waits for engine support: the engine names no offer and doesn't report whether an answer took (an offer id and a resolve result in ac_password_prompt.mm). passwords.prompts lists them; the prompt on screen answers them.";
+
+macro_rules! answered_by_the_person {
+    () => {
+        "Until then the person answers it by clicking the prompt on screen, or, on a Mac, asks an agent to click it with `ardia computer` (run `ardia computer setup` once first)."
+    };
+}
+
+const PERMISSION_NEEDS_ENGINE: &str = concat!(
+    "Answering a permission prompt waits for engine support: the engine doesn't report what an answer did (a resolve result and a one-time grant in ac_permissions.mm). permissions.prompts lists them. ",
+    answered_by_the_person!()
+);
+const PASSWORD_NEEDS_ENGINE: &str = concat!(
+    "Answering a password prompt waits for engine support: the engine names no offer and doesn't report whether an answer took (an offer id and a resolve result in ac_password_prompt.mm). passwords.prompts lists them. ",
+    answered_by_the_person!()
+);
 
 struct Shown {
     tab: TabId,
@@ -206,10 +219,12 @@ fn respond_autofill(c: &AppCoordinator, _: u64, params: &Value) -> Result<Value,
     let state = c.store().snapshot();
     let tab = tab_of(&state, params.get("tab"))?;
     let id = params.get("id").and_then(Value::as_i64).unwrap_or(0);
-    let decision = params
-        .get("decision")
-        .and_then(Value::as_str)
-        .unwrap_or("dismiss");
+    let decision = autofill_action(
+        params
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("dismiss"),
+    );
     let showing = {
         let bridge = c.bridge.lock();
         bridge.prompts.entries(&tab).iter().any(
@@ -229,7 +244,7 @@ fn respond_autofill(c: &AppCoordinator, _: u64, params: &Value) -> Result<Value,
         ));
     };
     engine
-        .resolve_autofill_prompt(live, id, autofill_action(decision))
+        .resolve_autofill_prompt(live, id, decision)
         .map_err(|_| ControlError::new("failed", CLOSED))?;
     if c.bridge.lock().prompts.clear_autofill(&tab, Some(id)) {
         c.publish_prompts(&tab);
@@ -254,7 +269,10 @@ pub const METHODS: &[SocketMethod] = &[
     SocketMethod {
         name: "permissions.respond",
         mutates: true,
-        description: "Refused for now: answering a permission prompt waits for engine support that reports what the answer did. permissions.prompts lists them",
+        description: concat!(
+            "Refused for now: answering a permission prompt waits for engine support that reports what the answer did. permissions.prompts lists them. ",
+            answered_by_the_person!()
+        ),
         params: || {
             json!({ "type": "object", "properties": {
                 "id": { "type": "string", "description": "A prompt id from permissions.prompts" },
@@ -277,7 +295,10 @@ pub const METHODS: &[SocketMethod] = &[
     SocketMethod {
         name: "passwords.respond",
         mutates: true,
-        description: "Refused for now: answering a password prompt waits for engine support that names the offer and reports the result. passwords.prompts lists them",
+        description: concat!(
+            "Refused for now: answering a password prompt waits for engine support that names the offer and reports the result. passwords.prompts lists them. ",
+            answered_by_the_person!()
+        ),
         params: || {
             json!({ "type": "object", "properties": {
                 "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
@@ -319,6 +340,39 @@ pub const METHODS: &[SocketMethod] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn description_of(name: &str) -> &'static str {
+        METHODS
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("{name} is a method"))
+            .description
+    }
+
+    #[test]
+    fn a_refused_answer_says_the_person_clicks_it_and_how_an_agent_can() {
+        for (what, text) in [
+            ("permission refusal", PERMISSION_NEEDS_ENGINE),
+            ("password refusal", PASSWORD_NEEDS_ENGINE),
+            (
+                "permissions.respond description",
+                description_of("permissions.respond"),
+            ),
+            (
+                "passwords.respond description",
+                description_of("passwords.respond"),
+            ),
+        ] {
+            assert!(
+                text.contains("the person answers it"),
+                "{what} names who answers: {text}"
+            );
+            assert!(
+                text.contains("`ardia computer`") && text.contains("`ardia computer setup`"),
+                "{what} points an agent to ardia computer and its setup: {text}"
+            );
+        }
+    }
 
     #[test]
     fn autofill_rows_say_which_fields_change_and_never_the_values() {

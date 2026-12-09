@@ -77,6 +77,10 @@ impl Pane {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        crate::i18n::t(self.title())
+    }
+
     pub const fn symbol(self) -> &'static str {
         match self {
             Pane::General => "gearshape.fill",
@@ -230,7 +234,9 @@ pub enum When {
     SeparateDownloads,
     KeptSites,
     MemorySaver,
+    CalendarSource,
     Calendar,
+    MeetingTabs,
     AppIcons,
     WindowButtons,
     SyncOn,
@@ -240,20 +246,25 @@ pub enum When {
     WebKitInUse,
     Updater,
     OfficialPlugins,
+    OfficialCli,
     OfficialAi,
+    GlobalShortcut,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct System {
     pub default_browser: Option<bool>,
     pub login_items: bool,
+    pub calendar_source: bool,
     pub calendar: bool,
     pub app_icons: bool,
     pub sync_on: bool,
     pub webkit: bool,
     pub updater: bool,
     pub official_plugins: bool,
+    pub official_cli: bool,
     pub official_ai: bool,
+    pub global_shortcut: bool,
     pub top_tabs: Option<bool>,
 }
 
@@ -299,22 +310,76 @@ impl Row {
         self.shown_in(settings, &System::default())
     }
 
+    pub fn available_in(&self, system: &System) -> bool {
+        match self.when {
+            When::Unavailable => false,
+            When::GlassAvailable | When::Glass => crate::look::liquid_glass_available(),
+            When::WebKitOffered | When::AutomaticEngine | When::WebKitInUse => system.webkit,
+            When::NotDefaultBrowser => system.default_browser.is_some(),
+            When::LoginItems => system.login_items,
+            When::CalendarSource | When::Calendar => system.calendar_source,
+            When::AppIcons => system.app_icons,
+            When::WindowButtons => crate::window::caption_buttons::style_choosable(
+                crate::window::caption_buttons::platform(),
+            ),
+            When::Updater => system.updater,
+            When::OfficialPlugins => system.official_plugins,
+            When::OfficialCli => system.official_cli,
+            When::OfficialAi => system.official_ai,
+            When::GlobalShortcut => system.global_shortcut,
+            When::Always
+            | When::Sidebar
+            | When::TopTabs
+            | When::Outlines
+            | When::ToolbarAddress
+            | When::CentredCommandBar
+            | When::Minimalism
+            | When::Framed
+            | When::NewTabPage
+            | When::NeverCleansUp
+            | When::SharedDownloads
+            | When::SeparateDownloads
+            | When::KeptSites
+            | When::MemorySaver
+            | When::MeetingTabs
+            | When::SyncOn
+            | When::ExtensionSearch => true,
+        }
+    }
+
     pub fn shown_in(&self, settings: &Settings, system: &System) -> bool {
+        self.available_in(system) && self.turned_on_by(settings, system)
+    }
+
+    pub fn searchable_in(&self, settings: &Settings, system: &System) -> bool {
+        self.available_in(system) && (self.turned_on_by(settings, system) || !self.needs.is_empty())
+    }
+
+    fn turned_on_by(&self, settings: &Settings, system: &System) -> bool {
         use ardia_state::model::TabLayout;
-        use ardia_state::settings::{AddressBar, CommandBarPlacement, InterfaceStyle, NewTabOpens};
+        use ardia_state::settings::{
+            AddressBar, CommandBarPlacement, EngineMode, InterfaceStyle, NewTabOpens,
+        };
         let top = system
             .top_tabs
             .unwrap_or(settings.tab_layout == TabLayout::Top);
         match self.when {
-            When::Always => true,
-            When::Unavailable => false,
+            When::Always
+            | When::Unavailable
+            | When::GlassAvailable
+            | When::WebKitOffered
+            | When::LoginItems
+            | When::CalendarSource
+            | When::AppIcons
+            | When::WindowButtons
+            | When::Updater
+            | When::OfficialPlugins
+            | When::OfficialCli
+            | When::OfficialAi
+            | When::GlobalShortcut => true,
             When::Sidebar => !top,
             When::TopTabs => top,
-            When::GlassAvailable => crate::look::liquid_glass_available(),
-            When::Glass => {
-                crate::look::liquid_glass_available()
-                    && settings.interface_style == InterfaceStyle::Glass
-            }
+            When::Glass => settings.interface_style == InterfaceStyle::Glass,
             When::Outlines => settings.element_outlines,
             When::ToolbarAddress => top || settings.address_bar == AddressBar::Toolbar,
             When::CentredCommandBar => settings.command_bar_placement != CommandBarPlacement::Field,
@@ -325,12 +390,7 @@ impl Row {
             }
             When::NeverCleansUp => settings.clean_up_inactive_tabs_after_minutes.is_none(),
             When::NotDefaultBrowser => system.default_browser == Some(false),
-            When::LoginItems => system.login_items,
             When::SharedDownloads => !settings.separate_download_folders,
-            When::AppIcons => system.app_icons,
-            When::WindowButtons => crate::window::caption_buttons::style_choosable(
-                crate::window::caption_buttons::platform(),
-            ),
             When::KeptSites => settings.memory_saver || settings.busy_tab_warnings,
             When::MemorySaver => settings.memory_saver,
             When::ExtensionSearch => settings
@@ -339,21 +399,30 @@ impl Row {
                 .any(|e| e.is_default),
             When::SeparateDownloads => settings.separate_download_folders,
             When::Calendar => system.calendar,
+            When::MeetingTabs => !system.calendar_source || system.calendar,
             When::SyncOn => system.sync_on,
-            When::WebKitOffered => system.webkit,
-            When::AutomaticEngine => {
-                system.webkit
-                    && settings.engine_mode == ardia_state::settings::EngineMode::Automatic
-            }
-            When::WebKitInUse => {
-                system.webkit && settings.engine_mode != ardia_state::settings::EngineMode::Chromium
-            }
-            When::Updater => system.updater,
-            When::OfficialPlugins => system.official_plugins,
-            When::OfficialAi => system.official_ai,
+            When::AutomaticEngine => settings.engine_mode == EngineMode::Automatic,
+            When::WebKitInUse => settings.engine_mode != EngineMode::Chromium,
         }
     }
 }
+
+pub const APP_ICON_PLACES: &str = if cfg!(target_os = "macos") {
+    "Shown in the Dock and the app switcher."
+} else {
+    "Shown on Ardia's windows, in the taskbar and the app switcher."
+};
+
+pub const AUTO_UPDATE_TITLE: &str = if cfg!(target_os = "linux") {
+    "Download updates automatically"
+} else {
+    "Install updates automatically"
+};
+const AUTO_UPDATE_EXPLAINS: &str = if cfg!(target_os = "linux") {
+    "Downloads updates in the background where Ardia can install them itself."
+} else {
+    "Installs updates on the next restart."
+};
 
 const fn row(
     id: &'static str,
@@ -624,6 +693,11 @@ pub const BATTERY_SAVER: &[(&str, &str, &str)] = &[
         "Background tabs and animations always run at full speed.",
     ),
 ];
+pub const LANGUAGES: Options = &[
+    ("system", "System default"),
+    ("en", "English"),
+    ("zh-Hans", "简体中文"),
+];
 const SUGGEST: Options = &[
     ("searchSuggestions", "Searches"),
     ("commandBarHistory", "Pages from history"),
@@ -634,6 +708,9 @@ pub const ROWS: &[Row] = &[
         .says("Make Ardia your default browser.")
         .keys("default set as default links")
         .when(When::NotDefaultBrowser, ""),
+    row("general.language", General, "Language", "Language", Popup("language", LANGUAGES))
+        .says("Used for Ardia's menus, settings and sidebar.")
+        .keys("language locale interface translate translation chinese simplified english system 语言 中文 简体 英文"),
     row("general.openAtLogin", General, "Startup and quitting", "Open Ardia at login", Control::Custom(C::OpenAtLogin))
         .keys("startup launch login items boot")
         .when(When::LoginItems, ""),
@@ -678,8 +755,8 @@ pub const ROWS: &[Row] = &[
         .says("Computers syncing with this one.")
         .keys("devices computers macs remove device")
         .when(When::SyncOn, "Turn on Sync to use this"),
-    row("general.autoUpdate", General, "Updates", "Install updates automatically", Control::Custom(C::AutoUpdate))
-        .explains("Installs updates on the next restart.")
+    row("general.autoUpdate", General, "Updates", AUTO_UPDATE_TITLE, Control::Custom(C::AutoUpdate))
+        .explains(AUTO_UPDATE_EXPLAINS)
         .keys("update install sparkle check for updates automatically automatic updates")
         .when(When::Updater, ""),
     row("general.updateChannel", General, "Updates", "Update channel", Control::Custom(C::UpdateChannel))
@@ -882,7 +959,8 @@ pub const ROWS: &[Row] = &[
         .keys("target blank new tab links inside little ardia load right there behind command click"),
     row("tabs.littleArdiaShortcutFromAnyApp", Tabs, "Links", "Shortcut opens Little Ardia from other apps", Toggle("littleArdiaShortcutFromAnyApp"))
         .explains("Its shortcut works while another app is in front.")
-        .keys("global shortcut global hotkey hotkey shortcut any app other apps system wide option command n new little ardia window in front"),
+        .keys("global shortcut global hotkey hotkey shortcut any app other apps system wide option command n new little ardia window in front")
+        .when(When::GlobalShortcut, ""),
     row("tabs.peekLinksToOtherSites", Tabs, "Links", "Links to other sites open in", Control::Custom(C::PeekOtherSites))
         .explains("From Top Apps and pinned tabs.")
         .keys("peek preview external links other sites pinned pinned tabs top apps favorites glance arc zen gmail target blank"),
@@ -930,8 +1008,8 @@ pub const ROWS: &[Row] = &[
         .keys("ring outline outlined border fill filled top apps pinned tile pinned tab selected tile active tile white ring classic")
         .when(When::Outlines, ""),
     row("appearance.appIcon", Appearance, "Look", "App Icon", Control::Custom(C::AppIcon))
-        .says("Shown in the Dock and the app switcher.")
-        .keys("dock icon logo")
+        .says(APP_ICON_PLACES)
+        .keys("dock icon taskbar icon window icon logo")
         .when(When::AppIcons, ""),
     row("appearance.interfaceScale", Appearance, "Size and text", "Interface size", Control::Custom(C::InterfaceSize))
         .explains("Resizes Ardia, not web pages.")
@@ -998,7 +1076,8 @@ pub const ROWS: &[Row] = &[
         .keys("window controls title bar titlebar close button minimize maximize traffic lights gnome kde native decorations linux hidden none tiling i3 sway hyprland button layout desktop")
         .when(When::WindowButtons, ""),
     row("automations.calendarAccess", Automations, "Calendar", "Calendar access", Note)
-        .keys("connect calendar google calendar outlook icloud"),
+        .keys("connect calendar google calendar outlook icloud")
+        .when(When::CalendarSource, ""),
     row("automations.meetingAlert", Automations, "Calendar", "Meeting alert", Note)
         .keys("reminder join popup show next meeting alert")
         .when(When::Calendar, NEEDS_CALENDAR),
@@ -1017,7 +1096,7 @@ pub const ROWS: &[Row] = &[
     row("automations.groupMeetingTabs", Automations, "Calendar", "Group tabs for meetings", Toggle("autoGroupMeetingTabs"))
         .says("Joining a call puts its tabs in a group.")
         .keys("zoom meet call tab groups automatically group tabs for meetings calendar")
-        .when(When::Calendar, NEEDS_CALENDAR),
+        .when(When::MeetingTabs, NEEDS_CALENDAR),
     row("automations.liveFolders", Automations, "Live folders", "Live folders", Note)
         .explains("Right-click the sidebar and choose New Live Folder.")
         .keys("new live folder hidden refresh stack stacked pull requests group stacked pull requests completed merged closed show completed pull requests"),
@@ -1057,7 +1136,7 @@ pub const ROWS: &[Row] = &[
     row("plugins.cli", Plugins, "Official", "Command Line", Control::Custom(C::OfficialPlugins))
         .says("Drive Ardia from your terminal or an agent.")
         .keys("official plugin built in plugin command line commandline")
-        .when(When::OfficialPlugins, ""),
+        .when(When::OfficialCli, ""),
     row("plugins.ai", Plugins, "Official", "AI", Control::Custom(C::OfficialPlugins))
         .says("Chat that can use your tabs, on your Claude plan.")
         .keys("official plugin built in plugin ai")
@@ -1210,12 +1289,16 @@ pub fn keys_for(text: &str, platform: ardia_state::shortcuts::Platform) -> Strin
     }
     let text = text
         .replace("⌃Tab", "Ctrl+Tab")
-        .replace("Quitting with ⌘Q", "Quitting with Ctrl+Shift+Q");
+        .replace("⌘Q", "Ctrl+Shift+Q");
     ardia_state::shortcuts::key_text(&text, platform).into_owned()
 }
 
 pub fn shown_keys(text: &str) -> gpui::SharedString {
-    keys_for(text, ardia_state::shortcuts::Platform::current()).into()
+    keys_for(
+        crate::i18n::tr(text),
+        ardia_state::shortcuts::Platform::current(),
+    )
+    .into()
 }
 
 pub fn rows_for(pane: Pane) -> impl Iterator<Item = &'static Row> {
@@ -1254,8 +1337,27 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
+fn finds(candidate: &str, word: &str) -> bool {
+    candidate.starts_with(word)
+        || (word.chars().any(crate::i18n::is_cjk) && candidate.contains(word))
+}
+
 fn starts_a_word(text: &str, word: &str) -> bool {
-    words(text).any(|candidate| candidate.starts_with(word))
+    words(text).any(|candidate| finds(&candidate, word))
+}
+
+fn shown_forms(english: &'static str) -> [&'static str; 2] {
+    [english, crate::i18n::t(english)]
+}
+
+fn row_fields(row: &Row) -> [[&'static str; 2]; 5] {
+    [
+        shown_forms(row.title),
+        shown_forms(row.section),
+        shown_forms(row.pane.title()),
+        shown_forms(row.keywords),
+        shown_forms(row.description),
+    ]
 }
 
 pub fn tier(row: &Row, query: &str) -> Option<u8> {
@@ -1263,16 +1365,12 @@ pub fn tier(row: &Row, query: &str) -> Option<u8> {
     if wanted.is_empty() {
         return None;
     }
-    let fields = [
-        row.title,
-        row.section,
-        row.pane.title(),
-        row.keywords,
-        row.description,
-    ];
+    let fields = row_fields(row);
     let mut best = 0u8;
     for word in &wanted {
-        let at = fields.iter().position(|field| starts_a_word(field, word))?;
+        let at = fields
+            .iter()
+            .position(|forms| forms.iter().any(|field| starts_a_word(field, word)))?;
         best = best.max(at as u8);
     }
     Some(best)
@@ -1316,6 +1414,18 @@ pub fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     if let Some(begin) = start {
         push(begin, text.len(), &mut out);
     }
+    for word in wanted.iter().filter(|w| w.chars().any(crate::i18n::is_cjk)) {
+        for (at, found) in text.match_indices(word.as_str()) {
+            let range = at..at + found.len();
+            if !out
+                .iter()
+                .any(|known| known.start < range.end && range.start < known.end)
+            {
+                out.push(range);
+            }
+        }
+    }
+    out.sort_by_key(|range| range.start);
     out
 }
 
@@ -1324,7 +1434,8 @@ pub fn keyword_note(row: &Row, query: &str) -> Option<(String, Vec<std::ops::Ran
     if wanted.is_empty() {
         return None;
     }
-    let shown = [row.title, row.section, row.pane.title()];
+    let [title, section, pane, _, _] = row_fields(row);
+    let shown: Vec<&str> = [title, section, pane].into_iter().flatten().collect();
     let covered = wanted
         .iter()
         .all(|word| shown.iter().any(|field| starts_a_word(field, word)));
@@ -1338,7 +1449,7 @@ pub fn keyword_note(row: &Row, query: &str) -> Option<(String, Vec<std::ops::Ran
         })
     })?;
     let ranges = match_ranges(phrase, query);
-    let prefix = "Also called \u{201c}";
+    let prefix = crate::i18n::t("Also called \u{201c}");
     let shift = prefix.len();
     Some((
         format!("{prefix}{phrase}\u{201d}"),
@@ -1359,22 +1470,38 @@ pub fn search(query: &str, settings: &Settings) -> Vec<&'static Row> {
 
 type RowWords = [Vec<String>; 5];
 
-fn row_words() -> &'static [RowWords] {
-    static WORDS: std::sync::OnceLock<Vec<RowWords>> = std::sync::OnceLock::new();
-    WORDS.get_or_init(|| {
-        ROWS.iter()
-            .map(|row| {
-                [
-                    row.title,
-                    row.section,
-                    row.pane.title(),
-                    row.keywords,
-                    row.description,
-                ]
-                .map(|field| words(field).collect())
+fn row_words_in(locale: crate::i18n::Locale) -> Vec<RowWords> {
+    ROWS.iter()
+        .map(|row| {
+            [
+                row.title,
+                row.section,
+                row.pane.title(),
+                row.keywords,
+                row.description,
+            ]
+            .map(|field| {
+                let mut found: Vec<String> = words(field).collect();
+                if let Some(local) = crate::i18n::lookup(locale, field) {
+                    found.extend(words(local));
+                }
+                found
             })
-            .collect()
-    })
+        })
+        .collect()
+}
+
+fn row_words() -> &'static [RowWords] {
+    static ENGLISH: std::sync::OnceLock<Vec<RowWords>> = std::sync::OnceLock::new();
+    static CHINESE: std::sync::OnceLock<Vec<RowWords>> = std::sync::OnceLock::new();
+    match crate::i18n::active() {
+        crate::i18n::Locale::English => {
+            ENGLISH.get_or_init(|| row_words_in(crate::i18n::Locale::English))
+        }
+        crate::i18n::Locale::SimplifiedChinese => {
+            CHINESE.get_or_init(|| row_words_in(crate::i18n::Locale::SimplifiedChinese))
+        }
+    }
 }
 
 fn tier_of(fields: &RowWords, wanted: &[String]) -> Option<u8> {
@@ -1383,11 +1510,9 @@ fn tier_of(fields: &RowWords, wanted: &[String]) -> Option<u8> {
     }
     let mut best = 0u8;
     for word in wanted {
-        let at = fields.iter().position(|field| {
-            field
-                .iter()
-                .any(|candidate| candidate.starts_with(word.as_str()))
-        })?;
+        let at = fields
+            .iter()
+            .position(|field| field.iter().any(|candidate| finds(candidate, word)))?;
         best = best.max(at as u8);
     }
     Some(best)
@@ -1399,7 +1524,7 @@ pub fn search_in(query: &str, settings: &Settings, system: &System) -> Vec<&'sta
     let mut hits: Vec<(u8, usize, &'static Row)> = ROWS
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.shown_in(settings, system) || !row.needs.is_empty())
+        .filter(|(_, row)| row.searchable_in(settings, system))
         .filter_map(|(index, row)| tier_of(&fields[index], &wanted).map(|tier| (tier, index, row)))
         .collect();
     hits.sort_by_key(|(tier, index, _)| (*tier, *index));
@@ -1589,6 +1714,295 @@ mod tests {
         assert!(!row("tabs.sidebarSide").shown(&top));
     }
 
+    fn mac_system() -> System {
+        System {
+            default_browser: Some(false),
+            login_items: true,
+            calendar_source: true,
+            calendar: true,
+            app_icons: true,
+            sync_on: true,
+            webkit: true,
+            updater: true,
+            official_plugins: true,
+            official_cli: true,
+            official_ai: true,
+            global_shortcut: true,
+            top_tabs: None,
+        }
+    }
+
+    fn linux_system() -> System {
+        System {
+            app_icons: true,
+            sync_on: true,
+            updater: true,
+            official_plugins: true,
+            official_cli: true,
+            ..System::default()
+        }
+    }
+
+    fn windows_system() -> System {
+        System {
+            app_icons: true,
+            sync_on: true,
+            updater: true,
+            official_plugins: true,
+            official_ai: true,
+            ..System::default()
+        }
+    }
+
+    fn found_by_title(row: &Row, settings: &Settings, system: &System) -> bool {
+        search_in(row.title, settings, system)
+            .iter()
+            .any(|hit| hit.id == row.id)
+    }
+
+    #[test]
+    fn webkit_rows_are_searchable_on_macos_and_absent_elsewhere() {
+        use ardia_state::settings::EngineMode;
+        let mac = mac_system();
+        let other = linux_system();
+        let windows = windows_system();
+        let webkit_rows: Vec<&Row> = ROWS
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.when,
+                    When::WebKitOffered | When::AutomaticEngine | When::WebKitInUse
+                )
+            })
+            .collect();
+        assert!(webkit_rows.iter().any(|r| r.id == "general.engineMode"));
+        assert!(webkit_rows.iter().any(|r| r.id == "advanced.pageEngine"));
+        assert!(
+            webkit_rows
+                .iter()
+                .any(|r| r.id == "advanced.webKitFraudWarnings")
+        );
+        for engine_mode in [
+            EngineMode::Automatic,
+            EngineMode::Chromium,
+            EngineMode::Webkit,
+        ] {
+            let settings = Settings {
+                engine_mode,
+                ..Settings::default()
+            };
+            for r in &webkit_rows {
+                assert!(
+                    found_by_title(r, &settings, &mac),
+                    "{} on macOS ({engine_mode:?})",
+                    r.id
+                );
+                assert!(
+                    !found_by_title(r, &settings, &other),
+                    "{} on Linux/Windows ({engine_mode:?})",
+                    r.id
+                );
+                assert!(!r.available_in(&other) && !r.shown_in(&settings, &other));
+                assert!(
+                    !found_by_title(r, &settings, &windows),
+                    "{} on Windows",
+                    r.id
+                );
+            }
+            for query in ["webkit", "engine", "safari", "fairplay"] {
+                assert!(
+                    search_in(query, &settings, &other)
+                        .iter()
+                        .all(|hit| hit.available_in(&other)),
+                    "{query}"
+                );
+            }
+        }
+        let chromium = Settings {
+            engine_mode: EngineMode::Chromium,
+            ..Settings::default()
+        };
+        let page_engine = row("advanced.pageEngine");
+        assert!(!page_engine.shown_in(&chromium, &mac));
+        assert!(page_engine.searchable_in(&chromium, &mac));
+        assert!(!page_engine.searchable_in(&chromium, &other));
+    }
+
+    #[test]
+    fn rows_for_mac_only_system_features_leave_linux_and_windows() {
+        let settings = Settings::default();
+        let mac = mac_system();
+        for id in [
+            "general.defaultBrowser",
+            "general.openAtLogin",
+            "tabs.littleArdiaShortcutFromAnyApp",
+            "automations.calendarAccess",
+            "automations.meetingAlert",
+            "automations.countdown",
+            "automations.calendarPreview",
+        ] {
+            let r = row(id);
+            assert!(found_by_title(r, &settings, &mac), "{id} on macOS");
+            for other in [linux_system(), windows_system()] {
+                assert!(!r.available_in(&other), "{id} {other:?}");
+                assert!(!found_by_title(r, &settings, &other), "{id} {other:?}");
+            }
+        }
+        let no_access = System {
+            calendar: false,
+            ..mac
+        };
+        let alert = row("automations.meetingAlert");
+        assert!(!alert.shown_in(&settings, &no_access));
+        assert!(alert.searchable_in(&settings, &no_access));
+        let meeting_tabs = row("automations.groupMeetingTabs");
+        assert!(meeting_tabs.shown_in(&settings, &mac));
+        assert!(!meeting_tabs.shown_in(&settings, &no_access));
+        assert!(meeting_tabs.searchable_in(&settings, &no_access));
+        for other in [linux_system(), windows_system()] {
+            assert!(meeting_tabs.shown_in(&settings, &other), "{other:?}");
+            assert!(found_by_title(meeting_tabs, &settings, &other), "{other:?}");
+        }
+        for system in [linux_system(), windows_system()] {
+            for id in [
+                "general.version",
+                "general.autoUpdate",
+                "appearance.appIcon",
+            ] {
+                assert!(
+                    found_by_title(row(id), &settings, &system),
+                    "{id} {system:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_app_icon_row_names_where_this_platform_shows_the_icon_and_is_found_by_those_words() {
+        let settings = Settings::default();
+        let app_icon = row("appearance.appIcon");
+        assert_eq!(app_icon.description, APP_ICON_PLACES);
+        assert_eq!(APP_ICON_PLACES.contains("Dock"), cfg!(target_os = "macos"));
+        assert_eq!(
+            APP_ICON_PLACES.contains("taskbar"),
+            !cfg!(target_os = "macos")
+        );
+        for system in [mac_system(), linux_system(), windows_system()] {
+            for query in ["app icon", "dock icon", "taskbar icon", "window icon"] {
+                assert!(
+                    search_in(query, &settings, &system)
+                        .iter()
+                        .any(|hit| hit.id == app_icon.id),
+                    "{query} {system:?}"
+                );
+            }
+            assert!(app_icon.shown_in(&settings, &system), "{system:?}");
+        }
+        let without_choices = System {
+            app_icons: false,
+            ..windows_system()
+        };
+        assert!(!app_icon.available_in(&without_choices));
+        for query in ["app icon", "taskbar icon"] {
+            assert!(
+                search_in(query, &settings, &without_choices)
+                    .iter()
+                    .all(|hit| hit.id != app_icon.id),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_command_line_row_follows_its_own_plugin_entry() {
+        let settings = Settings::default();
+        let cli = row("plugins.cli");
+        let ai = row("plugins.ai");
+        assert!(found_by_title(cli, &settings, &linux_system()));
+        assert!(!found_by_title(ai, &settings, &linux_system()));
+        let windows = windows_system();
+        assert!(windows.official_plugins);
+        assert!(!found_by_title(cli, &settings, &windows));
+        assert!(!cli.shown_in(&settings, &windows));
+        assert!(found_by_title(ai, &settings, &windows));
+    }
+
+    #[test]
+    fn glass_rows_leave_search_where_liquid_glass_is_unavailable() {
+        use ardia_state::settings::InterfaceStyle;
+        let classic = Settings {
+            interface_style: InterfaceStyle::Classic,
+            ..Settings::default()
+        };
+        let system = mac_system();
+        let ids = ["appearance.interfaceStyle", "appearance.glassTint"];
+        crate::look::note_liquid_glass_available(true);
+        for id in ids {
+            assert!(found_by_title(row(id), &classic, &system), "{id}");
+        }
+        crate::look::note_liquid_glass_available(false);
+        let hidden: Vec<bool> = ids
+            .iter()
+            .map(|id| found_by_title(row(id), &classic, &system))
+            .collect();
+        crate::look::note_liquid_glass_available(true);
+        assert_eq!(hidden, [false, false]);
+    }
+
+    #[test]
+    fn every_search_hit_is_available_and_shown_rows_have_a_place_on_their_pane() {
+        use ardia_state::settings::{EngineMode, InterfaceStyle};
+        let settings_cases = [
+            Settings::default(),
+            Settings {
+                engine_mode: EngineMode::Chromium,
+                interface_style: InterfaceStyle::Classic,
+                memory_saver: false,
+                minimalism_mode: true,
+                ..Settings::default()
+            },
+            Settings {
+                tab_layout: ardia_state::model::TabLayout::Top,
+                separate_download_folders: true,
+                ..Settings::default()
+            },
+        ];
+        let systems = [
+            mac_system(),
+            linux_system(),
+            windows_system(),
+            System::default(),
+        ];
+        for glass in [true, false] {
+            crate::look::note_liquid_glass_available(glass);
+            for system in &systems {
+                for settings in &settings_cases {
+                    for r in ROWS {
+                        let found = found_by_title(r, settings, system);
+                        assert_eq!(
+                            found,
+                            r.searchable_in(settings, system),
+                            "{} glass={glass} {system:?}",
+                            r.id
+                        );
+                        if found {
+                            assert!(r.available_in(system), "{} {system:?}", r.id);
+                        }
+                        if r.shown_in(settings, system) && r.pane != Pane::Automations {
+                            assert!(
+                                crate::settings::panes::block_index(settings, system, r.pane, r.id)
+                                    .is_some(),
+                                "{} is shown but has no block {system:?}",
+                                r.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        crate::look::note_liquid_glass_available(true);
+    }
+
     #[test]
     fn platform_key_labels_and_sync_section_search() {
         use ardia_state::shortcuts::Platform::{Linux, Mac, Windows};
@@ -1600,6 +2014,12 @@ mod tests {
         assert_eq!(keys_for(quit, Mac), "Quitting with ⌘Q");
         assert_eq!(keys_for(quit, Windows), "Quitting with Ctrl+Shift+Q");
         assert_eq!(keys_for(quit, Linux), "Quitting with Ctrl+Shift+Q");
+        crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            let translated = crate::i18n::tr(quit);
+            assert_eq!(keys_for(translated, Mac), "使用 ⌘Q 退出时");
+            assert_eq!(keys_for(translated, Windows), "使用 Ctrl+Shift+Q 退出时");
+            assert_eq!(keys_for(translated, Linux), "使用 Ctrl+Shift+Q 退出时");
+        });
         assert_eq!(
             keys_for(row("appearance.ctrlTab").title, Linux),
             "Ctrl+Tab goes to"
@@ -1655,5 +2075,153 @@ mod tests {
                 .iter()
                 .all(|p| !matches!(p, crate::settings::panes::Planned::Alone(r, _) if r.inside_sync_section()))
         );
+    }
+
+    const SHOWN_AS_IS: [&str; 8] = [
+        "English",
+        "简体中文",
+        "AI",
+        "Bitbucket",
+        "Confluence",
+        "GitHub",
+        "Google Drive",
+        "Notion",
+    ];
+
+    fn row_copy(row: &Row) -> Vec<&'static str> {
+        let mut copy = vec![row.title, row.section, row.description, row.needs];
+        match row.control {
+            Control::Popup(_, options)
+            | Control::Segmented(_, options)
+            | Control::Checklist(options) => {
+                copy.extend(options.iter().map(|(_, label)| *label));
+            }
+            Control::Cards(_, cards) => {
+                copy.extend(
+                    cards
+                        .iter()
+                        .flat_map(|(_, title, caption)| [*title, *caption]),
+                );
+            }
+            Control::Button(label, _) => copy.push(label),
+            _ => {}
+        }
+        copy.retain(|text| !text.is_empty() && !SHOWN_AS_IS.contains(text));
+        copy
+    }
+
+    #[test]
+    fn every_settings_row_reads_in_simplified_chinese() {
+        let mut missing: Vec<String> = Pane::ALL
+            .iter()
+            .map(|pane| pane.title())
+            .chain(ROWS.iter().flat_map(row_copy))
+            .chain(
+                [
+                    MEMORY_SAVER,
+                    BATTERY_SAVER,
+                    AFTER_CLOSING_ACROSS,
+                    COMMAND_BAR_PLACES,
+                ]
+                .into_iter()
+                .flatten()
+                .flat_map(|(_, title, caption)| [*title, *caption])
+                .filter(|text| !text.is_empty()),
+            )
+            .filter(|text| {
+                crate::i18n::lookup(crate::i18n::Locale::SimplifiedChinese, text).is_none()
+            })
+            .map(str::to_owned)
+            .collect();
+        missing.sort();
+        missing.dedup();
+        assert!(
+            missing.is_empty(),
+            "untranslated settings copy: {missing:#?}"
+        );
+    }
+
+    #[test]
+    fn panes_read_in_english_by_default_and_in_chinese_when_chosen() {
+        let english: Vec<&str> = Pane::ALL.iter().map(|pane| pane.label()).collect();
+        assert_eq!(
+            english,
+            [
+                "General",
+                "Profiles",
+                "Tabs",
+                "Appearance",
+                "Automations",
+                "Plugins",
+                "Shortcuts",
+                "Advanced"
+            ]
+        );
+        let chinese: Vec<&str> =
+            crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+                Pane::ALL.iter().map(|pane| pane.label()).collect()
+            });
+        assert_eq!(
+            chinese,
+            [
+                "通用",
+                "个人资料",
+                "标签页",
+                "外观",
+                "自动化",
+                "插件",
+                "快捷键",
+                "高级"
+            ]
+        );
+        assert_eq!(
+            shown_keys("Open Ardia at login").as_ref(),
+            "Open Ardia at login"
+        );
+    }
+
+    #[test]
+    fn chinese_queries_find_settings_when_simplified_chinese_is_on() {
+        let settings = Settings::default();
+        let system = mac_system();
+        crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            let ids = |query: &str| -> Vec<&'static str> {
+                search_in(query, &settings, &system)
+                    .iter()
+                    .map(|row| row.id)
+                    .collect()
+            };
+            assert_eq!(ids("语言").first(), Some(&"general.language"));
+            assert!(
+                ids("下载").contains(&"general.downloadsFolder"),
+                "{:?}",
+                ids("下载")
+            );
+            assert!(ids("浏览器").contains(&"general.defaultBrowser"));
+            assert!(ids("downloads").contains(&"general.downloadsFolder"));
+            assert!(ids("language").contains(&"general.language"));
+            let title = shown_keys(row("general.downloadsFolder").title);
+            assert!(!match_ranges(&title, "下载").is_empty(), "{title}");
+        });
+    }
+
+    #[test]
+    fn english_search_ignores_chinese_translations() {
+        let settings = Settings::default();
+        let system = mac_system();
+        let english: Vec<&str> = search_in("downloads", &settings, &system)
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        let chinese: Vec<&str> =
+            crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+                search_in("downloads", &settings, &system)
+                    .iter()
+                    .map(|row| row.id)
+                    .collect()
+            });
+        assert!(english.contains(&"general.downloadsFolder"));
+        assert_eq!(english, chinese);
+        assert!(search_in("下载", &settings, &system).is_empty());
     }
 }

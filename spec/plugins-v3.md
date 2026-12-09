@@ -90,6 +90,15 @@ UI Overrides, Replace the Whole Window, Show Tabs in Its Panels, Show Its Web Pa
 | `ardia/shortcuts` | `register(command, keys, { when })`, `unregister`; event `fired`. Chords must start with Cmd, Ctrl, Alt or a function key. |
 | `ardia/chrome` | `registerSlot`, `registerDock`, `unregister`, `commands`, `notify`; event `command`. |
 
+## Bundled extensions and page scripts
+
+`contributes.extensions` and `capabilities.scripts` reach the plugin through a private loopback
+bridge. Only the extension's background service worker, its extension pages and ISOLATED-world
+content scripts get `ardiaPluginBridge` (`send`, `request`, `on`). MAIN-world scripts run in the
+page's own JavaScript, so they get no bridge and no `window.postMessage` relay, on Chromium and
+WebKit alike, the same way Chrome keeps `chrome.runtime` away from pages; a MAIN script that needs
+the plugin hands work to an ISOLATED script of its own through the DOM.
+
 ## Lifecycle
 
 `enable` spawns the runtime, loads `main`, then mounts docks, slots and shortcuts on the main thread.
@@ -100,3 +109,84 @@ still starting. Host events waiting for a plugin's VM hold at most 8 MiB; proces
 wait for room instead of piling up. Work queued on a plugin's VM counts telemetry under the consent
 in force when it was queued. Counts, timings and error kinds go to `ardia_telemetry::plugins_v3`
 with no URLs, titles or free text.
+
+## Plugin Inspector
+
+Open it with ⌥⇧⌘P on macOS or Ctrl+Alt+Shift+P on Windows and Linux (the Plugin Inspector
+command), from the command bar, or with **Open Plugin Inspector** in Settings › Plugins. It refreshes
+every 500 ms and shows, for each manifest 3 plugin:
+
+- **Processes**: every process tree its `ardia/process` host started, with PID, argv, CPU % and
+  resident memory sampled natively (`proc_pidinfo` on macOS, `/proc/<pid>/stat` and `statm` on
+  Linux, `GetProcessTimes` and `K32GetProcessMemoryInfo` on Windows; nothing is spawned), the last
+  40 lines of stdout and stderr (512 bytes each), and **Kill**. Output, argv and console lines are
+  shown as plain text with control, line-separator and bidi characters stripped.
+- **Slots & docks**: every slot contribution and dock panel it owns. Hovering a row outlines that
+  contribution in the live chrome; **Mute** hides that one contribution without stopping the plugin.
+- **Extensions**, matched **userscripts and userstyles**, and the number of live bridge clients.
+- **Console**: the newest 200 `console.*` lines (2 KB each) and **view render time**: last, average
+  and peak milliseconds per view, measured where the shell materializes it.
+- **Reload** (with the last reload's duration), **Disable**, and **Safe Mode** / **Exit Safe Mode**.
+
+## Hot reload
+
+Ardia watches the folder of every enabled plugin, including one whose last reload failed or whose
+`plugin.json` is briefly invalid or missing, so saving the fix brings it back (FSEvents with 5 ms latency on macOS, `notify` on
+Linux and Windows) and reloads once the folder has been quiet for 20 ms, or after 250 ms of
+continuous saves. A rescan compares sizes, times and content hashes, reading at most 4096 directory entries (files and folders together), skipping
+symbolic links, `.git`, `node_modules` and `target`. Files up to 256 KiB are content-hashed; a larger
+file is compared by size and time only. Scans run on the hot reload worker, never on the caller that
+enabled or stopped a plugin.
+
+| Edited | What happens |
+| --- | --- |
+| `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.json` | That plugin restarts cleanly; other plugins keep their state. |
+| `.css`, or a file a script or style declares | Userscripts and userstyles are re-read and re-applied without a restart. |
+| A file inside a bundled extension | It is restaged and reloaded through the staging, journal and rollback pipeline (`ac_extensions_reload`). |
+| `plugin.json` | The plugin reloads through discovery; a changed capability hash (which covers themes) needs a fresh review. |
+
+Each reload's duration is shown in the Inspector and counted (`plugins_v3_hot_reloads`,
+`plugins_v3_hot_reloads_over_budget` above 50 ms).
+
+## Safe Mode and Crash Guard
+
+Safe Mode restores stock chrome and pauses every manifest 3 plugin. It turns on with:
+
+- `--safe-mode` or `ARDIA_SAFE_MODE=1`;
+- Shift held while Ardia starts (macOS and Windows; hidden instances never read the keyboard);
+- the Crash Guard: `<data>/PluginsV3/crash-guard.json` records each launch and is cleared once
+  Ardia has run for 15 seconds or quits cleanly. Two launches with plugins on (a discovered plugin
+  approved for its current capabilities and turned on) that did neither,
+  within ten minutes, start the next one in Safe Mode;
+- ⌘⌥⇧R on macOS or Ctrl+Alt+Shift+R on Windows and Linux, which a focused page can't swallow
+  (it is in the engine's reserved set and is taken before the page on macOS), or three Escapes
+  while plugin chrome is showing;
+- the Plugin Inspector.
+
+Safe Mode is a sticky latch: all 35 slots and every dock are muted, plugin shortcuts pass through,
+running plugins are stopped, and enable and reload refuse, so no timer, callback or event can bring
+plugin chrome or `window.root` back. Extensions the plugins installed are turned off in every loaded
+profile (and in a profile that loads later) but never uninstalled, so their storage survives; Ardia
+records which ones it turned off in `<data>/PluginExtensions/suspended.json` and turns only those
+back on when Safe Mode ends, even after a restart. Safe Mode changes run one at a time and the latest
+request wins. A single slot can be let back in from the Inspector, and
+**Exit Safe Mode** unmutes everything and restarts every approved plugin.
+
+## Docked DevTools in plugin viewports
+
+A tab mounted only through a `TabViewport` (for example inside a replaced `window.root`) docks its
+DevTools inside that viewport: the engine's DevTools layout is applied to the viewport's own size,
+splitting it side by side or top to bottom, with only the outer corners rounded.
+
+## One `window.root` view per window
+
+A `window.root` view is mounted once for each browser window that shows it (at most 64 at a time)
+and gets a `windowId` prop, so a plugin can keep a separate layout per window and only ever show
+that window's own tabs.
+
+## Reference plugins
+
+`extras/plugins/opencode-sidechat`, `extras/plugins/kitchen-sink` and
+`extras/plugins/zen-tiling-shell`, which replaces `window.root` with a tiling shell of two to four
+live `TabViewport` panes and an embedded `NativeSlot`. Each window keeps its own panes; selecting a
+tab shows it in the focused pane, and moving pane focus activates that pane's tab.

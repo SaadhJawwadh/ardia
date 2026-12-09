@@ -268,6 +268,12 @@ void TabOp::Press(const std::string& type) {
   if (type == "mousePressed") {
     pressing_ = true;
     ++presses_;
+    if (args_.on_input_dispatched) {
+      args_.on_input_dispatched.Run(false);
+    }
+  } else if (type == "mouseReleased" && presses_ >= args_.click_count &&
+             args_.on_input_dispatched) {
+    args_.on_input_dispatched.Run(true);
   }
   base::DictValue params;
   params.Set("type", type);

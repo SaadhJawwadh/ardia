@@ -108,7 +108,6 @@ test("bangs never allow query to pick host and ? always wins across 300 random q
 });
 
 test("hash-routed sites keep distinct pageKeys and matching open tabs rank before search", () => {
-  const r = rng(606);
   const engine = BUILT_IN_ENGINES[0]!;
   for (let i = 0; i < 150; i++) {
     const a = `r${i}a`;

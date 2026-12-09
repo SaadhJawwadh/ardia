@@ -720,7 +720,7 @@ fn join_errors_for_vanished_folder_and_failed_save() {
     let (b_dir, disk) = (tmp(), Arc::new(FaultFs::default()));
     let b = engine_fs(b_dir.path(), fresh_store("join-b"), disk.clone(), "Mac B");
     let gone = pstr(&rig.folder.path().join("unplugged-drive"));
-    assert_eq!(b.enter_phrase(&gone, &words), Err(Unavailable));
+    assert_eq!(b.enter_phrase(&gone, &words), Err(FolderMissing));
     assert_eq!(b.enter_phrase(&pstr(tmp().path()), &words), Err(NoData));
     let (before, path) = (head_of(&b).id, pstr(rig.folder.path()));
     disk.fail(true);

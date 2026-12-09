@@ -6,7 +6,6 @@ use parking_lot::Mutex;
 use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::loader::{Loader, Resolver};
 use rquickjs::module::Declared;
-use rquickjs::promise::PromiseHookType;
 use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value};
 
 use crate::engine::{
@@ -398,6 +397,7 @@ impl QuickJsEngine {
         };
         let source = runtime_source(env.limits.max_nodes);
         let host_registry = env.host.clone();
+        let diagnostics = env.diagnostics.clone();
         let link = env.link;
         let epoch = env.epoch;
         engine.turn(move |ctx| {
@@ -429,8 +429,9 @@ impl QuickJsEngine {
             )?;
             native.set(
                 "log",
-                Function::new(ctx.clone(), |level: String, message: String| {
+                Function::new(ctx.clone(), move |level: String, message: String| {
                     let message = clip(message);
+                    diagnostics.log(crate::diagnostics::ConsoleLevel::parse(&level), &message);
                     match level.as_str() {
                         "error" => log::error!(target: "ardia_shell::script", "{message}"),
                         "warn" => log::warn!(target: "ardia_shell::script", "{message}"),
@@ -439,39 +440,10 @@ impl QuickJsEngine {
                     }
                 })?,
             )?;
-            native.set(
-                "isPromise",
-                Function::new(ctx.clone(), |value: Value<'_>| value.is_promise())?,
-            )?;
             ctx.globals().set("__ardiaNative", native)?;
             ctx.eval::<(), _>(source)?;
             Ok(())
         })?;
-        engine
-            .runtime
-            .set_promise_hook(Some(Box::new(|ctx, kind, promise, _parent| {
-                let method = match kind {
-                    PromiseHookType::Init => "promiseInit",
-                    PromiseHookType::Before => "promiseBefore",
-                    PromiseHookType::After => "promiseAfter",
-                    PromiseHookType::Resolve => return,
-                };
-                let saved = ctx.has_exception().then(|| ctx.catch());
-                if let Ok(h) = host(&ctx)
-                    && let Ok(callback) = h.get::<_, Function>(method)
-                {
-                    let _ = match kind {
-                        PromiseHookType::After => callback.call::<_, ()>(()),
-                        _ => callback.call::<_, ()>((promise,)),
-                    };
-                }
-                if ctx.has_exception() {
-                    let _ = ctx.catch();
-                }
-                if let Some(exc) = saved {
-                    let _ = ctx.throw(exc);
-                }
-            })));
         Ok(engine)
     }
 
@@ -494,11 +466,6 @@ impl QuickJsEngine {
                 Ok(value) => describe_value(value),
                 Err(error) => describe(&ctx, error),
             });
-            if let Ok(h) = host(&ctx)
-                && let Ok(end) = h.get::<_, Function>("endTurn")
-            {
-                let _ = end.call::<_, ()>(());
-            }
             match (result, drained) {
                 (Err(thrown), _) | (Ok(_), Err(thrown)) => Err(thrown),
                 (Ok(value), Ok(())) => Ok(value),
@@ -653,14 +620,12 @@ impl ScriptEngine for QuickJsEngine {
         generation: u64,
         handler: HandlerId,
         payload_json: &str,
-        seq: u64,
     ) -> Result<bool, ScriptError> {
         let arguments = (
             view as f64,
             generation as f64,
             handler as f64,
             payload_json.to_owned(),
-            seq as f64,
         );
         self.turn(move |ctx| {
             let dispatch: Function = ui(ctx)?.get("dispatch")?;

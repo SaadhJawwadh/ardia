@@ -8,13 +8,12 @@ use ardia_state::tabs::Tab;
 use ardia_state::{Action, TabId, WindowId};
 use ardia_theme::layout::sidebar;
 use gpui::{
-    AnyElement, App, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, RenderOnce, Styled, Window, div, prelude::*,
+    AnyElement, App, FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, RenderOnce, SharedString, Styled, Window, div, prelude::*,
 };
 
 use crate::msg::Msg;
 use crate::primitives::a11y::Accessible;
-use crate::primitives::controls::panel_shadows;
 use crate::primitives::fade_label::fade_label;
 use crate::primitives::favicon::render_favicon;
 use crate::primitives::icons::{Icon, icon};
@@ -395,61 +394,66 @@ fn member_row(c: &Chrome, tab: &Arc<Tab>) -> AnyElement {
         .into_any_element()
 }
 
-fn panel_body(c: &Chrome, folder: &TileFolder, members: &[Arc<Tab>], width: f32) -> Div {
+fn panel_body(
+    c: &Chrome,
+    folder: &TileFolder,
+    members: &[Arc<Tab>],
+    width: f32,
+) -> crate::primitives::controls::PagePanel {
     let p = *c.p;
     let menu_emit = c.emit.clone();
     let menu_folder = folder.id.clone();
     let handle = crate::sidebar::scroll_edge::handle(&panel_scroll_key(&c.window.id));
-    div()
-        .w(px(width))
-        .p(px(PANEL_PAD))
-        .rounded(px(12.))
-        .bg(p.panel)
-        .border(px(0.5))
-        .border_color(p.panel_border)
-        .shadow(panel_shadows(&p))
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .id("folder-panel-label")
-                .flex_none()
-                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                    cx.stop_propagation();
-                    menu_emit.send(
-                        Msg::Menu(Some((
-                            crate::msg::MenuTarget::TileFolderActions(menu_folder.clone()),
-                            event.position,
-                        ))),
-                        window,
-                        cx,
-                    );
-                })
-                .px(px(6.))
-                .pt(px(2.))
-                .pb(px(6.))
-                .text_size(px(c.points(11.)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_secondary)
-                .truncate()
-                .child(format!(
-                    "{} \u{00B7} {}",
-                    folder_label(folder),
-                    plural_tabs(members.len())
-                )),
-        )
-        .child(
-            div()
-                .id("folder-panel-members")
-                .debug_selector(|| "folder-panel-members".into())
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap(px(sidebar::row_gap()))
-                .overflow_y_scroll()
-                .track_scroll(&handle)
-                .children(members.iter().map(|tab| member_row(c, tab))),
-        )
+    crate::primitives::controls::glass_panel(
+        SharedString::from(format!("folder-panel-body:{}", folder.id)),
+        p.glass,
+        12.,
+        &p,
+    )
+    .w(px(width))
+    .p(px(PANEL_PAD))
+    .flex()
+    .flex_col()
+    .child(
+        div()
+            .id("folder-panel-label")
+            .flex_none()
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                menu_emit.send(
+                    Msg::Menu(Some((
+                        crate::msg::MenuTarget::TileFolderActions(menu_folder.clone()),
+                        event.position,
+                    ))),
+                    window,
+                    cx,
+                );
+            })
+            .px(px(6.))
+            .pt(px(2.))
+            .pb(px(6.))
+            .text_size(px(c.points(11.)))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text_secondary)
+            .truncate()
+            .child(format!(
+                "{} \u{00B7} {}",
+                folder_label(folder),
+                plural_tabs(members.len())
+            )),
+    )
+    .child(
+        div()
+            .id("folder-panel-members")
+            .debug_selector(|| "folder-panel-members".into())
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(sidebar::row_gap()))
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .children(members.iter().map(|tab| member_row(c, tab))),
+    )
 }
 
 pub fn panel_top(index: usize, count: usize, inner: f32, balanced: bool, grid_top: f32) -> f32 {
@@ -465,7 +469,7 @@ pub fn panel_top(index: usize, count: usize, inner: f32, balanced: bool, grid_to
 pub struct FolderPanelSlot {
     window: WindowId,
     active: Option<TabId>,
-    panels: Vec<(String, f32, Div)>,
+    panels: Vec<(String, f32, crate::primitives::controls::PagePanel)>,
     insets: (f32, f32),
     away: Vec<String>,
     left: f32,

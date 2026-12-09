@@ -45,8 +45,15 @@ struct PickerDocument {
 }
 
 #[derive(Default)]
+enum ExtensionLookup {
+    #[default]
+    Pending,
+    Resolved(Option<PathBuf>),
+}
+
+#[derive(Default)]
 pub struct BlockerBook {
-    extension: Option<Option<PathBuf>>,
+    extension: ExtensionLookup,
     loaded: HashMap<EngineProfileId, String>,
     pages: HashMap<EngineProfileId, (EngineWindowId, EngineTabId)>,
     locks: HashMap<EngineProfileId, ProfileLock>,
@@ -429,11 +436,13 @@ async fn page_loaded(
 impl AppCoordinator {
     fn blocker_extension(&self) -> Option<PathBuf> {
         let mut bridge = self.bridge.lock();
-        bridge
-            .blocker
-            .extension
-            .get_or_insert_with(bundled_extension)
-            .clone()
+        if matches!(bridge.blocker.extension, ExtensionLookup::Pending) {
+            bridge.blocker.extension = ExtensionLookup::Resolved(bundled_extension());
+        }
+        match &bridge.blocker.extension {
+            ExtensionLookup::Resolved(path) => path.clone(),
+            ExtensionLookup::Pending => None,
+        }
     }
 
     fn blocker_default_profile(&self) -> Option<EngineProfileId> {
@@ -1600,7 +1609,7 @@ impl AppCoordinator {
     }
 
     pub fn set_content_blocker_extension(&self, path: Option<PathBuf>) {
-        self.bridge.lock().blocker.extension = Some(path);
+        self.bridge.lock().blocker.extension = ExtensionLookup::Resolved(path);
     }
 
     pub fn blocker_fail_next_message(&self) {

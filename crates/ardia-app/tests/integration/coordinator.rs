@@ -1194,9 +1194,13 @@ fn prompts_resync_refusals_and_generation_guards() {
     for (refuse, expected) in [(true, 2), (false, 0)] {
         h.engine.refuse_prompt_answers(refuse);
         h.app
-            .resolve_autofill_prompt(shop.clone(), 3, "decline".into());
-        h.app
-            .resolve_password_prompt(shop.clone(), "save".into(), None, None);
+            .resolve_autofill_prompt(shop.clone(), 3, ardia_engine::AutofillPromptAction::Decline);
+        h.app.resolve_password_prompt(
+            shop.clone(),
+            ardia_engine::PasswordPromptAction::Save,
+            None,
+            None,
+        );
         h.pump();
         assert_eq!(shown(), expected);
     }
@@ -1218,13 +1222,23 @@ fn prompts_resync_refusals_and_generation_guards() {
     h.pump();
     h.engine.simulate_password_prompt(shop_et, pw(2)).unwrap();
     h.pump();
-    h.app
-        .resolve_shown_password_prompt(shop.clone(), 1, "save".into(), None, None);
+    h.app.resolve_shown_password_prompt(
+        shop.clone(),
+        1,
+        ardia_engine::PasswordPromptAction::Save,
+        None,
+        None,
+    );
     h.pump();
     assert_eq!(shown(), 1);
     assert!(h.engine.password_prompt(shop_et).unwrap().is_some());
-    h.app
-        .resolve_shown_password_prompt(shop.clone(), 2, "save".into(), None, None);
+    h.app.resolve_shown_password_prompt(
+        shop.clone(),
+        2,
+        ardia_engine::PasswordPromptAction::Save,
+        None,
+        None,
+    );
     h.pump();
     assert_eq!(shown(), 0);
 }
@@ -1599,10 +1613,10 @@ fn engine_opened_tabs_notifications_session_flush_and_imports() {
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p><DT><A HREF=\"https://imported.example/\">Imported</A></DL><p>",
     )
     .unwrap();
-    h.app.start_import(
-        format!("html:{}", file.display()),
-        ProfileId::default_profile(),
-    );
+    h.app.import_command(ardia_ui::host::ImportCommand::Start {
+        source: format!("html:{}", file.display()),
+        profile: ProfileId::default_profile(),
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
     while !h.app.import_progress().is_some_and(|p| p.finished) && Instant::now() < deadline {
         h.pump();
@@ -2875,7 +2889,11 @@ fn popups_window_focus_and_extension_install_prompts() {
     );
     assert_eq!(view.permissions, vec!["Read and change all your data"]);
     assert!(theirs.is_none());
-    h.app.resolve_extension_install("install1".into(), true);
+    h.app
+        .extension_command(ardia_ui::host::ExtensionCommand::ResolveInstall {
+            request_id: "install1".into(),
+            accepted: true,
+        });
     assert!(h.app.extension_install(&window).is_none() && h.has_resolved_install("install1", true));
 
     h.app
@@ -2898,7 +2916,11 @@ fn popups_window_focus_and_extension_install_prompts() {
         ("install2", "Dropped Extension")
     );
     assert!(h.app.extension_install(&window).is_none());
-    h.app.resolve_extension_install("install2".into(), false);
+    h.app
+        .extension_command(ardia_ui::host::ExtensionCommand::ResolveInstall {
+            request_id: "install2".into(),
+            accepted: false,
+        });
     assert!(h.app.extension_install(&other).is_none());
 
     for (req, close_kind) in [

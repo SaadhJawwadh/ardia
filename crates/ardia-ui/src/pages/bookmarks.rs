@@ -897,7 +897,7 @@ fn header(
                 .text_size(px(22.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child("Bookmarks"),
+                .child(crate::i18n::t("Bookmarks")),
         )
         .child(
             div().flex_1().flex().justify_center().child(
@@ -1572,7 +1572,7 @@ fn menu_view(
         "bookmark-menu",
         &items,
         menu.at,
-        false,
+        ctx.p.glass,
         &ctx.p,
         alternate,
         menu.open_in,

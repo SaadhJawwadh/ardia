@@ -663,6 +663,24 @@ class SyncReconcileTest(Scratch):
         self.assertEqual(result["changed"], ["chrome/l"])
         self.assertEqual(os.readlink(self.tree / "chrome/l"), "b")
 
+    def test_drop_from_base_unlinks_layer_outputs_and_prunes_empty_parents(self):
+        write(self.base / "ardia/core/old/page_script.js", "old")
+        write(self.base / "steady.cc", "steady")
+        dropped = sync_tree.drop_from_base(self.base, ["ardia/core/old/page_script.js"])
+        self.assertEqual(dropped, ["ardia/core/old/page_script.js"])
+        self.assertFalse((self.base / "ardia").exists())
+        self.assertEqual((self.base / "steady.cc").read_text(), "steady")
+
+    def test_guard_writes_refuses_overlapping_tree_and_base(self):
+        write(self.tree / "ardia/kept.cc", "kept")
+        alias = self.tmp / "tree-alias"
+        alias.symlink_to(self.tree)
+        inventory = {"files": [], "dirs": ["ardia"]}
+        for bad_base in (self.tree, self.tree / "nested", self.tree.parent, alias):
+            with self.assertRaises(SystemExit, msg=bad_base):
+                sync_tree.guard_writes(self.tree, bad_base, inventory, None)
+        self.assertEqual((self.tree / "ardia/kept.cc").read_text(), "kept")
+
 
 class SyncHydrateBaseTest(Scratch):
     def setUp(self):
@@ -766,7 +784,7 @@ class SyncHydrateBaseTest(Scratch):
                 sync_tree.main()
 
         recorded = json.loads(ledger.read_text())
-        self.assertEqual(recorded, {"paths": ["chrome/created.cc", "chrome/existing.cc"]})
+        self.assertEqual(recorded, {"paths": ["chrome/created.cc", "chrome/existing.cc"], "layer_paths": []})
         self.assertEqual((src / "chrome/created.cc").read_text(), "generated")
         self.assertEqual(
             sync_tree.hydrate_base(src, self.base, {"files": ["chrome/created.cc"], "dirs": [], "created": []}, recorded),
@@ -796,7 +814,7 @@ class SyncHydrateBaseTest(Scratch):
                 sync_tree.main()
 
         recorded = json.loads(ledger.read_text())
-        self.assertEqual(recorded, {"complete": False, "paths": ["chrome/created.cc"]})
+        self.assertEqual(recorded, {"complete": False, "paths": ["chrome/created.cc"], "layer_paths": []})
         retry_inventory = {"patches": [], "files": ["chrome/seed_created.cc"], "dirs": [], "created": [], "last": "step"}
         with patch.object(sync_tree.series_inventory, "inventory", return_value=retry_inventory), \
                 patch.object(sync_tree, "tracked_in_git", return_value=False), \
