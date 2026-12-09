@@ -699,6 +699,39 @@ impl AppCoordinator {
             .sidebar_player_tab(&state, window, profile)
     }
 
+    pub(crate) fn sidebar_players_for(&self, window: &WindowId, profile: &ProfileId) -> Vec<TabId> {
+        let state = self.store.snapshot();
+        let mut bridge = self.bridge.lock();
+        if bridge.media.book.sessions.is_empty() {
+            return Vec::new();
+        }
+        bridge.media.book.prune(&state);
+        bridge
+            .media
+            .book
+            .sidebar_player_tabs(&state, window, profile)
+    }
+
+    pub(crate) fn choose_sidebar_player_for(
+        &self,
+        window: &WindowId,
+        profile: &ProfileId,
+        tab: &TabId,
+    ) {
+        let state = self.store.snapshot();
+        let changed = self
+            .bridge
+            .lock()
+            .media
+            .book
+            .choose_sidebar_player(&state, window, profile, tab);
+        if changed {
+            self.signal.emit(HostTopics::PAGE);
+            self.touch(window.clone());
+            self.wake();
+        }
+    }
+
     pub(crate) fn media_pip_open_for(&self, tab: &TabId) -> bool {
         self.bridge.lock().media.book.pip_open.contains(tab)
     }

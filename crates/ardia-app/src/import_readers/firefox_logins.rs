@@ -237,10 +237,6 @@ fn decrypt_pbe(node: &Node, global_salt: &[u8], password: &[u8]) -> Result<Bytes
     }
 }
 
-pub fn master_key(key4: &Path, primary_password: &str) -> Result<Bytes, String> {
-    master_key_for(key4, primary_password, None)
-}
-
 pub fn master_key_for(
     key4: &Path,
     primary_password: &str,
@@ -358,10 +354,19 @@ pub struct StoredLogins {
     pub guids: std::collections::HashSet<String>,
 }
 
-pub fn logins_database(database: &Path, key: &[u8]) -> Result<StoredLogins, String> {
+pub fn logins_database(
+    database: &Path,
+    key: impl FnOnce() -> Result<Bytes, String>,
+) -> Result<StoredLogins, String> {
     let db = Snapshot::copying(database)?;
-    if !db.table_exists("loginsL") {
-        return Err("logins.db has no logins".into());
+    if !db
+        .try_table_exists("loginsL")
+        .map_err(|problem| format!("logins.db couldn't be read: {problem}"))?
+    {
+        return Ok(StoredLogins {
+            credentials: Vec::new(),
+            guids: std::collections::HashSet::new(),
+        });
     }
     let mut guids = std::collections::HashSet::new();
     for table in ["loginsL", "loginsM"] {
@@ -383,6 +388,9 @@ pub fn logins_database(database: &Path, key: &[u8]) -> Result<StoredLogins, Stri
     } else {
         String::new()
     };
+    let mut key = Some(key);
+    let mut opened: Option<Bytes> = None;
+    let mut key_problem = None;
     let mut out = Vec::new();
     db.query(
         &format!("SELECT {columns} FROM loginsL WHERE is_deleted = 0{mirror}"),
@@ -390,38 +398,60 @@ pub fn logins_database(database: &Path, key: &[u8]) -> Result<StoredLogins, Stri
             let Some(origin) = row.text("origin").filter(|o| !o.starts_with("chrome://")) else {
                 return true;
             };
-            let Some(fields) = row.text("secFields").and_then(|f| decrypt_jwe(&f, key)) else {
+            let Some(fields) = row.text("secFields") else {
                 return true;
             };
-            let Ok(secure) = serde_json::from_slice::<Value>(&fields) else {
-                return true;
-            };
-            let Some(password) = secure
-                .get("p")
-                .and_then(Value::as_str)
-                .filter(|p| !p.is_empty())
-            else {
-                return true;
-            };
-            out.push(Credential {
-                url: row
-                    .text("formActionOrigin")
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or_else(|| origin.clone()),
-                username: secure
-                    .get("u")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                password: Zeroizing::new(password.to_owned()),
-                realm: Some(origin),
-            });
+            if opened.is_none() {
+                match key.take().map(|key| key()) {
+                    Some(Ok(found)) => opened = Some(found),
+                    Some(Err(problem)) => {
+                        key_problem = Some(problem);
+                        return false;
+                    }
+                    None => return false,
+                }
+            }
+            if let Some(key) = &opened
+                && let Some(credential) =
+                    stored_credential(origin, row.text("formActionOrigin"), &fields, key)
+            {
+                out.push(credential);
+            }
             true
         },
     )?;
+    if let Some(problem) = key_problem {
+        return Err(problem);
+    }
     Ok(StoredLogins {
         credentials: out,
         guids,
+    })
+}
+
+fn stored_credential(
+    origin: String,
+    action: Option<String>,
+    sealed: &str,
+    key: &[u8],
+) -> Option<Credential> {
+    let fields = decrypt_jwe(sealed, key)?;
+    let secure = serde_json::from_slice::<Value>(&fields).ok()?;
+    let password = secure
+        .get("p")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())?;
+    Some(Credential {
+        url: action
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| origin.clone()),
+        username: secure
+            .get("u")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        password: Zeroizing::new(password.to_owned()),
+        realm: Some(origin),
     })
 }
 
@@ -433,19 +463,32 @@ fn identity(c: &Credential) -> (String, String, String) {
     )
 }
 
-fn json_entries(json: &[u8], key: &[u8]) -> Result<Vec<(Option<String>, Credential)>, String> {
+fn json_entries(
+    json: &[u8],
+    key: impl FnOnce() -> Result<Bytes, String>,
+) -> Result<Vec<(Option<String>, Credential)>, String> {
     let top: Value = serde_json::from_slice(json).map_err(|_| "logins.json is malformed")?;
     let rows = top
         .get("logins")
         .and_then(Value::as_array)
         .ok_or("logins.json is malformed")?;
-    let text = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
-    Ok(rows
+    let text = |row: &Value, field: &str| row.get(field).and_then(Value::as_str).map(str::to_owned);
+    let rows: Vec<(String, &Value)> = rows
         .iter()
         .filter_map(|row| {
             let host = text(row, "hostname").filter(|h| !h.starts_with("chrome://"))?;
-            let user = decrypt_field(&text(row, "encryptedUsername")?, key)?;
-            let password = decrypt_field(&text(row, "encryptedPassword")?, key)?;
+            Some((host, row))
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = key()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(host, row)| {
+            let user = decrypt_field(&text(row, "encryptedUsername")?, &key)?;
+            let password = decrypt_field(&text(row, "encryptedPassword")?, &key)?;
             if password.is_empty() {
                 return None;
             }
@@ -465,7 +508,8 @@ fn json_entries(json: &[u8], key: &[u8]) -> Result<Vec<(Option<String>, Credenti
 }
 
 pub fn logins_json(json: &[u8], key: &[u8]) -> Result<Vec<Credential>, String> {
-    json_entries(json, key).map(|entries| entries.into_iter().map(|(_, c)| c).collect())
+    json_entries(json, || Ok(Zeroizing::new(key.to_vec())))
+        .map(|entries| entries.into_iter().map(|(_, c)| c).collect())
 }
 
 pub fn logins(profile: &Path, primary_password: &str) -> Result<Vec<Credential>, String> {
@@ -476,15 +520,17 @@ pub fn logins(profile: &Path, primary_password: &str) -> Result<Vec<Credential>,
     if !has_json && !has_database {
         return Err("No saved logins in this profile".into());
     }
-    if !key4.exists() {
-        return Err("This profile has no key4.db".into());
-    }
+    let key_for = |label: Option<&[u8]>| {
+        if key4.exists() {
+            master_key_for(&key4, primary_password, label)
+        } else {
+            Err("This profile has no key4.db".to_owned())
+        }
+    };
     let mut stored = None;
     let mut database_failure = None;
     if has_database {
-        match master_key_for(&key4, primary_password, Some(LOGINS_DATABASE_LABEL))
-            .and_then(|key| logins_database(&database, &key))
-        {
+        match logins_database(&database, || key_for(Some(LOGINS_DATABASE_LABEL))) {
             Ok(found) => stored = Some(found),
             Err(problem) if problem == WRONG_PASSWORD => return Err(problem),
             Err(problem) => database_failure = Some(problem),
@@ -499,17 +545,24 @@ pub fn logins(profile: &Path, primary_password: &str) -> Result<Vec<Credential>,
         };
     }
     let read_json = || -> Result<Vec<(Option<String>, Credential)>, String> {
-        let key = master_key(&key4, primary_password)?;
         let data = zeroize::Zeroizing::new(
             super::read_regular(&json, super::PROFILE_FILE_BYTES).map_err(|e| e.to_string())?,
         );
-        json_entries(&data, &key)
+        json_entries(&data, || key_for(None))
     };
     let Some(stored) = stored else {
-        return read_json().map(|entries| entries.into_iter().map(|(_, c)| c).collect());
+        let entries = read_json()?;
+        if let Some(problem) = database_failure
+            && entries.is_empty()
+        {
+            return Err(problem);
+        }
+        return Ok(entries.into_iter().map(|(_, c)| c).collect());
     };
-    let Ok(entries) = read_json() else {
-        return Ok(stored.credentials);
+    let entries = match read_json() {
+        Ok(entries) => entries,
+        Err(problem) if stored.credentials.is_empty() => return Err(problem),
+        Err(_) => return Ok(stored.credentials),
     };
     let known: std::collections::HashSet<_> = stored.credentials.iter().map(identity).collect();
     let mut out = stored.credentials;
@@ -726,6 +779,115 @@ mod tests {
                 .map(|c| c.password.as_str())
                 .collect::<Vec<_>>(),
             vec!["workspace pass", "local edit", "from sync"]
+        );
+    }
+
+    fn without_the_logins_db_key() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            profile("abcd1234.default-release").join("key4.db"),
+            dir.path().join("key4.db"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn empty_logins_db(dir: &Path) {
+        crate::import_readers::sqlite::write_database(
+            &dir.join("logins.db"),
+            "CREATE TABLE loginsL (guid TEXT, origin TEXT, httpRealm TEXT, formActionOrigin TEXT, \
+             timesUsed INTEGER, timeCreated INTEGER, timeLastUsed INTEGER, secFields TEXT, \
+             is_deleted INTEGER);",
+        );
+    }
+
+    #[test]
+    fn an_empty_logins_db_needs_no_key_alone_or_beside_an_empty_logins_json() {
+        let dir = without_the_logins_db_key();
+        empty_logins_db(dir.path());
+        assert!(logins(dir.path(), "").unwrap().is_empty());
+        std::fs::write(dir.path().join("logins.json"), r#"{"logins":[]}"#).unwrap();
+        assert!(logins(dir.path(), "").unwrap().is_empty());
+        std::fs::remove_file(dir.path().join("key4.db")).unwrap();
+        assert!(logins(dir.path(), "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_logins_json_with_only_firefox_account_entries_needs_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("logins.json"),
+            r#"{"logins":[{"hostname":"chrome://FirefoxAccounts","encryptedUsername":"x","encryptedPassword":"y"}]}"#,
+        )
+        .unwrap();
+        assert!(logins(dir.path(), "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn logins_db_asks_for_its_key_once_and_only_when_a_row_needs_it() {
+        let asked = std::cell::Cell::new(0);
+        let key4 = zen_main().join("key4.db");
+        let found = logins_database(&zen_main().join("logins.db"), || {
+            asked.set(asked.get() + 1);
+            master_key_for(&key4, "", Some(LOGINS_DATABASE_LABEL))
+        })
+        .unwrap();
+        assert_eq!(asked.get(), 1);
+        assert!(!found.credentials.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        empty_logins_db(dir.path());
+        let none = logins_database(&dir.path().join("logins.db"), || {
+            asked.set(asked.get() + 1);
+            Err("no key".to_owned())
+        })
+        .unwrap();
+        assert_eq!(asked.get(), 1);
+        assert!(none.credentials.is_empty());
+    }
+
+    #[test]
+    fn a_logins_db_without_a_logins_table_holds_no_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::import_readers::sqlite::write_database(
+            &dir.path().join("logins.db"),
+            "CREATE TABLE meta (key TEXT, value TEXT);",
+        );
+        std::fs::write(dir.path().join("logins.json"), r#"{"logins":[]}"#).unwrap();
+        assert!(logins(dir.path(), "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_logins_db_fails_instead_of_reading_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("logins.db"), vec![0x5a; 4096]).unwrap();
+        assert!(logins(dir.path(), "").is_err());
+        std::fs::write(dir.path().join("logins.json"), r#"{"logins":[]}"#).unwrap();
+        assert!(logins(dir.path(), "").is_err());
+    }
+
+    #[test]
+    fn a_logins_db_without_its_key_still_fails_beside_an_empty_logins_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(zen_main().join("logins.db"), dir.path().join("logins.db")).unwrap();
+        std::fs::write(dir.path().join("logins.json"), r#"{"logins":[]}"#).unwrap();
+        assert_eq!(
+            logins(dir.path(), "").err().as_deref(),
+            Some("This profile has no key4.db")
+        );
+    }
+
+    #[test]
+    fn a_logins_db_with_logins_still_needs_its_key() {
+        let dir = without_the_logins_db_key();
+        std::fs::copy(zen_main().join("logins.db"), dir.path().join("logins.db")).unwrap();
+        assert_eq!(
+            logins(dir.path(), "").err().as_deref(),
+            Some("key4.db has no key for logins.db")
+        );
+        std::fs::write(dir.path().join("logins.json"), "{").unwrap();
+        assert_eq!(
+            logins(dir.path(), "").err().as_deref(),
+            Some("logins.json is malformed")
         );
     }
 

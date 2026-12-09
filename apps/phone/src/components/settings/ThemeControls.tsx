@@ -22,18 +22,19 @@ const CENTRE = padCentre();
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
 export function ColorPad({ theme, selected, onSelect, onChange, onCancel, blocks }: { theme: ProfileTheme; selected: number; onSelect: (index: number) => void; onChange: Change } & Cancels & Blocks) {
-  const latest = useRef({ theme, selected, onSelect, onChange, onCancel });
-  latest.current = { theme, selected, onSelect, onChange, onCancel };
+  const [size, setSize] = useState<number>(L.pad);
+  const latest = useRef({ theme, selected, size, onSelect, onChange, onCancel });
+  latest.current = { theme, selected, size, onSelect, onChange, onCancel };
   const dragging = useRef<number | null>(null);
   const pan = useMemo(() => {
     const move = (x: number, y: number, settle: boolean) => {
       const index = dragging.current;
       if (index === null) return;
-      const p = padPoint(x, y, L.pad);
+      const p = padPoint(x, y, latest.current.size);
       latest.current.onChange(withStopAt(latest.current.theme, index, p.x, p.y), settle);
     };
     const begin = (x: number, y: number) => {
-      const hit = stopAt(latest.current.theme, x, y, L.pad, L.knob / 2 + L.knobHitSlop);
+      const hit = stopAt(latest.current.theme, x, y, latest.current.size, L.knob / 2 + L.knobHitSlop);
       dragging.current = hit >= 0 ? hit : latest.current.selected;
       latest.current.onSelect(dragging.current);
       if (hit < 0) move(x, y, false);
@@ -61,43 +62,45 @@ export function ColorPad({ theme, selected, onSelect, onChange, onCancel, blocks
   }, [blocks]);
   const turn = (by: number) => onChange(turnedStop(theme, selected, by), true);
   return (
-    <GestureDetector gesture={pan}>
-      <View
-        testID="themePad"
-        accessible
-        accessibilityRole="adjustable"
-        accessibilityLabel={`Color ${selected + 1}`}
-        accessibilityValue={{ text: theme.stops[selected] ? colorHex(theme.stops[selected]!.color) : "" }}
-        accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-        onAccessibilityAction={(event) => turn(event.nativeEvent.actionName === "increment" ? L.accessibilityTurn : -L.accessibilityTurn)}
-        style={styles.pad}
-      >
-        <Svg width={L.pad} height={L.pad} pointerEvents="none">
-          <Defs>
-            <RadialGradient id="padGrey" cx="50%" cy="50%" r="50%">
-              <Stop offset="0" stopColor={CENTRE} stopOpacity={1} />
-              <Stop offset="1" stopColor={CENTRE} stopOpacity={0} />
-            </RadialGradient>
-          </Defs>
-          {WEDGES.map((wedge) => (
-            <Path key={wedge.path} d={wedge.path} fill={wedge.fill} />
+    <View onLayout={(event) => setSize(Math.min(L.pad, event.nativeEvent.layout.width))}>
+      <GestureDetector gesture={pan}>
+        <View
+          testID="themePad"
+          accessible
+          accessibilityRole="adjustable"
+          accessibilityLabel={`Color ${selected + 1}`}
+          accessibilityValue={{ text: theme.stops[selected] ? colorHex(theme.stops[selected]!.color) : "" }}
+          accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+          onAccessibilityAction={(event) => turn(event.nativeEvent.actionName === "increment" ? L.accessibilityTurn : -L.accessibilityTurn)}
+          style={[styles.pad, { width: size, height: size }]}
+        >
+          <Svg width="100%" height="100%" viewBox={`0 0 ${L.pad} ${L.pad}`} pointerEvents="none">
+            <Defs>
+              <RadialGradient id="padGrey" cx="50%" cy="50%" r="50%">
+                <Stop offset="0" stopColor={CENTRE} stopOpacity={1} />
+                <Stop offset="1" stopColor={CENTRE} stopOpacity={0} />
+              </RadialGradient>
+            </Defs>
+            {WEDGES.map((wedge) => (
+              <Path key={wedge.path} d={wedge.path} fill={wedge.fill} />
+            ))}
+            <Circle cx={L.pad / 2} cy={L.pad / 2} r={L.pad / 2} fill="url(#padGrey)" />
+          </Svg>
+          {theme.stops.map((stop, index) => (
+            <View
+              key={index}
+              pointerEvents="none"
+              style={[
+                styles.knob,
+                { left: stop.x * size - L.knob / 2, top: stop.y * size - L.knob / 2, backgroundColor: colorHex(stop.color), borderWidth: index === selected ? L.knobBorderSelected : L.knobBorder },
+              ]}
+            >
+              <View style={styles.halo} />
+            </View>
           ))}
-          <Circle cx={L.pad / 2} cy={L.pad / 2} r={L.pad / 2} fill="url(#padGrey)" />
-        </Svg>
-        {theme.stops.map((stop, index) => (
-          <View
-            key={index}
-            pointerEvents="none"
-            style={[
-              styles.knob,
-              { left: stop.x * L.pad - L.knob / 2, top: stop.y * L.pad - L.knob / 2, backgroundColor: colorHex(stop.color), borderWidth: index === selected ? L.knobBorderSelected : L.knobBorder },
-            ]}
-          >
-            <View style={styles.halo} />
-          </View>
-        ))}
-      </View>
-    </GestureDetector>
+        </View>
+      </GestureDetector>
+    </View>
   );
 }
 
@@ -286,7 +289,7 @@ export function DirectionDial({ angle, onChange, onCancel, blocks }: { angle: nu
 }
 
 const styles = StyleSheet.create({
-  pad: { width: L.pad, height: L.pad, alignSelf: "center" },
+  pad: { alignSelf: "center" },
   knob: { position: "absolute", width: L.knob, height: L.knob, borderRadius: capsule(L.knob), borderColor: ink.white },
   halo: { position: "absolute", left: -L.knobHalo - L.knobBorder, top: -L.knobHalo - L.knobBorder, right: -L.knobHalo - L.knobBorder, bottom: -L.knobHalo - L.knobBorder, borderRadius: capsule(L.knob + L.knobHalo * 2), borderWidth: StyleSheet.hairlineWidth * 2, borderColor: themeEditorInk.knobOutline },
   track: { height: L.thumb + space.s, justifyContent: "center" },

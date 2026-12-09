@@ -406,9 +406,11 @@ pub struct FieldButtons {
     pub translate: bool,
     pub zoom: bool,
     pub popups: bool,
+    pub open_in_app: bool,
     pub lock: bool,
 }
 
+#[derive(Clone)]
 pub struct FieldInputs {
     pub mode: AddressBarButtons,
     pub hovered: bool,
@@ -420,6 +422,7 @@ pub struct FieldInputs {
     pub zoomed: bool,
     pub zoom_open: bool,
     pub popups: usize,
+    pub installed_app: Option<SharedString>,
     pub insecure: bool,
 }
 
@@ -434,6 +437,7 @@ pub fn field_buttons(inputs: &FieldInputs) -> FieldButtons {
         translate: inputs.translated || (inputs.translate_offered && !quiet),
         zoom: (inputs.zoomed && !quiet) || inputs.zoom_open,
         popups: inputs.popups > 0,
+        open_in_app: inputs.installed_app.is_some(),
         lock: inputs.insecure,
     }
 }
@@ -834,6 +838,7 @@ fn address(
     );
     let reader = c.host.reader_status(&tab.id);
     let translate = c.host.translate_view(&tab.id);
+    let installed_app = c.host.installed_app(&tab.id);
     let shown = field_buttons(&FieldInputs {
         mode: c.state.settings.address_bar_buttons,
         hovered,
@@ -845,6 +850,7 @@ fn address(
         zoomed: (tab.zoom - c.state.settings.page_zoom()).abs() > 0.001,
         zoom_open: popover_is(c, &Popover::Zoom),
         popups: tab.live.blocked_popups.len(),
+        installed_app: installed_app.clone().map(SharedString::from),
         insecure,
     });
     let developer = crate::content::developer_bar::developer_mode_shown(c.state, &tab.url);
@@ -1115,6 +1121,32 @@ fn address(
                         popover_is(c, &Popover::BlockedPopups),
                         focus_first(Msg::TogglePopover(Popover::BlockedPopups)),
                     ))
+                })
+                .when_some(installed_app.filter(|_| shown.open_in_app), |this, app| {
+                    let title = crate::i18n::tf("Open in {app}", &[("app", &app)]);
+                    let activate = (!c.is_active(&tab.id)).then(|| {
+                        Msg::Store(ardia_state::Action::ActivateTab {
+                            tab: tab.id.clone(),
+                        })
+                    });
+                    let msgs = activate
+                        .into_iter()
+                        .chain([Msg::Command(SharedString::from(format!(
+                            "openInApp:{}",
+                            tab.id
+                        )))])
+                        .collect::<Vec<_>>();
+                    this.child(
+                        IconButton::new("url-open-in-app", Icon::ArrowUpRight, c.p)
+                            .selector("toolbar-open-in-app")
+                            .square(row.field_button, row.field_button_radius)
+                            .glyph(FIELD_GLYPH)
+                            .color(ink.icon)
+                            .fills(ink.hover, ink.pressed)
+                            .tooltip(title.clone(), c.p)
+                            .label(title)
+                            .on_click(send_all(c.emit, msgs)),
+                    )
                 }),
         )
         .into_any_element()
@@ -2329,14 +2361,22 @@ mod tests {
             zoomed: true,
             zoom_open: false,
             popups: 0,
+            installed_app: None,
             insecure: false,
         };
         let rest = field_buttons(&base);
         assert!(!rest.page && !rest.split && !rest.site_controls);
-        assert!(!rest.reader && !rest.translate && !rest.zoom && !rest.popups && !rest.lock);
+        assert!(
+            !rest.reader
+                && !rest.translate
+                && !rest.zoom
+                && !rest.popups
+                && !rest.open_in_app
+                && !rest.lock
+        );
         let hovered = field_buttons(&FieldInputs {
             hovered: true,
-            ..base
+            ..base.clone()
         });
         assert!(hovered.page && hovered.split && hovered.site_controls);
         assert!(hovered.reader && hovered.translate && hovered.zoom);
@@ -2345,27 +2385,35 @@ mod tests {
             in_split: true,
             popups: 2,
             insecure: true,
-            ..base
+            ..base.clone()
         });
         assert!(always.page && !always.split && always.popups && always.lock);
         let reading = field_buttons(&FieldInputs {
             reader_active: true,
             reader_available: false,
-            ..base
+            ..base.clone()
         });
         assert!(reading.reader);
         let translated = field_buttons(&FieldInputs {
             translate_offered: false,
             translated: true,
-            ..base
+            ..base.clone()
         });
         assert!(translated.translate);
         let plain_page = field_buttons(&FieldInputs {
             hovered: true,
             translate_offered: false,
-            ..base
+            ..base.clone()
         });
         assert!(!plain_page.translate);
+        let with_app = field_buttons(&FieldInputs {
+            installed_app: Some("YouTube".into()),
+            ..base
+        });
+        assert!(
+            with_app.open_in_app,
+            "the Open in App arrow shows without hover, like the popups chip"
+        );
         assert_eq!(
             translate_tooltip(&crate::site::model::TranslateView::default()),
             "Translate this page"

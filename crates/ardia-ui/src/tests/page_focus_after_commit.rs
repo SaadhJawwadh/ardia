@@ -538,6 +538,169 @@ fn a_pop_up_menu_closed_before_its_answer_arrives_retries_commit_focus(cx: &mut 
 }
 
 #[gpui::test]
+fn a_native_context_menu_keeps_commit_focus_deferred_until_its_answer_arrives(
+    cx: &mut TestAppContext,
+) {
+    let sharing = super::page_chrome_counts::sharing_on("commit-focus-menu-hold");
+    let (browser, tab) = shown_page(cx);
+    browser.host.hold_menus();
+    send(
+        &browser,
+        cx,
+        Msg::Menu(Some((
+            MenuTarget::Tab(tab.clone()),
+            point(px(60.), px(80.)),
+        ))),
+    );
+    browser.redraw(cx);
+    let _ = super::page_chrome_counts::taken(&sharing);
+    let asks = asks_after_commit(&browser, cx, &tab);
+    assert!(asks.is_empty());
+
+    let before = browser.host.page_focus_asks().len();
+    browser.host.close_menu(false);
+    frames(&browser, cx, 4);
+    assert!(
+        browser.host.page_focus_asks().split_off(before).is_empty(),
+        "AppKit's menu-closed signal lands before the answer, so the window's menu hold keeps the commit deferred"
+    );
+
+    assert!(browser.host.resolve_menu(None));
+    frames(&browser, cx, 4);
+    assert_eq!(
+        browser.host.page_focus_asks().split_off(before),
+        vec![tab],
+        "the answer drops the hold and retries the deferred commit focus once"
+    );
+    let counted = super::page_chrome_counts::taken(&sharing);
+    assert_eq!(counted("page_focus_restored_after_commit"), 1);
+    assert_eq!(counted("page_focus_after_commit_left_to_chrome"), 0);
+}
+
+#[gpui::test]
+fn a_native_context_menu_answered_while_menu_tracking_continues_retries_on_menu_closed(
+    cx: &mut TestAppContext,
+) {
+    let (browser, tab) = shown_page(cx);
+    browser.host.hold_menus();
+    send(
+        &browser,
+        cx,
+        Msg::Menu(Some((
+            MenuTarget::Tab(tab.clone()),
+            point(px(60.), px(80.)),
+        ))),
+    );
+    browser.redraw(cx);
+    let asks = asks_after_commit(&browser, cx, &tab);
+    assert!(asks.is_empty());
+
+    let before = browser.host.page_focus_asks().len();
+    assert!(browser.host.resolve_menu(None));
+    browser.host.set_native_menu_open(true);
+    frames(&browser, cx, 4);
+    assert!(
+        browser.host.page_focus_asks().split_off(before).is_empty(),
+        "an answer that arrives while AppKit still tracks a menu keeps the commit deferred"
+    );
+
+    browser.host.close_menu(false);
+    frames(&browser, cx, 4);
+    assert_eq!(
+        browser.host.page_focus_asks().split_off(before),
+        vec![tab],
+        "the later menu-closed signal retries the deferred commit focus"
+    );
+}
+
+#[gpui::test]
+fn a_window_closed_with_deferred_commit_focus_counts_it_left_to_chrome_once(
+    cx: &mut TestAppContext,
+) {
+    let sharing = super::page_chrome_counts::sharing_on("commit-focus-menu-closed-window");
+    let (browser, tab) = shown_page(cx);
+    send(
+        &browser,
+        cx,
+        Msg::Menu(Some((
+            MenuTarget::Tab(tab.clone()),
+            point(px(60.), px(80.)),
+        ))),
+    );
+    browser.redraw(cx);
+    let _ = super::page_chrome_counts::taken(&sharing);
+    let asks = asks_after_commit(&browser, cx, &tab);
+    assert!(asks.is_empty());
+    let asks = asks_after_commit(&browser, cx, &tab);
+    assert!(asks.is_empty());
+    let counted = super::page_chrome_counts::taken(&sharing);
+    assert_eq!(
+        counted("page_focus_after_commit_left_to_chrome"),
+        0,
+        "the open menu defers the commits instead of dropping them"
+    );
+
+    browser.act(
+        cx,
+        Action::CloseWindow {
+            window: browser.window.clone(),
+        },
+    );
+    assert!(browser.handle.read_with(cx, |_, _| ()).is_err());
+    let counted = super::page_chrome_counts::taken(&sharing);
+    assert_eq!(
+        counted("page_focus_after_commit_left_to_chrome"),
+        1,
+        "closing the window counts the tab's deferred commit focus as left to chrome once"
+    );
+    assert_eq!(counted("page_focus_restored_after_commit"), 0);
+}
+
+#[gpui::test]
+fn a_window_closed_while_a_menu_retry_waits_for_frames_counts_it_left_to_chrome_once(
+    cx: &mut TestAppContext,
+) {
+    let sharing = super::page_chrome_counts::sharing_on("commit-focus-menu-retry-closed-window");
+    let (browser, tab) = shown_page(cx);
+    send(
+        &browser,
+        cx,
+        Msg::Menu(Some((
+            MenuTarget::Tab(tab.clone()),
+            point(px(60.), px(80.)),
+        ))),
+    );
+    browser.redraw(cx);
+    let _ = super::page_chrome_counts::taken(&sharing);
+    let asks = asks_after_commit(&browser, cx, &tab);
+    assert!(asks.is_empty());
+
+    let before = browser.host.page_focus_asks().len();
+    send(&browser, cx, Msg::CloseOverlays);
+    browser.redraw(cx);
+    assert!(browser.view(cx, |view| view.ui().menu.is_none()));
+    assert!(
+        browser.host.page_focus_asks().split_off(before).is_empty(),
+        "the retried commit focus still waits out its two frames"
+    );
+
+    browser.act(
+        cx,
+        Action::CloseWindow {
+            window: browser.window.clone(),
+        },
+    );
+    assert!(browser.handle.read_with(cx, |_, _| ()).is_err());
+    let counted = super::page_chrome_counts::taken(&sharing);
+    assert_eq!(
+        counted("page_focus_after_commit_left_to_chrome"),
+        1,
+        "closing the window mid-retry counts the retried tab as left to chrome once"
+    );
+    assert_eq!(counted("page_focus_restored_after_commit"), 0);
+}
+
+#[gpui::test]
 fn peek_keeps_its_source_page_out_and_refocuses_its_own_page(cx: &mut TestAppContext) {
     let (browser, source) = shown_page(cx);
     browser.act(

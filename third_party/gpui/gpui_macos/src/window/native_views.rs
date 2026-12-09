@@ -3348,7 +3348,7 @@ mod tests {
             glass_occluders(&scene),
             2.,
             [0., 0., 400., 300.],
-            None,
+            gpui::BackdropAppearance::Dark,
         );
         let effects = EffectLayout::new(&scene.visual_effect_regions, 2., [0., 0., 400., 300.]);
         assert!(!effects.is_empty());
@@ -3420,7 +3420,7 @@ mod tests {
             glass_occluders(scene),
             2.,
             [0., 0., 800., 600.],
-            None,
+            gpui::BackdropAppearance::Dark,
             true,
         );
         let glass = layout.units(&["glass a", "glass b"], &["first group", "second group"]);

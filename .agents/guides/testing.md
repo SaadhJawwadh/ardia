@@ -375,6 +375,12 @@ because a process per test costs about 60 ms there and cancels out the paralleli
 sweep that runs for a minute holds one core while every other test finishes around it. Split such a sweep into one test
 per case or part, with a test that proves the parts still cover every case (`config_matrix`,
 `nested_fold` and `command_routes` show the pattern). Windows runs `race_lab::` chunks first and two at a time.
+The 4-vCPU Windows runner is the slowest GPUI lane, so `GPUI Windows (x64)` runs as matrix shards: every
+shard builds the same test binaries with the same flags, lists the same chunks and runs chunk `k` of every
+`n` (`--shard k/n`), shard 1 also runs the doctests, the full-run `gpui_windows` checks and saves the cache,
+and the last shard runs the attached harnesses. The `GPUI Windows shards` job then checks the shard reports:
+one report from every shard, one shared test inventory, and every listed test passed on exactly one shard.
+A chunk that takes a minute or more prints its test names.
 macOS runs `webkit_native`, `webkit_tab_stores` and each `scale` part (`ARDIA_SCALE_PART`: owner with
 4x, auto-hiding sidebar, tabs on top) in a lane of its own beside nextest, runs the
 other standalone harnesses after it one at a time, and runs Clippy beside the test build into

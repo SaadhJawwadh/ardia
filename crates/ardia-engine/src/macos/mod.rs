@@ -609,6 +609,10 @@ impl MacEngine {
         unsafe { ffi::ardia_bridge_reports_profile_acquisition() }
     }
 
+    pub fn supports_native_display_picker(&self) -> bool {
+        unsafe { ffi::ardia_bridge_supports_native_display_picker() }
+    }
+
     pub fn on_profile_acquired(&self, acquired: impl FnOnce(&Path) -> i32 + 'static) {
         PROFILE_ACQUIRED.with(|slot| *slot.borrow_mut() = Some(Box::new(acquired)));
         unsafe { ffi::ardia_bridge_set_profile_acquired(Some(profile_acquired)) };
@@ -628,7 +632,11 @@ impl MacEngine {
         if options.background {
             platform::install_background_guard()?;
         }
-        self.run_with_args(&options.to_args())
+        let mut launch_options = options.clone();
+        if launch_options.native_share_picker && !self.supports_native_display_picker() {
+            launch_options.native_share_picker = false;
+        }
+        self.run_with_args(&launch_options.to_args())
     }
 
     pub fn resolves_service(&self, name: &str) -> bool {
@@ -960,6 +968,13 @@ impl BrowserEngine for MacEngine {
         self.engine_async(&json!({ "op": "endTracing", "keep": keep }), |c| {
             field(&payload(c)?, "path")
         })
+    }
+
+    fn pick_native_display_source(&self, window: bool) -> Reply<Option<String>> {
+        self.engine_async(
+            &json!({ "op": "pickNativeDisplaySource", "window": window }),
+            |c| field(&payload(c)?, "source"),
+        )
     }
 
     fn default_profile(&self) -> EngineResult<EngineProfileId> {

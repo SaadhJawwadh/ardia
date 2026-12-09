@@ -367,6 +367,10 @@ pub fn open_regular(path: &std::path::Path) -> std::io::Result<(std::fs::File, s
     Ok((file, meta))
 }
 
+pub fn confirmed_absent(path: &std::path::Path) -> bool {
+    matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub fn read_regular(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let (file, _) = open_regular(path)?;

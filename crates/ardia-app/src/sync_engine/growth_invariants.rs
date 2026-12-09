@@ -11,7 +11,7 @@ use ardia_state::model::TabPin;
 use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::sync::{ProfileLink, SyncDoc};
-use ardia_state::sync_engine::apply_batches::{ApplyBatch, NATIVE_SAVE_MS, chunks_of};
+use ardia_state::sync_engine::apply_batches::{ApplyBatch, NATIVE_SAVE_MS, Step, chunks_of};
 use ardia_state::sync_engine::scope::{
     Adapter, ApplyRecords, ExtractContext, Extraction, ScopeOptions, ScopeState, SyncRecord,
     SyncScopeArgs, sync_scope,
@@ -1213,6 +1213,90 @@ fn upgrading_bloated_store_collapses_50_duplicate_batches_to_o1() {
     invariants::check_growth_bound(&samples, &GrowthLimits::strict_settled(2, 1)).unwrap();
     reopened.shutdown();
 
+    let mut legacy_scope = ScopeState {
+        joined: true,
+        applying: Some(duplicate_history_batches(50, 40, now)),
+        ..ScopeState::default()
+    };
+    hold_unapplied_history(&mut legacy_scope, &dup_batches[0].k);
+    let legacy = migrate_legacy_scope(legacy_scope, "Legacy Upgrade");
+    let after_migrate = sample_of(0, &legacy.engine, Some(legacy.vault.path()));
+    assert_eq!(
+        after_migrate.applying_batches, 1,
+        "legacy migration must collapse 50 duplicate batches to 1 before installing generation 1"
+    );
+    assert_eq!(after_migrate.applying_steps, 40);
+    assert!(
+        after_migrate.snapshot_bytes * 5 < legacy.sealed_bytes,
+        "migrated snapshot ({}) should be far smaller than bloated legacy state ({})",
+        after_migrate.snapshot_bytes,
+        legacy.sealed_bytes
+    );
+    legacy.cycles_stay_flat();
+}
+
+fn growing_history_batches(count: usize, first_keys: usize, now: i64) -> Vec<ApplyBatch> {
+    let step = |i: usize| {
+        let to = canonical(
+            &json!({ "t": format!("Growing {i} {}", "x".repeat(512)), "n": 1, "vt": [now - i as i64] }),
+        );
+        (
+            format!("h:https://growing.example.com/item-{i:04}"),
+            (None, Some(to)),
+        )
+    };
+    (0..count)
+        .map(|n| ApplyBatch {
+            id: now - (count as i64) + n as i64,
+            p: "h:".into(),
+            l: "a-0.2.50-launch".into(),
+            at: now - (count as i64) + n as i64,
+            done: None,
+            r: None,
+            f: Some(1),
+            ok: None,
+            cut: None,
+            k: (0..first_keys + n).map(step).collect(),
+            settled: HashSet::new(),
+            superseded: HashSet::new(),
+        })
+        .collect()
+}
+
+fn hold_unapplied_history(state: &mut ScopeState, steps: &IndexMap<String, Step>) {
+    for (key, (_, to)) in steps {
+        state.put_record(
+            key,
+            SyncRecord {
+                h: "0mwwsalis.0000.REMOTE".into(),
+                v: serde_json::from_str(to.as_deref().unwrap()).unwrap(),
+                o: ("REMOTE".into(), 1),
+            },
+        );
+        state.unapplied.push(key.clone());
+    }
+}
+
+struct LegacyMigration {
+    engine: Arc<SyncEngine>,
+    sealed_bytes: u64,
+    vault: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+}
+
+impl LegacyMigration {
+    fn cycles_stay_flat(self) {
+        let mut samples = Vec::new();
+        for cycle in 1..=CYCLES {
+            self.engine.run_cycle_now(false, false);
+            samples.push(sample_of(cycle, &self.engine, Some(self.vault.path())));
+        }
+        invariants::check_growth_bound(&samples, &GrowthLimits::strict_settled(2, 1)).unwrap();
+        self.engine.shutdown();
+    }
+}
+
+fn migrate_legacy_scope(legacy_scope: ScopeState, name: &str) -> LegacyMigration {
     let legacy_dir = tempfile::tempdir().unwrap();
     let legacy_vault = tempfile::tempdir().unwrap();
     let entropy = [23u8; 32];
@@ -1245,22 +1329,6 @@ fn upgrading_bloated_store_collapses_50_duplicate_batches_to_o1() {
     )
     .unwrap();
 
-    let mut legacy_scope = ScopeState {
-        joined: true,
-        applying: Some(duplicate_history_batches(50, 40, now)),
-        ..ScopeState::default()
-    };
-    for (key, (_, to)) in &dup_batches[0].k {
-        legacy_scope.put_record(
-            key,
-            SyncRecord {
-                h: "0mwwsalis.0000.REMOTE".into(),
-                v: serde_json::from_str(to.as_deref().unwrap()).unwrap(),
-                o: ("REMOTE".into(), 1),
-            },
-        );
-        legacy_scope.unapplied.push(key.clone());
-    }
     let checkpoint = json!({
         "version": 1,
         "device": device,
@@ -1276,37 +1344,50 @@ fn upgrading_bloated_store_collapses_50_duplicate_batches_to_o1() {
     let encoded_legacy = base64::engine::general_purpose::STANDARD.encode(&sealed);
     std::fs::write(legacy_dir.path().join("sync-state.nns"), &encoded_legacy).unwrap();
 
-    let migrated_store = fresh_store("Legacy Upgrade");
-    let migrated_data = Arc::new(Mutex::new(EngineData::default()));
-    let (migrated, _fake) = reopen_node(
+    let (engine, _fake) = reopen_node(
         legacy_dir.path(),
-        migrated_store,
-        migrated_data,
-        "Legacy Upgrade",
+        fresh_store(name),
+        Arc::new(Mutex::new(EngineData::default())),
+        name,
         "migrated-launch",
         &["ac_history_add"],
         &[],
     );
-    let after_migrate = sample_of(0, &migrated, Some(legacy_vault.path()));
-    assert_eq!(
-        after_migrate.applying_batches, 1,
-        "legacy migration must collapse 50 duplicate batches to 1 before installing generation 1"
-    );
-    assert_eq!(after_migrate.applying_steps, 40);
-    assert!(
-        after_migrate.snapshot_bytes * 5 < encoded_legacy.len() as u64,
-        "migrated snapshot ({}) should be far smaller than bloated legacy state ({})",
-        after_migrate.snapshot_bytes,
-        encoded_legacy.len()
-    );
-
-    let mut migrated_samples = Vec::new();
-    for cycle in 1..=CYCLES {
-        migrated.run_cycle_now(false, false);
-        migrated_samples.push(sample_of(cycle, &migrated, Some(legacy_vault.path())));
+    LegacyMigration {
+        engine,
+        sealed_bytes: encoded_legacy.len() as u64,
+        vault: legacy_vault,
+        _dir: legacy_dir,
     }
-    invariants::check_growth_bound(&migrated_samples, &GrowthLimits::strict_settled(2, 1)).unwrap();
-    migrated.shutdown();
+}
+
+#[test]
+fn upgrading_from_a_legacy_state_bloated_by_a_growing_failing_set_keeps_one_step_per_change() {
+    reset_monotonic();
+    let now = ardia_state::store::now_ms();
+    let batches = growing_history_batches(200, 40, now);
+    let distinct = batches.last().unwrap().k.len();
+    let mut legacy_scope = ScopeState {
+        joined: true,
+        ..ScopeState::default()
+    };
+    hold_unapplied_history(&mut legacy_scope, &batches.last().unwrap().k);
+    let bloated_steps: usize = batches.iter().map(|b| b.k.len()).sum();
+    legacy_scope.applying = Some(batches);
+    let legacy = migrate_legacy_scope(legacy_scope, "Growing Legacy Upgrade");
+    let after_migrate = sample_of(0, &legacy.engine, Some(legacy.vault.path()));
+    assert!(bloated_steps > 50 * distinct);
+    assert_eq!(
+        after_migrate.applying_steps, distinct,
+        "a legacy state whose failing set grew every cycle must keep one step per key change, not one per cycle"
+    );
+    assert!(
+        after_migrate.snapshot_bytes * 20 < legacy.sealed_bytes,
+        "migrated snapshot ({}) should be far smaller than the bloated legacy state ({})",
+        after_migrate.snapshot_bytes,
+        legacy.sealed_bytes
+    );
+    legacy.cycles_stay_flat();
 }
 
 struct RefusingWrapper {

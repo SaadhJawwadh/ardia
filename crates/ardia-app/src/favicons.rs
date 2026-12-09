@@ -134,13 +134,24 @@ pub fn svg_theme(bytes: &[u8]) -> Option<IconTheme> {
     }))
 }
 
+pub fn is_avif(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let declared = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let header = &bytes[..declared.clamp(16, bytes.len())];
+    let (compatible, _) = header[16..].as_chunks::<4>();
+    std::iter::once(&header[8..12])
+        .chain(compatible.iter().map(|brand| brand.as_slice()))
+        .any(|brand| brand == b"avif" || brand == b"avis")
+}
+
 fn bounded_raster(bytes: &[u8]) -> Option<image::RgbaImage> {
-    let raster = match sniff(bytes)? {
-        ImageFormat::Svg => return svg_raster(bytes, ICON_RASTER_SIDE),
-        _ => {
-            let icon = decode(bytes)?;
-            image::RgbaImage::from_raw(icon.width as u32, icon.height as u32, icon.rgba)?
-        }
+    let raster = match sniff(bytes) {
+        Some(ImageFormat::Svg) => return svg_raster(bytes, ICON_RASTER_SIDE),
+        Some(_) => decoded_raster(bytes)?,
+        None if is_avif(bytes) => decoded_raster(bytes)?,
+        None => return None,
     };
     let (width, height) = raster.dimensions();
     if width <= ICON_RASTER_SIDE && height <= ICON_RASTER_SIDE {
@@ -149,6 +160,11 @@ fn bounded_raster(bytes: &[u8]) -> Option<image::RgbaImage> {
     let scale = ICON_RASTER_SIDE as f32 / width.max(height) as f32;
     let fit = |extent: u32| ((extent as f32 * scale).round() as u32).clamp(1, ICON_RASTER_SIDE);
     Some(downscaled(&raster, fit(width), fit(height)))
+}
+
+fn decoded_raster(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let icon = decode(bytes)?;
+    image::RgbaImage::from_raw(icon.width as u32, icon.height as u32, icon.rgba)
 }
 
 pub fn downscaled(raster: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
@@ -1106,6 +1122,38 @@ pub(crate) mod tests {
     fn decoded_side(entry: &IconEntry) -> (u32, u32) {
         let image = image::load_from_memory(&entry.image.bytes).expect("a png");
         (image.width(), image.height())
+    }
+
+    #[test]
+    fn avif_is_told_apart_by_its_ftyp_brands() {
+        let avif = include_bytes!("../tests/fixtures/artwork-16x9.avif");
+        assert!(is_avif(avif));
+        assert_eq!(sniff(avif), None, "gpui has no AVIF format of its own");
+        let mut heic = avif.to_vec();
+        heic[8..12].copy_from_slice(b"heic");
+        let declared = u32::from_be_bytes([heic[0], heic[1], heic[2], heic[3]]) as usize;
+        for at in (16..declared.min(heic.len())).step_by(4) {
+            heic[at..at + 4].copy_from_slice(b"mif1");
+        }
+        assert!(!is_avif(&heic));
+        assert!(!is_avif(b"short"));
+        assert!(!is_avif(&[0u8; 64]));
+        let mut huge_box = avif.to_vec();
+        huge_box[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(
+            is_avif(&huge_box),
+            "a box size past the end reads what is there"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_avif_icon_decodes_like_the_engine_accepts_it() {
+        let avif = include_bytes!("../tests/fixtures/artwork-16x9.avif");
+        let entry = prepare(avif).expect("the engine hands AVIF icons over, so they must decode");
+        let (width, height) = decoded_side(&entry);
+        assert_eq!(width, ICON_RASTER_SIDE);
+        assert!(height < width);
     }
 
     #[test]

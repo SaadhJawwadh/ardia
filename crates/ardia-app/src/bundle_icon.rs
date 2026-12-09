@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use sha2::{Digest, Sha256};
@@ -456,13 +456,26 @@ pub struct Planned {
     pub identity: IconIdentity,
 }
 
+pub struct Turn<'a> {
+    _held: MutexGuard<'a, ()>,
+}
+
+impl<'a> Turn<'a> {
+    pub fn of(lock: &'a Mutex<()>) -> Self {
+        Turn {
+            _held: lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        }
+    }
+}
+
 pub trait IconDisk: Send + Sync {
     fn written(&self) -> Vec<(String, String)>;
     fn remember(&self, written: Vec<(String, String)>);
     fn probe(&self) -> IconProbe;
     fn writable(&self) -> bool;
     fn identity(&self) -> IconIdentity;
-    fn set_icon(&self, id: Option<&str>, planned: &Planned) -> bool;
+    fn exclusive(&self) -> Turn<'_>;
+    fn set_icon(&self, turn: &Turn<'_>, id: Option<&str>, planned: &Planned) -> bool;
     fn reregister(&self) -> Registration {
         Registration::Registered
     }
@@ -545,6 +558,10 @@ impl BundleIconWriter {
         if !self.claim(ticket) {
             return None;
         }
+        let exclusive = self.disk.exclusive();
+        if !self.claim(ticket) {
+            return None;
+        }
         let probe = self.disk.probe();
         let disk = disk_of_probe(&probe, &self.disk.written());
         let planned = Planned {
@@ -562,18 +579,19 @@ impl BundleIconWriter {
         let ok = match step {
             Step::Keep => true,
             Step::Write => {
-                let ok = can_write && self.disk.set_icon(Some(shown), &planned);
+                let ok = can_write && self.disk.set_icon(&exclusive, Some(shown), &planned);
                 if ok && let IconProbe::Valid(written) = self.disk.probe() {
                     self.disk
                         .remember(remembered(&self.disk.written(), &written, shown));
                 }
                 ok
             }
-            Step::Clear => can_write && self.disk.set_icon(None, &planned),
+            Step::Clear => can_write && self.disk.set_icon(&exclusive, None, &planned),
         };
         let moved = !ok
             && can_write
             && (self.disk.probe() != *probe || self.disk.identity() != planned.identity);
+        drop(exclusive);
         let mut waiting = self.pick.lock().unwrap_or_else(|p| p.into_inner());
         if self.claim(ticket) && *waiting == pick && !moved {
             let landed = pick_landed(step, ok, shown, seen.as_deref());
@@ -721,6 +739,8 @@ mod tests {
         on_identity: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         finder_touches: Mutex<Option<String>>,
         touched: Mutex<Option<String>>,
+        turn: Mutex<()>,
+        queued: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     }
 
     impl IconDisk for FakeDisk {
@@ -761,7 +781,13 @@ mod tests {
             }
             identity
         }
-        fn set_icon(&self, id: Option<&str>, planned: &Planned) -> bool {
+        fn exclusive(&self) -> Turn<'_> {
+            if let Some(queued) = self.queued.lock().unwrap().take() {
+                queued.send(()).unwrap();
+            }
+            Turn::of(&self.turn)
+        }
+        fn set_icon(&self, _turn: &Turn<'_>, id: Option<&str>, planned: &Planned) -> bool {
             if let Some(users) = self.finder_races.lock().unwrap().take() {
                 self.damaged.store(false, Ordering::SeqCst);
                 *self.icon.lock().unwrap() = Some(users);
@@ -826,12 +852,73 @@ mod tests {
             on_identity: Mutex::new(None),
             finder_touches: Mutex::new(None),
             touched: Mutex::new(None),
+            turn: Mutex::new(()),
+            queued: Mutex::new(None),
         })
     }
 
     fn sync(writer: &BundleIconWriter, shown: &str, chosen: bool) -> Option<Step> {
         let t = writer.ticket(chosen.then_some(shown));
         writer.sync_now(t, shown).map(|s| s.step)
+    }
+
+    #[test]
+    fn a_sync_queued_behind_another_icon_write_plans_after_that_write_lands() {
+        let disk = fake(None, true);
+        let writer = BundleIconWriter::new(disk.clone());
+        let held = disk.exclusive();
+        let (queued, waiting) = std::sync::mpsc::channel();
+        *disk.queued.lock().unwrap() = Some(queued);
+        let ticket = writer.ticket(Some("noir"));
+        let synced = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| writer.sync_now(ticket, "noir"));
+            waiting.recv().unwrap();
+            *disk.icon.lock().unwrap() = Some("plum".into());
+            disk.remember(remembered(&[], "fp-plum", "plum"));
+            drop(held);
+            worker.join().unwrap()
+        });
+        assert_eq!(
+            synced,
+            Some(Synced {
+                step: Step::Write,
+                ok: true
+            })
+        );
+        assert_eq!(*disk.icon.lock().unwrap(), Some("noir".into()));
+        assert_eq!(writer.state_now("noir"), "picked");
+        assert_eq!(writer.waiting_pick(), None);
+    }
+
+    #[test]
+    fn a_superseded_sync_never_waits_for_or_writes_after_the_icon_lock() {
+        let disk = fake(None, true);
+        let writer = BundleIconWriter::new(disk.clone());
+        let (queued, untouched) = std::sync::mpsc::channel();
+        *disk.queued.lock().unwrap() = Some(queued);
+        let stale = writer.ticket(Some("plum"));
+        writer.ticket(Some("noir"));
+        assert_eq!(writer.sync_now(stale, "plum"), None);
+        assert!(untouched.try_recv().is_err());
+        assert!(disk.queued.lock().unwrap().take().is_some());
+
+        let held = disk.exclusive();
+        let (queued, waiting) = std::sync::mpsc::channel();
+        *disk.queued.lock().unwrap() = Some(queued);
+        let ticket = writer.ticket(Some("plum"));
+        let synced = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| writer.sync_now(ticket, "plum"));
+            waiting.recv().unwrap();
+            writer.ticket(Some("noir"));
+            drop(held);
+            worker.join().unwrap()
+        });
+        assert_eq!(synced, None);
+        assert_eq!(*disk.icon.lock().unwrap(), None);
+        assert_eq!(
+            writer.waiting_pick().map(|pick| pick.id),
+            Some("noir".into())
+        );
     }
 
     #[test]

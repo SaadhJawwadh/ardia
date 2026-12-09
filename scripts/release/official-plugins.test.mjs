@@ -32,7 +32,8 @@ function scratch({ pluginVersion = "0.3.0", link = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ac-pin-"));
   const artifacts = join(dir, "artifacts");
   mkdirSync(artifacts);
-  tarball(artifacts, "cli-plugin-0.3.0-macos-arm64.tar.gz", "cli", { "plugin.json": JSON.stringify({ manifest: 1, name: "cli", version: pluginVersion, programs: [{ name: "ardia", path: "bin/ardia" }] }), "bin/ardia": "#!/bin/sh\necho ardia 0.3.0\n" }, link ? (top) => symlinkSync("/etc/passwd", join(top, "bin/evil")) : undefined);
+  tarball(artifacts, "cli-plugin-0.3.0-macos-arm64.tar.gz", "cli", { "plugin.json": JSON.stringify({ manifest: 3, id: "cli", version: pluginVersion, contributes: { programs: [{ name: "ardia", path: "bin/ardia", claim: true }] } }), "bin/ardia": "#!/bin/sh\necho ardia 0.3.0\n" }, link ? (top) => symlinkSync("/etc/passwd", join(top, "bin/evil")) : undefined);
+  tarball(artifacts, "cli-plugin-0.3.0-linux-x64.tar.gz", "cli", { "plugin.json": JSON.stringify({ manifest: 3, id: "cli", version: "0.3.0", contributes: { programs: [{ name: "ardia", path: "bin/ardia", claim: true }] } }), "bin/ardia": "#!/bin/sh\necho ardia 0.3.0\n" });
   tarball(artifacts, "ardia-cli-0.3.0-linux-x64.tar.gz", "ardia-cli-0.3.0", { "bin/ardia": "#!/bin/sh\necho ardia 0.3.0\n", "python/README": "python" });
   writeFileSync(join(artifacts, "install.sh"), readFileSync(join(root, "apps/cli/install.sh")));
   const pin = join(dir, "pin.json");
@@ -43,7 +44,8 @@ function scratch({ pluginVersion = "0.3.0", link = false } = {}) {
     release: "https://github.com/ardia-browser/plugins/releases/download/cli-v0.3.0",
     artifacts: {
       "macos-arm64": { file: "cli-plugin-0.3.0-macos-arm64.tar.gz", sha256: null },
-      "linux-x64": { file: "ardia-cli-0.3.0-linux-x64.tar.gz", sha256: null },
+      "linux-x64": { file: "cli-plugin-0.3.0-linux-x64.tar.gz", sha256: null },
+      "linux-x64-standalone": { file: "ardia-cli-0.3.0-linux-x64.tar.gz", sha256: null },
       installer: { file: "install.sh", sha256: null },
     },
   });
@@ -94,6 +96,43 @@ test("Linux gets the pinned command under the app's version, the name its engine
   assert.ok(names.includes("ardia-cli-0.2.48/bin/ardia"), names.join(" "));
   assert.ok(names.every((n) => n.startsWith("ardia-cli-0.2.48")), names.join(" "));
   assert.match(readFileSync(`${out}.sha256`, "utf8"), /^[0-9a-f]{64} {2}ardia-cli-0\.2\.48-linux-x64\.tar\.gz\n$/);
+});
+
+test("Install's linux-x64 plugin folder and the Linux package's standalone command are separate pins, each checked for its own layout", () => {
+  const cli = realPin.plugins.find((plugin) => plugin.name === "cli");
+  assert.equal(cli.artifacts["linux-x64"].file, `cli-plugin-${cli.version}-linux-x64.tar.gz`, "Settings › Plugins installs linux-x64 as a manifest 3 plugin folder");
+  assert.equal(cli.artifacts["linux-x64-standalone"].file, `ardia-cli-${cli.version}-linux-x64.tar.gz`, "linux-cli bundles the standalone command");
+  const { dir, artifacts, pin } = scratch();
+  run(["--pin", pin, "--from", artifacts, "pin", "cli", "0.3.0"]);
+  run(["--pin", pin, "--from", artifacts, "fetch", "cli", "linux-x64", join(dir, "plugin.tar.gz")]);
+  const names = execFileSync("tar", ["-tzf", join(dir, "plugin.tar.gz")], { encoding: "utf8" }).trim().split("\n");
+  assert.ok(names.includes("cli/plugin.json"), names.join(" "));
+  const swapped = JSON.parse(readFileSync(pin, "utf8"));
+  const [plugin, standalone] = [swapped.plugins[0].artifacts["linux-x64"], swapped.plugins[0].artifacts["linux-x64-standalone"]];
+  swapped.plugins[0].artifacts["linux-x64"] = standalone;
+  swapped.plugins[0].artifacts["linux-x64-standalone"] = plugin;
+  writeFileSync(pin, JSON.stringify(swapped));
+  assert.match(run(["--pin", pin, "--from", artifacts, "fetch", "cli", "linux-x64", join(dir, "swapped.tar.gz")], { ok: false }), /ardia-cli-0\.3\.0-linux-x64\.tar\.gz, pinned as cli's linux-x64 .* has 'ardia-cli-0\.3\.0' outside cli\//);
+  assert.match(run(["--pin", pin, "--from", artifacts, "linux-cli", "0.2.48", join(dir, "ardia-cli-0.2.48-linux-x64.tar.gz")], { ok: false }), /cli-plugin-0\.3\.0-linux-x64\.tar\.gz, pinned as cli's linux-x64-standalone .* has 'cli' outside ardia-cli-0\.3\.0\//);
+  assert.equal(existsSync(join(dir, "swapped.tar.gz")), false);
+  assert.equal(existsSync(join(dir, "ardia-cli-0.2.48-linux-x64.tar.gz")), false);
+});
+
+test("a plugin folder with a .. member, or a plugin.json that's missing, older than the pin or another plugin's, is refused", () => {
+  const { dir, artifacts, pin } = scratch();
+  tarball(artifacts, "cli-plugin-0.3.0-linux-x64.tar.gz", "cli", { "README": "no manifest", "bin/ardia": "#!/bin/sh\n" });
+  run(["--pin", pin, "--from", artifacts, "pin", "cli", "0.3.0"]);
+  assert.match(run(["--pin", pin, "--from", artifacts, "fetch", "cli", "linux-x64", join(dir, "a.tar.gz")], { ok: false }), /has no cli\/plugin\.json/);
+  tarball(artifacts, "cli-plugin-0.3.0-linux-x64.tar.gz", "cli", { "plugin.json": JSON.stringify({ manifest: 3, id: "cli", version: "9.9.9" }), "bin/ardia": "#!/bin/sh\n" });
+  run(["--pin", pin, "--from", artifacts, "pin", "cli", "0.3.0"]);
+  assert.match(run(["--pin", pin, "--from", artifacts, "fetch", "cli", "linux-x64", join(dir, "b.tar.gz")], { ok: false }), /plugin\.json that isn't cli 0\.3\.0/);
+  tarball(artifacts, "cli-plugin-0.3.0-linux-x64.tar.gz", "cli", { "plugin.json": JSON.stringify({ manifest: 1, name: "cli", version: "0.3.0" }), "bin/ardia": "#!/bin/sh\n" });
+  run(["--pin", pin, "--from", artifacts, "pin", "cli", "0.3.0"]);
+  assert.match(run(["--pin", pin, "--from", artifacts, "fetch", "cli", "linux-x64", join(dir, "c.tar.gz")], { ok: false }), /isn't manifest 3 with an id, as the pin says/);
+  const packer = "import io, json, sys, tarfile\nwith tarfile.open(sys.argv[1], 'w:gz') as t:\n  for name, body in (('cli/plugin.json', json.dumps({'manifest': 3, 'id': 'cli', 'version': '0.3.0'}).encode()), ('cli/../outside', b'x')):\n    info = tarfile.TarInfo(name); info.size = len(body); t.addfile(info, io.BytesIO(body))\n";
+  execFileSync("python3", ["-I", "-c", packer, join(artifacts, "cli-plugin-0.3.0-linux-x64.tar.gz")]);
+  run(["--pin", pin, "--from", artifacts, "pin", "cli", "0.3.0"]);
+  assert.match(run(["--pin", pin, "--from", artifacts, "fetch", "cli", "linux-x64", join(dir, "d.tar.gz")], { ok: false }), /has 'cli\/\.\.\/outside' outside cli\//);
 });
 
 test("the program registry is the pin's reservations and legacy installs, with or without anything installed", () => {

@@ -694,6 +694,10 @@ impl LaunchConfig {
         options.remote_debugging_port = self.remote_debugging_port;
         options.extra_switches = self.switches.clone();
         options.tab_freezing = self.tab_freezing;
+        options.native_share_picker = cfg!(target_os = "macos")
+            && ardia_engine::launch::native_share_picker_on(
+                crate::telemetry::os_version().as_deref(),
+            );
         options.page_full_screen_without_key_window = crate::adopt::TEST_BUILD
             && self.scratch
             && self.background

@@ -132,6 +132,10 @@ export function countUsage(field: Counted) {
   if (!isDemoSession()) gate.count(field);
 }
 
+export function countTabUndo(kind: "close_all" | "move_to_space", incognito: boolean) {
+  if (!incognito) countUsage(kind === "close_all" ? "close_all_undone" : "move_to_space_undone");
+}
+
 export const usageCountingWindow = (): ((field: Counted) => void) => (isDemoSession() ? () => undefined : gate.countingWindow());
 
 type LaunchCapture = ReturnType<ReturnType<typeof createGate>["capturingWindow"]>;

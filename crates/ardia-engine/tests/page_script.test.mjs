@@ -322,7 +322,7 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     }
     querySelectorAll(selector) {
       if (selector === "*") return pageHosts;
-      return selector === "video, audio" || selector === "video" ? pageMedia : [];
+      return selector === "video, audio" || selector === "video,audio" || selector === "video" ? pageMedia : [];
     }
     getSelection() {
       return new Selection();
@@ -979,6 +979,158 @@ test("a Widevine probe refused without a click stays quiet", async () => {
   await Promise.resolve();
   env.flushTimers();
   assert.deepEqual(drmReports(env), []);
+});
+
+const playingVideo = (env, { poster, posterAttribute } = {}) => {
+  const video = shownVideo(env);
+  video.tagName = "VIDEO";
+  video.muted = false;
+  video.volume = 1;
+  video.ended = false;
+  video.duration = 120;
+  if (poster !== undefined) video.poster = poster;
+  if (posterAttribute !== undefined) video.setAttribute("poster", posterAttribute);
+  video._paused = false;
+  env.setPageMedia([video]);
+  env.dispatchAlong([env.sandbox, env.document, video], mediaEvent("playing", video));
+  env.flushTimers();
+  return video;
+};
+
+const nowPlayingReports = (env) => env.messages.filter((m) => m.kind === "nowPlaying" && m.data).map((m) => m.data);
+
+test("a playing video without Media Session artwork offers its poster as the artwork", () => {
+  const env = loadPageScript({ overrides: { MediaStream: class MediaStream {} } });
+  playingVideo(env, { poster: "/thumbs/clip.jpg" });
+  const reports = nowPlayingReports(env);
+  assert.ok(reports.length > 0, "the playing video is reported");
+  assert.equal(reports.at(-1).artwork, "https://site.example/thumbs/clip.jpg");
+});
+
+test("a data or oversized poster is never offered as artwork, so the report stays small", () => {
+  for (const poster of [`data:image/png;base64,${"A".repeat(80 * 1024)}`, `https://site.example/${"p".repeat(4096)}.jpg`, "blob:https://site.example/1"]) {
+    const env = loadPageScript({ overrides: { MediaStream: class MediaStream {} } });
+    playingVideo(env, { poster });
+    const reports = nowPlayingReports(env);
+    assert.ok(reports.length > 0, "the playing video is reported");
+    assert.equal(reports.at(-1).artwork, null, poster.slice(0, 32));
+  }
+});
+
+test("a playing video with no poster reports no artwork, so the site icon stands in", () => {
+  const env = loadPageScript({ overrides: { MediaStream: class MediaStream {} } });
+  playingVideo(env, { poster: "" });
+  const reports = nowPlayingReports(env);
+  assert.ok(reports.length > 0, "the playing video is reported");
+  assert.equal(reports.at(-1).artwork, null);
+});
+
+const withSessionArtwork = (src) => withSessionArtworks([{ src, sizes: "512x512" }]);
+
+const withSessionArtworks = (artwork) => {
+  class MediaSession {
+    setActionHandler() {}
+    setPositionState() {}
+  }
+  const mediaSession = new MediaSession();
+  mediaSession.playbackState = "playing";
+  mediaSession.metadata = { title: "Clip", artist: "", album: "", artwork };
+  return { MediaStream: class MediaStream {}, navigator: { mediaSession, userActivation: { isActive: true, hasBeenActive: true } } };
+};
+
+test("Media Session artwork that can't be fetched gives way to the video's poster", () => {
+  for (const named of ["blob:https://site.example/1", "data:image/png;base64,AAAA"]) {
+    const env = loadPageScript({ overrides: withSessionArtwork(named) });
+    playingVideo(env, { poster: "/thumbs/clip.jpg" });
+    const reports = nowPlayingReports(env);
+    assert.ok(reports.length > 0, named);
+    assert.equal(reports.at(-1).artwork, "https://site.example/thumbs/clip.jpg", named);
+  }
+  const env = loadPageScript({ overrides: withSessionArtwork("blob:https://site.example/1") });
+  playingVideo(env, { poster: "" });
+  assert.equal(nowPlayingReports(env).at(-1).artwork, "blob:https://site.example/1", "with no poster the page's own artwork is still reported");
+});
+
+test("Media Session artwork on the web still wins over the poster", () => {
+  const env = loadPageScript({ overrides: withSessionArtwork("https://cdn.example/cover.jpg") });
+  playingVideo(env, { poster: "/thumbs/clip.jpg" });
+  assert.equal(nowPlayingReports(env).at(-1).artwork, "https://cdn.example/cover.jpg");
+});
+
+const MIXED_ARTWORK = [
+  { src: "https://cdn.example/cover-256.jpg", sizes: "256x256" },
+  { src: "data:image/png;base64,AAAA", sizes: "512x512" },
+];
+
+test("smaller Media Session artwork on the web wins over a larger data image and the poster", () => {
+  for (const override of ["", ...REGEXP_EXEC_OVERRIDES]) {
+    const env = loadPageScript({ overrides: withSessionArtworks(MIXED_ARTWORK) });
+    if (override) vm.runInContext(override, env.context);
+    playingVideo(env, { poster: "/thumbs/clip.jpg" });
+    const reports = nowPlayingReports(env);
+    assert.ok(reports.length > 0, override);
+    assert.equal(reports.at(-1).artwork, "https://cdn.example/cover-256.jpg", override);
+  }
+  const env = loadPageScript({ overrides: withSessionArtworks(MIXED_ARTWORK.slice(1)) });
+  playingVideo(env, { poster: "" });
+  assert.equal(nowPlayingReports(env).at(-1).artwork, "data:image/png;base64,AAAA", "with nothing on the web and no poster the largest artwork is still reported");
+});
+
+const OVERSIZED_ARTWORK = { src: `https://cdn.example/${"a".repeat(2048)}.jpg`, sizes: "1024x1024" };
+
+test("Media Session artwork over 2048 characters never beats a short cover or hides the poster", () => {
+  const env = loadPageScript({ overrides: withSessionArtworks([OVERSIZED_ARTWORK, { src: "https://cdn.example/cover-96.jpg", sizes: "96x96" }]) });
+  playingVideo(env, { poster: "/thumbs/clip.jpg" });
+  assert.equal(nowPlayingReports(env).at(-1).artwork, "https://cdn.example/cover-96.jpg");
+  const alone = loadPageScript({ overrides: withSessionArtworks([OVERSIZED_ARTWORK]) });
+  playingVideo(alone, { poster: "/thumbs/clip.jpg" });
+  assert.equal(nowPlayingReports(alone).at(-1).artwork, "https://site.example/thumbs/clip.jpg");
+});
+
+test("the largest fetchable Media Session artwork wins whatever its place in the list", () => {
+  const env = loadPageScript({ overrides: withSessionArtworks([{ src: "https://cdn.example/cover-512.jpg", sizes: "512x512" }, { src: "https://cdn.example/cover-96.jpg", sizes: "96x96" }]) });
+  playingVideo(env, { poster: "/thumbs/clip.jpg" });
+  assert.equal(nowPlayingReports(env).at(-1).artwork, "https://cdn.example/cover-512.jpg");
+});
+
+test("Media Session artwork sizes split on any ASCII whitespace, even when the page overrides RegExp.prototype.exec", () => {
+  for (const gap of ["\t", "\n", "\r", "\f"]) {
+    for (const override of ["", ...REGEXP_EXEC_OVERRIDES]) {
+      const env = loadPageScript({
+        overrides: withSessionArtworks([
+          { src: "https://cdn.example/cover-512.jpg", sizes: `16x16${gap}512x512` },
+          { src: "https://cdn.example/cover-256.jpg", sizes: "256x256" },
+        ]),
+      });
+      if (override) vm.runInContext(override, env.context);
+      playingVideo(env, { poster: "" });
+      assert.equal(nowPlayingReports(env).at(-1).artwork, "https://cdn.example/cover-512.jpg", JSON.stringify(gap) + override);
+    }
+  }
+});
+
+test("an empty or blank poster attribute is no artwork, though the reflected poster is the page's own address", () => {
+  for (const posterAttribute of ["", "   ", "\t\n"]) {
+    const env = loadPageScript({ overrides: { MediaStream: class MediaStream {} } });
+    playingVideo(env, { poster: "https://site.example/dir/page", posterAttribute });
+    const reports = nowPlayingReports(env);
+    assert.ok(reports.length > 0, JSON.stringify(posterAttribute));
+    assert.equal(reports.at(-1).artwork, null, JSON.stringify(posterAttribute));
+  }
+  const env = loadPageScript({ overrides: { MediaStream: class MediaStream {} } });
+  playingVideo(env, { poster: "https://site.example/dir/thumb.jpg", posterAttribute: "thumb.jpg" });
+  assert.equal(nowPlayingReports(env).at(-1).artwork, "https://site.example/dir/thumb.jpg", "a relative poster still stands in");
+});
+
+test("a video poster still stands in as artwork when the page overrides RegExp.prototype.exec", () => {
+  for (const override of REGEXP_EXEC_OVERRIDES) {
+    const env = loadPageScript({ overrides: { MediaStream: class MediaStream {} } });
+    vm.runInContext(override, env.context);
+    playingVideo(env, { poster: "/thumbs/clip.jpg" });
+    const reports = nowPlayingReports(env);
+    assert.ok(reports.length > 0, override);
+    assert.equal(reports.at(-1).artwork, "https://site.example/thumbs/clip.jpg", override);
+  }
 });
 
 const TOP_FRAME_ONLY_MESSAGES = ["theme", "scroll", "selection", "pinch"];

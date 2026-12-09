@@ -8,8 +8,7 @@ import { searchFieldText, searchState, settleSearchAsSubmitted, useSearch } from
 import { coverTray } from "../../state/search/trayBack";
 import { openRemote, opensRemotely } from "../../state/sync/actions";
 import { useSelectedProfile } from "../../state/sync/hooks";
-import { useSync, type PinnedTile } from "../../state/sync/store";
-import { shownProfile } from "../../state/sync/syncRules";
+import { shownSpace, useSync, type PinnedTile } from "../../state/sync/store";
 import { useIncognito } from "../../state/tabs/hooks";
 import { useTabs } from "../../state/tabs/store";
 import { countUsage } from "../../state/telemetry/telemetry";
@@ -41,8 +40,7 @@ export function pinEntry(tiles: readonly PinnedTile[], key: string | null): PinE
 function offeredPin(session: number, profileId: string, key: string | null): PinEntry | null {
   const search = searchState();
   if (!search.open || search.session !== session || search.editsPage || searchFieldText().trim() !== "" || useTabs.getState().incognito) return null;
-  const { view, status } = useSync.getState();
-  const profile = shownProfile(view, status);
+  const profile = shownSpace(useSync.getState());
   return profile?.syncId === profileId ? pinEntry(profile.pinned.tiles, key) : null;
 }
 
@@ -143,8 +141,7 @@ function PinTiles({ pins, closing, standby, anchorShift, onLeave }: { pins: NewT
       () => {
         const now = searchState();
         if (!now.open || now.session !== session) return false;
-        const { view, status } = useSync.getState();
-        return (shownProfile(view, status)?.pinned.tiles ?? []).some((tile) => tile.key === pinKey);
+        return (shownSpace(useSync.getState())?.pinned.tiles ?? []).some((tile) => tile.key === pinKey);
       },
     );
   };

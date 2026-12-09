@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ardia_app::menu_bridge::{IDC_INSTALL_PWA, IDC_PRINT, IDC_SAVE_PAGE};
+use ardia_app::menu_bridge::{IDC_INSTALL_PWA, IDC_OPEN_IN_PWA_WINDOW, IDC_PRINT, IDC_SAVE_PAGE};
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::mock::MockCall;
 use ardia_engine::{
@@ -795,6 +795,44 @@ fn open_file_print_and_save_go_through_the_engine() {
         .unwrap();
     h.pump();
     assert!(h.app.run_command("print", None).is_err());
+}
+
+#[test]
+fn open_in_app_sends_the_pwa_window_command() {
+    let h = Harness::new();
+    let window = h.window();
+    let tab = h.open(&window, "https://www.youtube.com/watch?v=1");
+    let live = h.live(&tab);
+    h.pump();
+    h.app.run_command("openInApp", None).unwrap();
+    h.pump();
+    let reparented = h
+        .engine
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MockCall::TabAction(at, TabAction::ExecuteChromeCommand { command })
+                    if *at == live && *command == IDC_OPEN_IN_PWA_WINDOW
+            )
+        })
+        .count();
+    assert_eq!(reparented, 1, "the tab is reparented into its app window");
+    let engine_window = h.app.engine_window(&window).unwrap();
+    h.engine.emit(EngineEvent::TabRemoved {
+        window: engine_window,
+        tab: live,
+    });
+    h.pump();
+    assert!(
+        h.state().tab(tab.as_str()).is_none(),
+        "a reparented tab leaves Ardia's tab strip"
+    );
+    assert!(
+        h.app.engine_tab(&tab).is_none(),
+        "a reparented tab is unbound from the engine"
+    );
 }
 
 #[test]

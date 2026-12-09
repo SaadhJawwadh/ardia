@@ -1,6 +1,6 @@
 # Verification, Hidden Instances, and Visual Proof
 
-This guide is an optional local verification reference, not a prerequisite for pushing or opening a PR. CI builds and tests every PR; when the toolchain and compute are available and the person driving the session wants local verification, use it to start a fix from a failing test or real reproduction on the real code path (never a direct handler call or mock), confirm it fails again with the fix reverted, and finish a user-visible fix with before/after visual proof (video or lossless pixels) across every layout and mode it touches.
+This guide is an optional local verification reference, not a prerequisite for pushing or opening a PR. CI builds and tests every PR; when the toolchain and compute are available and the person driving the session wants local verification, use it to start a fix from a failing test or real reproduction on the real code path (never a direct handler call or mock), confirm it fails again with the fix reverted, and finish a user-visible fix with before/after visual proof (video or lossless pixels) across every layout and mode it touches. Pushing never waits on it, but landing does: the Land gate fails any PR that changes UI files until its description shows a before/after video or screenshots, and no label waives it ([Landing](landing.md#visual-proof)).
 
 ## Picking a Proof Method
 

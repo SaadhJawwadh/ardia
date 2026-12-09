@@ -66,6 +66,66 @@ fn reader_toggles_in_the_page_through_the_host(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_open_in_app_arrow_shows_with_a_matching_app_and_sends_the_command(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    assert!(
+        browser.bounds(cx, "toolbar-open-in-app").is_none(),
+        "no arrow without an installed app"
+    );
+    browser
+        .host
+        .set_installed_app(tab.clone(), Some("YouTube".into()));
+    browser
+        .handle
+        .update(cx, |_, window, _| window.refresh())
+        .expect("the window is open");
+    assert!(
+        browser.bounds(cx, "toolbar-open-in-app").is_some(),
+        "the arrow shows without hover, like the popups chip"
+    );
+    browser.click(cx, "toolbar-open-in-app");
+    assert!(browser.host.calls().contains(&HostCall::PageCommand {
+        tab,
+        command: PageCommand::OpenInApp,
+    }));
+}
+
+#[gpui::test]
+fn open_in_app_for_a_closed_tab_never_falls_back_to_the_active_tab(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let active = browser.active();
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.run_command("openInApp:gone-tab", window, cx);
+        })
+        .expect("the window is open");
+    cx.run_until_parked();
+    assert!(
+        !browser.host.calls().iter().any(|call| matches!(
+            call,
+            HostCall::PageCommand {
+                command: PageCommand::OpenInApp,
+                ..
+            }
+        )),
+        "a tab that closed before the click opens nothing"
+    );
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.run_command("openInApp", window, cx);
+        })
+        .expect("the window is open");
+    cx.run_until_parked();
+    assert!(browser.host.calls().contains(&HostCall::PageCommand {
+        tab: active,
+        command: PageCommand::OpenInApp,
+    }));
+}
+
+#[gpui::test]
 fn file_and_print_commands_reach_the_host(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();

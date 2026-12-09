@@ -58,6 +58,24 @@ pub fn session_files(profile: &Path) -> Vec<SessionFile> {
         .collect()
 }
 
+pub fn session_folder_problem(profile: &Path) -> Option<String> {
+    for dir in ["Sessions", "Sessions_Encrypted"] {
+        if let Err(e) = std::fs::read_dir(profile.join(dir))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Some(format!("Couldn't read {dir}: {e}"));
+        }
+    }
+    for name in ["Current Session", "Last Session"] {
+        if let Err(e) = std::fs::metadata(profile.join(name))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Some(format!("Couldn't read {name}: {e}"));
+        }
+    }
+    None
+}
+
 pub fn latest_file(profile: &Path) -> Option<PathBuf> {
     session_files(profile).into_iter().next().map(|f| f.path)
 }
@@ -100,7 +118,8 @@ pub fn is_complete(path: &Path) -> bool {
 pub fn load(profile: &Path, key: Option<&SessionKey>) -> Result<OpenTabs, String> {
     let files = session_files(profile);
     if files.is_empty() {
-        return Err("No session file in this profile".into());
+        return Err(session_folder_problem(profile)
+            .unwrap_or_else(|| "No session file in this profile".to_owned()));
     }
     let mut first_error = None;
     for file in files.iter().filter(|f| key.is_some() || !f.encrypted) {

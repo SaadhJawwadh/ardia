@@ -174,6 +174,48 @@ fn a_matching_archive_installs_and_a_mismatched_one_never_touches_the_plugins_fo
 }
 
 #[test]
+fn a_standalone_command_tarball_never_installs_as_the_plugin_even_with_its_sha_pinned() {
+    let bench = bench();
+    let standalone = gz(&tar(&[
+        Entry {
+            path: "ardia-cli-1.0.0/",
+            body: b"",
+            mode: 0o755,
+            kind: b'5',
+        },
+        Entry {
+            path: "ardia-cli-1.0.0/bin/ardia",
+            body: b"#!/bin/sh\necho standalone\n",
+            mode: 0o755,
+            kind: b'0',
+        },
+    ]));
+    bench
+        .manager
+        .set_official_catalog(vec![entry(&standalone, None)]);
+    let refused = bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &standalone))
+        .unwrap_err();
+    assert!(refused.contains("isn't inside cli/"), "{refused}");
+    let root = bench.manager.official_root();
+    assert!(!root.join("cli").exists());
+    assert!(read_receipts(&bench.data).is_empty());
+
+    let plugin = archive("1.0.0", "");
+    bench
+        .manager
+        .set_official_catalog(vec![entry(&plugin, None)]);
+    let installed = bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &plugin))
+        .unwrap();
+    assert_eq!(installed.folder, root.join("cli"));
+    assert!(root.join("cli/plugin.json").is_file());
+    assert!(bench.manager.is_verified_official("cli"));
+}
+
+#[test]
 fn a_users_own_folder_by_that_name_is_left_alone() {
     let bench = bench();
     let good = archive("1.0.0", "");

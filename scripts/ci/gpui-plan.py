@@ -19,6 +19,7 @@ FULL = (
     ".github/actions/rust-*",
     "scripts/ci/gpui-*",
     "scripts/gpui-checks.sh",
+    "scripts/lib/runtime-shaders.sh",
 )
 BUNDLE = (
     "Cargo.toml",

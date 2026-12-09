@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ardia_shell::{
     CompiledStyle, NativeWidget, NativeWidgetRegistry, WidgetContext, WidgetEmitter,
@@ -8,8 +9,10 @@ use ardia_shell::{
 use ardia_state::TabId;
 use ardia_state::docks::DockEdge;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
+    Point, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, point,
+    prelude::*, px, size,
 };
 use serde_json::json;
 
@@ -724,6 +727,896 @@ impl NativeWidget for WebViewWidget {
     }
 }
 
+pub const MAX_CANVAS_COMMANDS: usize = 4096;
+pub const MAX_CANVAS_POINTS: usize = 2048;
+
+fn parse_canvas_color(raw: &str, palette: &ardia_shell::ThemePalette) -> Option<Hsla> {
+    let trimmed = raw.trim();
+    if let Some(token) = palette.get(trimmed) {
+        return Some(token);
+    }
+    let hex = trimmed.strip_prefix('#')?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (r, g, b, a) = match hex.len() {
+        6 => (
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+            255u8,
+        ),
+        8 => (
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+            u8::from_str_radix(&hex[6..8], 16).ok()?,
+        ),
+        3 => {
+            let expand = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
+            (
+                expand(&hex[0..1])?,
+                expand(&hex[1..2])?,
+                expand(&hex[2..3])?,
+                255u8,
+            )
+        }
+        _ => return None,
+    };
+    Some(
+        gpui::Rgba {
+            r: f32::from(r) / 255.0,
+            g: f32::from(g) / 255.0,
+            b: f32::from(b) / 255.0,
+            a: f32::from(a) / 255.0,
+        }
+        .into(),
+    )
+}
+
+#[derive(Clone, Debug)]
+enum DrawOp {
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: Option<Hsla>,
+        stroke: Option<Hsla>,
+        width: f32,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        stroke: Hsla,
+        width: f32,
+    },
+    Polyline {
+        points: Vec<(f32, f32)>,
+        fill: Option<Hsla>,
+        stroke: Option<Hsla>,
+        width: f32,
+        closed: bool,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        fill: Option<Hsla>,
+        stroke: Option<Hsla>,
+        width: f32,
+    },
+}
+
+const MAX_COORD: f64 = 1_000_000.0;
+
+fn bounded_f32(value: Option<f64>, low: f64, high: f64) -> Option<f32> {
+    let clamped = value?.clamp(low, high) as f32;
+    clamped.is_finite().then_some(clamped)
+}
+
+fn num_field(value: &serde_json::Value, key: &str, default: f32) -> f32 {
+    bounded_f32(
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|n| n.is_finite()),
+        -MAX_COORD,
+        MAX_COORD,
+    )
+    .unwrap_or(default)
+}
+
+fn color_field(
+    value: &serde_json::Value,
+    key: &str,
+    palette: &ardia_shell::ThemePalette,
+) -> Option<Hsla> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| parse_canvas_color(raw, palette))
+}
+
+fn parse_draw_ops(
+    value: Option<&serde_json::Value>,
+    palette: &ardia_shell::ThemePalette,
+) -> Vec<DrawOp> {
+    let Some(items) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(MAX_CANVAS_COMMANDS));
+    for item in items.iter().take(MAX_CANVAS_COMMANDS) {
+        let Some(kind) = item.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let width = num_field(item, "width", 1.0).clamp(0.5, 64.0);
+        match kind {
+            "rect" => {
+                let w = num_field(item, "w", 0.0).max(0.0);
+                let h = num_field(item, "h", 0.0).max(0.0);
+                let fill = color_field(item, "fill", palette);
+                let stroke = color_field(item, "stroke", palette);
+                if w > 0.0 && h > 0.0 && (fill.is_some() || stroke.is_some()) {
+                    out.push(DrawOp::Rect {
+                        x: num_field(item, "x", 0.0),
+                        y: num_field(item, "y", 0.0),
+                        w,
+                        h,
+                        radius: num_field(item, "radius", 0.0).max(0.0),
+                        fill,
+                        stroke,
+                        width,
+                    });
+                }
+            }
+            "line" => {
+                if let Some(stroke) = color_field(item, "stroke", palette) {
+                    out.push(DrawOp::Line {
+                        x1: num_field(item, "x1", 0.0),
+                        y1: num_field(item, "y1", 0.0),
+                        x2: num_field(item, "x2", 0.0),
+                        y2: num_field(item, "y2", 0.0),
+                        stroke,
+                        width,
+                    });
+                }
+            }
+            "polyline" | "polygon" => {
+                let Some(raw_points) = item.get("points").and_then(serde_json::Value::as_array)
+                else {
+                    continue;
+                };
+                let points: Vec<(f32, f32)> = raw_points
+                    .iter()
+                    .take(MAX_CANVAS_POINTS)
+                    .filter_map(|pt| {
+                        let pair = pt.as_array()?;
+                        let x = bounded_f32(
+                            pair.first()?.as_f64().filter(|n| n.is_finite()),
+                            -MAX_COORD,
+                            MAX_COORD,
+                        )?;
+                        let y = bounded_f32(
+                            pair.get(1)?.as_f64().filter(|n| n.is_finite()),
+                            -MAX_COORD,
+                            MAX_COORD,
+                        )?;
+                        Some((x, y))
+                    })
+                    .collect();
+                let fill = color_field(item, "fill", palette);
+                let stroke = color_field(item, "stroke", palette);
+                if points.len() >= 2 && (fill.is_some() || stroke.is_some()) {
+                    out.push(DrawOp::Polyline {
+                        points,
+                        fill,
+                        stroke,
+                        width,
+                        closed: kind == "polygon"
+                            || item
+                                .get("closed")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                    });
+                }
+            }
+            "circle" => {
+                let r = num_field(item, "r", 0.0).max(0.0);
+                let fill = color_field(item, "fill", palette);
+                let stroke = color_field(item, "stroke", palette);
+                if r > 0.0 && (fill.is_some() || stroke.is_some()) {
+                    out.push(DrawOp::Circle {
+                        cx: num_field(item, "cx", num_field(item, "x", 0.0)),
+                        cy: num_field(item, "cy", num_field(item, "y", 0.0)),
+                        r,
+                        fill,
+                        stroke,
+                        width,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn paint_draw_op(op: &DrawOp, origin: Point<Pixels>, window: &mut Window) {
+    match op {
+        DrawOp::Rect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            fill,
+            stroke,
+            width,
+        } => {
+            let bounds = Bounds::new(
+                point(origin.x + px(*x), origin.y + px(*y)),
+                size(px(*w), px(*h)),
+            );
+            let mut quad = gpui::PaintQuad {
+                bounds,
+                corner_radii: gpui::Corners::all(px(*radius)),
+                background: fill.unwrap_or_else(gpui::transparent_black).into(),
+                border_widths: if stroke.is_some() {
+                    gpui::Edges::all(px(*width))
+                } else {
+                    gpui::Edges::default()
+                },
+                border_color: stroke.unwrap_or_else(gpui::transparent_black),
+                border_style: gpui::BorderStyle::Solid,
+            };
+            if fill.is_none() {
+                quad.background = gpui::transparent_black().into();
+            }
+            window.paint_quad(quad);
+        }
+        DrawOp::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            stroke,
+            width,
+        } => {
+            let mut builder = PathBuilder::stroke(px(*width));
+            builder.move_to(point(origin.x + px(*x1), origin.y + px(*y1)));
+            builder.line_to(point(origin.x + px(*x2), origin.y + px(*y2)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, *stroke);
+            }
+        }
+        DrawOp::Polyline {
+            points,
+            fill,
+            stroke,
+            width,
+            closed,
+        } => {
+            if let Some(fill) = fill {
+                let mut builder = PathBuilder::fill();
+                builder.move_to(point(
+                    origin.x + px(points[0].0),
+                    origin.y + px(points[0].1),
+                ));
+                for &(x, y) in &points[1..] {
+                    builder.line_to(point(origin.x + px(x), origin.y + px(y)));
+                }
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, *fill);
+                }
+            }
+            if let Some(stroke) = stroke {
+                let mut builder = PathBuilder::stroke(px(*width));
+                builder.move_to(point(
+                    origin.x + px(points[0].0),
+                    origin.y + px(points[0].1),
+                ));
+                for &(x, y) in &points[1..] {
+                    builder.line_to(point(origin.x + px(x), origin.y + px(y)));
+                }
+                if *closed {
+                    builder.close();
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, *stroke);
+                }
+            }
+        }
+        DrawOp::Circle {
+            cx,
+            cy,
+            r,
+            fill,
+            stroke,
+            width,
+        } => {
+            let bounds = Bounds::new(
+                point(origin.x + px(*cx - *r), origin.y + px(*cy - *r)),
+                size(px(*r * 2.0), px(*r * 2.0)),
+            );
+            window.paint_quad(gpui::PaintQuad {
+                bounds,
+                corner_radii: gpui::Corners::all(px(*r)),
+                background: fill.unwrap_or_else(gpui::transparent_black).into(),
+                border_widths: if stroke.is_some() {
+                    gpui::Edges::all(px(*width))
+                } else {
+                    gpui::Edges::default()
+                },
+                border_color: stroke.unwrap_or_else(gpui::transparent_black),
+                border_style: gpui::BorderStyle::Solid,
+            });
+        }
+    }
+}
+
+pub struct CanvasWidget;
+
+impl NativeWidget for CanvasWidget {
+    fn props_type(&self) -> &str {
+        "{ commands?: Array<{ type: \"rect\" | \"line\" | \"polyline\" | \"polygon\" | \"circle\"; x?: number; y?: number; w?: number; h?: number; cx?: number; cy?: number; r?: number; radius?: number; x1?: number; y1?: number; x2?: number; y2?: number; points?: [number, number][]; fill?: string; stroke?: string; width?: number; closed?: boolean }> }"
+    }
+
+    fn events(&self) -> &[(&'static str, &'static str)] {
+        &[
+            (
+                "pointerDown",
+                "{ x: number; y: number; width: number; height: number }",
+            ),
+            (
+                "pointerMove",
+                "{ x: number; y: number; width: number; height: number }",
+            ),
+            (
+                "pointerUp",
+                "{ x: number; y: number; width: number; height: number }",
+            ),
+        ]
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some("Draws vector primitives directly in GPUI with local pointer coordinates.")
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, _: &mut Window, _: &mut App) -> AnyElement {
+        let ops = parse_draw_ops(cx.props.get("commands"), cx.palette);
+        let bounds_ref = Rc::new(RefCell::new(Bounds::<Pixels>::default()));
+        let paint_bounds = Rc::clone(&bounds_ref);
+        let paint_layer = gpui::canvas(
+            move |bounds, _, _| {
+                *paint_bounds.borrow_mut() = bounds;
+            },
+            move |bounds, (), window, _| {
+                for op in &ops {
+                    paint_draw_op(op, bounds.origin, window);
+                }
+            },
+        )
+        .size_full();
+        let mut root = styled(
+            div()
+                .id(cx.id.clone())
+                .debug_selector(|| "shell-canvas".to_owned())
+                .relative()
+                .overflow_hidden()
+                .child(paint_layer),
+            cx.style,
+        );
+        if cx.emitter.listens("pointerDown") {
+            let emitter = cx.emitter.clone();
+            let bounds_ref = Rc::clone(&bounds_ref);
+            root = root.on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, _| {
+                let bounds = *bounds_ref.borrow();
+                emitter.emit(
+                    "pointerDown",
+                    &json!({
+                        "x": f32::from(event.position.x - bounds.origin.x),
+                        "y": f32::from(event.position.y - bounds.origin.y),
+                        "width": f32::from(bounds.size.width),
+                        "height": f32::from(bounds.size.height),
+                    }),
+                );
+            });
+        }
+        if cx.emitter.listens("pointerMove") {
+            let emitter = cx.emitter.clone();
+            let bounds_ref = Rc::clone(&bounds_ref);
+            root = root.on_mouse_move(move |event: &MouseMoveEvent, _, _| {
+                let bounds = *bounds_ref.borrow();
+                if bounds.contains(&event.position) {
+                    emitter.emit(
+                        "pointerMove",
+                        &json!({
+                            "x": f32::from(event.position.x - bounds.origin.x),
+                            "y": f32::from(event.position.y - bounds.origin.y),
+                            "width": f32::from(bounds.size.width),
+                            "height": f32::from(bounds.size.height),
+                        }),
+                    );
+                }
+            });
+        }
+        if cx.emitter.listens("pointerUp") {
+            let emitter = cx.emitter;
+            let bounds_ref = Rc::clone(&bounds_ref);
+            root = root.on_mouse_up(MouseButton::Left, move |event: &MouseUpEvent, _, _| {
+                let bounds = *bounds_ref.borrow();
+                emitter.emit(
+                    "pointerUp",
+                    &json!({
+                        "x": f32::from(event.position.x - bounds.origin.x),
+                        "y": f32::from(event.position.y - bounds.origin.y),
+                        "width": f32::from(bounds.size.width),
+                        "height": f32::from(bounds.size.height),
+                    }),
+                );
+            });
+        }
+        root.into_any_element()
+    }
+}
+
+pub struct FaviconWidget;
+
+impl NativeWidget for FaviconWidget {
+    fn props_type(&self) -> &str {
+        "{ url?: string; favicon?: string; icon?: string; title?: string; size?: number }"
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some(
+            "Renders a site favicon, custom icon, or letter tile with Ardia's native favicon renderer.",
+        )
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, window: &mut Window, _: &mut App) -> AnyElement {
+        let url = cx.prop_str("url").unwrap_or("");
+        let favicon = cx.prop_str("favicon");
+        let icon = cx.prop_str("icon");
+        let title = cx.prop_str("title").unwrap_or("");
+        let side = finite(cx.prop_f64("size"), 8.0, 128.0, 16.0);
+        let palette = crate::alert::default_palette(window.appearance());
+        let resolved = crate::primitives::favicon::favicon_of(url, favicon, icon, title);
+        let rendered = match (&resolved, cx.image_loader) {
+            (crate::primitives::favicon::Favicon::Remote { url: icon_url, .. }, Some(loader)) => {
+                match loader(ardia_shell::ImageKind::Uri(gpui::SharedUri::from(
+                    icon_url.clone(),
+                ))) {
+                    Some(source) => {
+                        let fallback = resolved.clone();
+                        gpui::img(source)
+                            .size(px(side))
+                            .rounded(px((side * 0.2).clamp(2.0, 4.0)))
+                            .object_fit(gpui::ObjectFit::Contain)
+                            .with_fallback(move || {
+                                crate::primitives::favicon::render_favicon(
+                                    &fallback, side, &palette,
+                                )
+                            })
+                            .into_any_element()
+                    }
+                    None => crate::primitives::favicon::render_favicon(&resolved, side, &palette),
+                }
+            }
+            _ => crate::primitives::favicon::render_favicon(&resolved, side, &palette),
+        };
+        styled(
+            div()
+                .debug_selector(|| "shell-favicon".to_owned())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(rendered),
+            cx.style,
+        )
+        .into_any_element()
+    }
+}
+
+pub struct ModalWidget;
+
+impl NativeWidget for ModalWidget {
+    fn props_type(&self) -> &str {
+        "{ open?: boolean; title?: string; message?: string; confirmLabel?: string; cancelLabel?: string; destructive?: boolean }"
+    }
+
+    fn events(&self) -> &[(&'static str, &'static str)] {
+        &[("confirm", "null"), ("cancel", "null"), ("dismiss", "null")]
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some("Shows a centered native modal dialog with backdrop and confirm/cancel actions.")
+    }
+
+    fn accepts_children(&self) -> bool {
+        true
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, _: &mut Window, _: &mut App) -> AnyElement {
+        if cx.prop_bool("open") == Some(false) {
+            return div().into_any_element();
+        }
+        let title = clip(cx.prop_str("title").unwrap_or(""), 256).to_owned();
+        let message = clip(cx.prop_str("message").unwrap_or(""), 4096).to_owned();
+        let confirm_label = clip(cx.prop_str("confirmLabel").unwrap_or("OK"), 64).to_owned();
+        let cancel_label = cx
+            .prop_str("cancelLabel")
+            .map(|label| clip(label, 64).to_owned());
+        let destructive = cx.prop_bool("destructive").unwrap_or(false);
+        let text = color(&cx, "foreground", gpui::white());
+        let muted = color(&cx, "muted", text.opacity(0.65));
+        let card_bg = color(&cx, "elevated", gpui::black());
+        let border = color(&cx, "border", text.opacity(0.18));
+        let confirm_bg = if destructive {
+            color(&cx, "danger", gpui::red())
+        } else {
+            color(&cx, "accent", gpui::blue())
+        };
+        let confirm_fg = color(&cx, "accent-foreground", gpui::white());
+        let dismiss_emitter = cx.emitter.clone();
+        let confirm_emitter = cx.emitter.clone();
+        let cancel_emitter = cx.emitter;
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.0))
+            .pt(px(8.0));
+        if let Some(cancel) = cancel_label {
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("{:?}-cancel", cx.id)))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(13.0))
+                    .text_color(text)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        cancel_emitter.emit("cancel", &json!(null));
+                    })
+                    .child(cancel),
+            );
+        }
+        actions = actions.child(
+            div()
+                .id(SharedString::from(format!("{:?}-confirm", cx.id)))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .bg(confirm_bg)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(confirm_fg)
+                .cursor_pointer()
+                .on_click(move |_, _, _| {
+                    confirm_emitter.emit("confirm", &json!(null));
+                })
+                .child(confirm_label),
+        );
+        let card = div()
+            .id(SharedString::from(format!("{:?}-card", cx.id)))
+            .w(px(360.0))
+            .max_w_full()
+            .p(px(18.0))
+            .rounded(px(14.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!title.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text)
+                        .child(title),
+                )
+            })
+            .when(!message.is_empty(), |this| {
+                this.child(div().text_size(px(13.0)).text_color(muted).child(message))
+            })
+            .children(cx.children)
+            .child(actions);
+        styled(
+            div()
+                .id(cx.id.clone())
+                .debug_selector(|| "shell-modal".to_owned())
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.45))
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    dismiss_emitter.emit("dismiss", &json!(null));
+                })
+                .child(card),
+            cx.style,
+        )
+        .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EasingKind {
+    Linear,
+    EaseOut,
+    EaseInOut,
+    Spring,
+}
+
+impl EasingKind {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("linear") => Self::Linear,
+            Some("ease-in-out") | Some("easeInOut") => Self::EaseInOut,
+            Some("spring") => Self::Spring,
+            _ => Self::EaseOut,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AnimChannel {
+    current: f32,
+    start: f32,
+    target: f32,
+    velocity: f32,
+    elapsed: f32,
+}
+
+impl AnimChannel {
+    fn new(value: f32) -> Self {
+        Self {
+            current: value,
+            start: value,
+            target: value,
+            velocity: 0.0,
+            elapsed: 0.0,
+        }
+    }
+
+    fn set_target(&mut self, next: f32) {
+        if (self.target - next).abs() > 0.001 {
+            self.start = self.current;
+            self.target = next;
+            self.elapsed = 0.0;
+        }
+    }
+
+    fn step(
+        &mut self,
+        dt: f32,
+        easing: EasingKind,
+        duration_secs: f32,
+        stiffness: f32,
+        damping: f32,
+    ) -> bool {
+        if (self.current - self.target).abs() <= 0.01 && self.velocity.abs() <= 0.05 {
+            self.current = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        match easing {
+            EasingKind::Spring => {
+                let mut remaining = dt.clamp(0.001, 0.05);
+                let stiffness = stiffness.clamp(1.0, 2000.0);
+                let damping = damping.clamp(0.0, 500.0);
+                while remaining > 0.0 {
+                    let step = remaining.min(1.0 / 120.0);
+                    let denom = 1.0 + damping * step + stiffness * step * step;
+                    self.velocity =
+                        (self.velocity + stiffness * (self.target - self.current) * step) / denom;
+                    self.current += self.velocity * step;
+                    remaining -= step;
+                }
+                if (self.current - self.target).abs() <= 0.01 && self.velocity.abs() <= 0.05 {
+                    self.current = self.target;
+                    self.velocity = 0.0;
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => {
+                let dur = duration_secs.max(0.001);
+                self.elapsed = (self.elapsed + dt.clamp(0.0, 0.1)).min(dur);
+                let raw = (self.elapsed / dur).clamp(0.0, 1.0);
+                let t = match easing {
+                    EasingKind::Linear => raw,
+                    EasingKind::EaseOut => 1.0 - (1.0 - raw).powi(3),
+                    EasingKind::EaseInOut => {
+                        if raw < 0.5 {
+                            4.0 * raw * raw * raw
+                        } else {
+                            1.0 - (-2.0 * raw + 2.0).powi(3) / 2.0
+                        }
+                    }
+                    EasingKind::Spring => raw,
+                };
+                self.current = self.start + (self.target - self.start) * t;
+                if raw >= 1.0 {
+                    self.current = self.target;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+}
+
+struct AnimatedState {
+    x: Option<AnimChannel>,
+    y: Option<AnimChannel>,
+    width: Option<AnimChannel>,
+    height: Option<AnimChannel>,
+    opacity: Option<AnimChannel>,
+    radius: Option<AnimChannel>,
+    last_frame: Instant,
+    was_moving: bool,
+}
+
+#[derive(Clone, Copy)]
+struct AnimSpec {
+    easing: EasingKind,
+    duration_secs: f32,
+    stiffness: f32,
+    damping: f32,
+    reduce_motion: bool,
+}
+
+impl AnimatedState {
+    fn new() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            opacity: None,
+            radius: None,
+            last_frame: Instant::now(),
+            was_moving: false,
+        }
+    }
+
+    fn update_channel(
+        slot: &mut Option<AnimChannel>,
+        target: Option<f32>,
+        dt: f32,
+        spec: AnimSpec,
+    ) -> (Option<f32>, bool) {
+        let Some(target) = target else {
+            *slot = None;
+            return (None, false);
+        };
+        let channel = slot.get_or_insert_with(|| AnimChannel::new(target));
+        if spec.reduce_motion {
+            channel.current = target;
+            channel.start = target;
+            channel.target = target;
+            channel.velocity = 0.0;
+            channel.elapsed = 0.0;
+            return (Some(target), false);
+        }
+        channel.set_target(target);
+        let moving = channel.step(
+            dt,
+            spec.easing,
+            spec.duration_secs,
+            spec.stiffness,
+            spec.damping,
+        );
+        (Some(channel.current), moving)
+    }
+}
+
+pub struct AnimatedWidget;
+
+impl NativeWidget for AnimatedWidget {
+    fn props_type(&self) -> &str {
+        "{ x?: number; y?: number; width?: number; height?: number; opacity?: number; radius?: number; fill?: string; durationMs?: number; easing?: \"linear\" | \"ease-out\" | \"ease-in-out\" | \"spring\"; stiffness?: number; damping?: number }"
+    }
+
+    fn events(&self) -> &[(&'static str, &'static str)] {
+        &[("settle", "null")]
+    }
+
+    fn doc(&self) -> Option<&str> {
+        Some(
+            "Interpolates layout, opacity, and corner radius directly on GPUI's render thread at native frame rate without per-frame JS turns.",
+        )
+    }
+
+    fn accepts_children(&self) -> bool {
+        true
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, window: &mut Window, app: &mut App) -> AnyElement {
+        let spec = AnimSpec {
+            easing: EasingKind::parse(cx.prop_str("easing")),
+            duration_secs: finite(cx.prop_f64("durationMs"), 1.0, 5000.0, 180.0) / 1000.0,
+            stiffness: finite(cx.prop_f64("stiffness"), 10.0, 2000.0, 320.0),
+            damping: finite(cx.prop_f64("damping"), 1.0, 200.0, 28.0),
+            reduce_motion: app.reduce_motion(),
+        };
+        let target_x = bounded_f32(cx.prop_f64("x"), -MAX_COORD, MAX_COORD);
+        let target_y = bounded_f32(cx.prop_f64("y"), -MAX_COORD, MAX_COORD);
+        let target_w = bounded_f32(cx.prop_f64("width"), 0.0, MAX_COORD);
+        let target_h = bounded_f32(cx.prop_f64("height"), 0.0, MAX_COORD);
+        let target_opacity = bounded_f32(cx.prop_f64("opacity"), 0.0, 1.0);
+        let target_radius = bounded_f32(cx.prop_f64("radius"), 0.0, MAX_COORD);
+        let fill = cx
+            .prop_str("fill")
+            .and_then(|raw| parse_canvas_color(raw, cx.palette));
+        let state = window.use_keyed_state(cx.id.clone(), app, |_, _| AnimatedState::new());
+        let (x, y, w, h, opacity, radius, moving, settled) = state.update(app, |anim, _| {
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(anim.last_frame).as_secs_f32();
+            anim.last_frame = now;
+            let (x, mx) = AnimatedState::update_channel(&mut anim.x, target_x, dt, spec);
+            let (y, my) = AnimatedState::update_channel(&mut anim.y, target_y, dt, spec);
+            let (w, mw) = AnimatedState::update_channel(&mut anim.width, target_w, dt, spec);
+            let (h, mh) = AnimatedState::update_channel(&mut anim.height, target_h, dt, spec);
+            let (op, mo) =
+                AnimatedState::update_channel(&mut anim.opacity, target_opacity, dt, spec);
+            let (rad, mr) =
+                AnimatedState::update_channel(&mut anim.radius, target_radius, dt, spec);
+            let moving = mx || my || mw || mh || mo || mr;
+            let settled = anim.was_moving && !moving;
+            anim.was_moving = moving;
+            (x, y, w, h, op, rad, moving, settled)
+        });
+        if moving {
+            window.request_animation_frame();
+        } else if settled {
+            cx.emitter.emit("settle", &json!(null));
+        }
+        let mut el = styled(
+            div().debug_selector(|| "shell-animated".to_owned()),
+            cx.style,
+        );
+        if let Some(x) = x {
+            el = el.left(px(x));
+        }
+        if let Some(y) = y {
+            el = el.top(px(y));
+        }
+        if let Some(w) = w {
+            el = el.w(px(w));
+        }
+        if let Some(h) = h {
+            el = el.h(px(h));
+        }
+        if let Some(opacity) = opacity {
+            el = el.opacity(opacity);
+        }
+        if let Some(radius) = radius {
+            el = el.rounded(px(radius));
+        }
+        if let Some(fill) = fill {
+            el = el.bg(fill);
+        }
+        el.children(cx.children).into_any_element()
+    }
+}
+
 pub fn register_ardia_widgets(registry: &mut NativeWidgetRegistry) -> Result<(), String> {
     register_widgets(
         registry,
@@ -797,6 +1690,10 @@ fn register_widgets(
     registry.register("VirtualList", Arc::new(VirtualListWidget))?;
     registry.register("Markdown", Arc::new(MarkdownWidget))?;
     registry.register("WebView", Arc::new(webview))?;
+    registry.register("Canvas", Arc::new(CanvasWidget))?;
+    registry.register("Favicon", Arc::new(FaviconWidget))?;
+    registry.register("Modal", Arc::new(ModalWidget))?;
+    registry.register("Animated", Arc::new(AnimatedWidget))?;
     for slot in SlotId::ALL {
         registry.register_slot(slot.as_str(), Arc::new(SlotContent(*slot)))?;
     }
@@ -1000,5 +1897,74 @@ mod tests {
                 assert!(registry.get(widget).is_some(), "{widget}");
             }
         }
+    }
+
+    #[test]
+    fn canvas_commands_parse_colors_and_primitives() {
+        let palette = ardia_shell::ThemePalette::dark();
+        assert!(parse_canvas_color("accent", &palette).is_some());
+        assert!(parse_canvas_color("#ff8800", &palette).is_some());
+        assert!(parse_canvas_color("#ff880080", &palette).is_some());
+        assert!(parse_canvas_color("#f80", &palette).is_some());
+        assert!(parse_canvas_color("#éa", &palette).is_none());
+        assert!(parse_canvas_color("not-a-color", &palette).is_none());
+        let commands = json!([
+            { "type": "rect", "x": 1, "y": 2, "w": 30, "h": 10, "radius": 4, "fill": "accent" },
+            { "type": "line", "x1": 0, "y1": 0, "x2": 1e300, "y2": -1e300, "stroke": "#ffffff", "width": 2 },
+            { "type": "polyline", "points": [[0, 10], [20, 5], [1e300, 15]], "stroke": "accent" },
+            { "type": "circle", "cx": 12, "cy": 12, "r": 5, "fill": "#ff0000" },
+            { "type": "rect", "x": 0, "y": 0, "w": 0, "h": 10, "fill": "#fff" }
+        ]);
+        let ops = parse_draw_ops(Some(&commands), &palette);
+        assert_eq!(ops.len(), 4);
+        if let DrawOp::Line { x2, y2, .. } = &ops[1] {
+            assert!(x2.is_finite() && y2.is_finite());
+        } else {
+            panic!("expected line op");
+        }
+        let mut slot = Some(AnimChannel::new(0.0));
+        let (snapped, moving) = AnimatedState::update_channel(
+            &mut slot,
+            Some(80.0),
+            0.016,
+            AnimSpec {
+                easing: EasingKind::Spring,
+                duration_secs: 0.18,
+                stiffness: 320.0,
+                damping: 28.0,
+                reduce_motion: true,
+            },
+        );
+        assert_eq!(snapped, Some(80.0));
+        assert!(!moving);
+    }
+
+    #[test]
+    fn host_animated_channels_converge_with_spring_and_ease_out() {
+        let mut spring = AnimChannel::new(0.0);
+        spring.set_target(100.0);
+        let mut steps = 0;
+        while spring.step(0.016, EasingKind::Spring, 0.18, 320.0, 28.0) && steps < 200 {
+            steps += 1;
+        }
+        assert!(steps > 1 && steps < 200, "steps={steps}");
+        assert!((spring.current - 100.0).abs() <= 0.02);
+
+        let mut eased = AnimChannel::new(0.0);
+        eased.set_target(1.0);
+        assert!(eased.step(0.09, EasingKind::EaseOut, 0.18, 320.0, 28.0));
+        assert!(eased.current > 0.5 && eased.current < 1.0);
+        assert!(!eased.step(0.10, EasingKind::EaseOut, 0.18, 320.0, 28.0));
+        assert_eq!(eased.current, 1.0);
+
+        let mut overdamped = AnimChannel::new(0.0);
+        overdamped.set_target(100.0);
+        for _ in 0..400 {
+            overdamped.step(1.0 / 60.0, EasingKind::Spring, 0.18, 1000.0, 200.0);
+            assert!(overdamped.current.is_finite());
+            assert!(overdamped.velocity.is_finite());
+            assert!(overdamped.current >= -1.0 && overdamped.current <= 105.0);
+        }
+        assert!((overdamped.current - 100.0).abs() <= 0.1);
     }
 }

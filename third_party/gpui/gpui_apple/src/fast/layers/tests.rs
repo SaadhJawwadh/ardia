@@ -105,7 +105,8 @@ fn rounded_overflow_mask_cost(cx: &mut gpui::TestAppContext) {
                             .unwrap();
                         let encoded = start.elapsed();
                         commands.commit();
-                        commands.waitUntilCompleted();
+                        crate::metal_renderer::wait_until_rendered(&commands)
+                            .expect("the timed frame renders");
                         if frame >= 3 {
                             samples.push((start.elapsed(), encoded));
                         }

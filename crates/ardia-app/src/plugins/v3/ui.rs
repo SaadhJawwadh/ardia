@@ -356,6 +356,7 @@ impl UiState {
     }
 
     pub fn release(&mut self, owner: &str, cx: &mut App) -> usize {
+        super::image_loader::release_owner_assets(owner, cx);
         let Some(owned) = self.owners.remove(owner) else {
             cx.default_global::<PluginKeymapRegistry>()
                 .unregister_owner(owner);

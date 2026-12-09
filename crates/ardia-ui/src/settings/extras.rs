@@ -24,6 +24,7 @@ use crate::primitives::shapes::{IconTile, IconTileSize};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
 use crate::scale::px;
 use crate::settings::SettingsWindowView;
+use crate::settings::data::{InstalledExtension, SettingsQuery};
 use crate::settings::panes::{POPUP_HEIGHT, menu_command};
 use crate::settings::rows::Pane;
 use crate::settings::subpages::{self, Detail};
@@ -1331,6 +1332,69 @@ pub fn handed_over(view: &SettingsWindowView, profile: &ProfileId) -> Option<Str
     handed_over_note(&effective_choice(stored.as_deref(), &plugins), &plugins)
 }
 
+pub fn kept_off_by_extensions_note(names: &[&str]) -> Option<String> {
+    Some(match names {
+        [] => return None,
+        [one] => crate::i18n::tf(
+            "{name} can change this setting. If it won't stay on, turn off {name} in Extensions.",
+            &[("name", one)],
+        ),
+        [first, second] => crate::i18n::tf(
+            "{first} and {second} can change this setting. If it won't stay on, turn them off in Extensions.",
+            &[("first", first), ("second", second)],
+        ),
+        [first, rest @ ..] => crate::i18n::tf(
+            "{first} and {count} others can change this setting. If it won't stay on, turn them off in Extensions.",
+            &[("first", first), ("count", &rest.len().to_string())],
+        ),
+    })
+}
+
+pub fn privacy_controlling_extensions(extensions: &[InstalledExtension]) -> Vec<&str> {
+    extensions
+        .iter()
+        .filter(|ext| ext.enabled && can_change_privacy_settings(ext))
+        .map(|ext| ext.name.as_str())
+        .collect()
+}
+
+fn can_change_privacy_settings(ext: &InstalledExtension) -> bool {
+    match &ext.api_permissions {
+        Some(apis) => apis.iter().any(|api| api == "privacy"),
+        None => ext
+            .permissions
+            .iter()
+            .any(|p| p == ardia_state::extension_rules::PRIVACY_WARNING),
+    }
+}
+
+pub fn passwords_kept_off_note(view: &SettingsWindowView, profile: &ProfileId) -> Option<String> {
+    let kept_off = view
+        .host
+        .profile_flags(profile)
+        .is_some_and(|flags| !flags.passwords_offered);
+    if !kept_off {
+        return None;
+    }
+    let keepers = view.sub.memo.password_keepers.get(
+        view.host.as_ref(),
+        SettingsQuery::Extensions(profile.clone()),
+        |value| {
+            value
+                .as_ref()
+                .map(|value| {
+                    privacy_controlling_extensions(&crate::settings::data::extensions_of(value))
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        },
+    );
+    let names: Vec<&str> = keepers.iter().map(String::as_str).collect();
+    kept_off_by_extensions_note(&names)
+}
+
 pub fn password_manager_popup(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
     let p = view.look.p;
     let plugins = manager_plugins(view);
@@ -2116,6 +2180,127 @@ mod tests {
         assert_eq!(
             setup_code_description(Some(&Err(setup_code::ERROR_SHAPE))),
             setup_code::ERROR_SHAPE
+        );
+    }
+
+    #[test]
+    fn an_extension_that_can_keep_passwords_off_is_named() {
+        assert_eq!(kept_off_by_extensions_note(&[]), None);
+        assert_eq!(
+            kept_off_by_extensions_note(&["iCloud Passwords"]).as_deref(),
+            Some(
+                "iCloud Passwords can change this setting. If it won't stay on, turn off iCloud Passwords in Extensions."
+            )
+        );
+        assert_eq!(
+            kept_off_by_extensions_note(&["A", "B"]).as_deref(),
+            Some(
+                "A and B can change this setting. If it won't stay on, turn them off in Extensions."
+            )
+        );
+        assert_eq!(
+            kept_off_by_extensions_note(&["A", "B", "C"]).as_deref(),
+            Some(
+                "A and 2 others can change this setting. If it won't stay on, turn them off in Extensions."
+            )
+        );
+    }
+
+    #[test]
+    fn the_kept_off_note_is_translated_and_keeps_extension_names() {
+        let note = crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            kept_off_by_extensions_note(&["iCloud Passwords", "B", "C"])
+        })
+        .unwrap();
+        assert_eq!(
+            note,
+            "iCloud Passwords 和其他 2 个扩展程序可以更改此设置。如果此项无法保持开启，请在“扩展程序”中停用它们。"
+        );
+        let one = crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            kept_off_by_extensions_note(&["iCloud Passwords"])
+        });
+        assert_eq!(
+            one.as_deref(),
+            Some(
+                "iCloud Passwords 可以更改此设置。如果此项无法保持开启，请在“扩展程序”中停用 iCloud Passwords。"
+            )
+        );
+    }
+
+    #[test]
+    fn only_enabled_extensions_with_the_privacy_permission_are_named() {
+        let extension = |name: &str, enabled: bool, permissions: &[&str]| InstalledExtension {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            enabled,
+            permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+            ..InstalledExtension::default()
+        };
+        let extensions = [
+            extension(
+                "iCloud Passwords",
+                true,
+                &[
+                    "Read and change your bookmarks",
+                    ardia_state::extension_rules::PRIVACY_WARNING,
+                ],
+            ),
+            extension(
+                "Paused",
+                false,
+                &[ardia_state::extension_rules::PRIVACY_WARNING],
+            ),
+            extension("Reader", true, &["Read and change your bookmarks"]),
+        ];
+        assert_eq!(
+            privacy_controlling_extensions(&extensions),
+            vec!["iCloud Passwords"]
+        );
+        assert_eq!(privacy_controlling_extensions(&[]), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn chromiums_granted_apis_outrank_the_permission_wording() {
+        let extension =
+            |name: &str, apis: Option<&[&str]>, permissions: &[&str]| InstalledExtension {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                enabled: true,
+                permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+                api_permissions: apis.map(|apis| apis.iter().map(|a| (*a).to_owned()).collect()),
+                ..InstalledExtension::default()
+            };
+        let extensions = [
+            extension(
+                "German iCloud",
+                Some(&["nativeMessaging", "privacy"]),
+                &["Ändern Ihrer datenschutzbezogenen Einstellungen"],
+            ),
+            extension(
+                "Lookalike",
+                Some(&["storage"]),
+                &[ardia_state::extension_rules::PRIVACY_WARNING],
+            ),
+            extension(
+                "Older Engine",
+                None,
+                &[ardia_state::extension_rules::PRIVACY_WARNING],
+            ),
+            extension("Unread", None, &["更改您的隐私相关设置"]),
+        ];
+        assert_eq!(
+            privacy_controlling_extensions(&extensions),
+            vec!["German iCloud", "Older Engine"]
+        );
+    }
+
+    #[test]
+    fn an_extension_name_that_looks_like_a_placeholder_stays_verbatim() {
+        assert_eq!(
+            kept_off_by_extensions_note(&["{second}", "B"]).as_deref(),
+            Some(
+                "{second} and B can change this setting. If it won't stay on, turn them off in Extensions."
+            )
         );
     }
 

@@ -197,6 +197,25 @@ test("cargo slots: two builds run at once at half the cores, a third gives up wi
   assert.equal(await second.release(), 0);
 });
 
+test("cargo slots: a non-interactive shell whose PATH lacks the tool dirs still finds sccache", { skip: !canLock && "needs lockf or flock" }, (t) => {
+  const lock = lockRoot(t);
+  const home = join(lock.root, "home");
+  const cargoBin = join(home, ".cargo", "bin");
+  const onPath = join(lock.root, "on-path");
+  mkdirSync(cargoBin, { recursive: true });
+  mkdirSync(onPath);
+  writeFileSync(join(cargoBin, "sccache"), "#!/bin/bash\n", { mode: 0o755 });
+  writeFileSync(join(onPath, "cargo"), "#!/bin/bash\n", { mode: 0o755 });
+  const lockDir = dirname(spawnSync("bash", ["-c", "command -v lockf || command -v flock"], { encoding: "utf8" }).stdout.trim());
+  const env = { ...cargoEnv(lock.env), HOME: home, PATH: `${onPath}:${lockDir}:/usr/bin:/bin:/usr/sbin:/sbin` };
+  delete env.RUSTC_WRAPPER;
+  const run = spawnSync(locked, ["cargo", "--wait", "5", "--", "/bin/bash", "-c", 'echo "$RUSTC_WRAPPER"; echo "$PATH"'], { env, encoding: "utf8", timeout: 20_000 });
+  assert.equal(run.status, 0, run.stderr);
+  const [wrapper, path] = run.stdout.trim().split("\n");
+  assert.equal(wrapper, join(cargoBin, "sccache"));
+  assert.equal(path, env.PATH, "the build keeps the caller's PATH");
+});
+
 test("cargo slots: a nested call runs straight through, and a command's own exit 75 isn't mistaken for a busy slot", { skip: !canLock && "needs lockf or flock" }, (t) => {
   const { root, env } = lockRoot(t);
   const started = join(root, "started");

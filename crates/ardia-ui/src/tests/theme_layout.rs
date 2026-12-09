@@ -15,7 +15,7 @@ fn look(doc: serde_json::Value) -> Option<ardia_theme::theme_look::ThemeLook> {
     look
 }
 
-struct ThreadLook;
+pub(super) struct ThreadLook;
 
 impl Drop for ThreadLook {
     fn drop(&mut self) {
@@ -23,7 +23,7 @@ impl Drop for ThreadLook {
     }
 }
 
-fn wear(doc: serde_json::Value) -> ThreadLook {
+pub(super) fn wear(doc: serde_json::Value) -> ThreadLook {
     ardia_theme::theme_look::set_thread_look(ardia_theme::theme_look::ThreadLook::from_override(
         look(doc),
     ));

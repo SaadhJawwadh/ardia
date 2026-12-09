@@ -287,6 +287,9 @@ pub enum GlobalCommand {
         origin: Option<String>,
         audio: Option<String>,
     },
+    CloseNativeDisplaySource {
+        source_id: String,
+    },
     SetPagesPickDisplayMedia {
         enabled: bool,
     },
@@ -330,7 +333,10 @@ impl GlobalCommand {
             Self::StartCasting { sink_id, .. } if sink_id.is_empty() => {
                 Err(EngineError::bad_argument("casting needs a sink"))
             }
-            Self::AllowDesktopCapture { source_id, .. } if source_id.is_empty() => {
+            Self::AllowDesktopCapture { source_id, .. }
+            | Self::CloseNativeDisplaySource { source_id }
+                if source_id.is_empty() =>
+            {
                 Err(EngineError::bad_argument("desktop capture needs a source"))
             }
             Self::SetVideoUpscalingTestConditions { conditions }
@@ -371,6 +377,7 @@ pub enum EngineQuery {
     VideoUpscalingState,
     DesktopCaptureAudio,
     PagesPickDisplayMedia,
+    NativeDisplayPicker,
     IsTracing,
     TestExternalLaunches,
     TestChooserEvents,

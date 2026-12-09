@@ -15,6 +15,7 @@ use crate::look::Palette;
 
 pub const REFRESH: Duration = Duration::from_millis(500);
 pub const CONSOLE_SHOWN: usize = 30;
+pub const ACCESS_SHOWN: usize = 12;
 pub const TAIL_SHOWN: usize = 6;
 
 pub struct PluginInspectorView {
@@ -374,6 +375,27 @@ fn plugin_card(
             ),
             p.text,
         ));
+    }
+    if !report.access_counts.is_empty() || !report.access_log.is_empty() {
+        let totals: Vec<String> = report
+            .access_counts
+            .iter()
+            .map(|row| format!("{} {}", row.domain, row.calls))
+            .collect();
+        body.push(heading(
+            if totals.is_empty() {
+                "Access activity".to_owned()
+            } else {
+                format!("Access activity  ·  {}", totals.join(" · "))
+            },
+            p,
+        ));
+        for row in report.access_log.iter().rev().take(ACCESS_SHOWN).rev() {
+            body.push(line(
+                format!("{}  [{}]  {}", row.at_ms, row.domain, row.detail),
+                p.text_secondary,
+            ));
+        }
     }
     body.push(heading(format!("Console ({})", report.console.len()), p));
     for row in report.console.iter().rev().take(CONSOLE_SHOWN).rev() {

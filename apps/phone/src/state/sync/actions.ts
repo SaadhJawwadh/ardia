@@ -33,6 +33,7 @@ import {
   createSendDedupe,
   createSendKey,
   pinAnnouncement,
+  pinRequest,
   type PinOutcome,
   queuedSendDetail,
   queuedSendToast,
@@ -284,9 +285,10 @@ export async function pinToMac(tab: BrowserTab, onSetup: () => void, showInTitle
     return;
   }
   const countUsage = usageCountingWindow();
-  const pinned = await settled(() => sync.pinToMac({ url: tab.url, title: tab.title, profileSyncId: tab.profileSyncId }), false);
+  const request = pinRequest(tab, selectedProfileId());
+  const pinned = await settled(() => sync.pinToMac(request), false);
   if (pinned) {
-    notePinSent(tab.profileSyncId ?? selectedProfileId(), tab.url);
+    notePinSent(request.profileSyncId, request.url);
     countUsage("pins_to_mac");
   }
   announce(pinned ? "pinned" : "failed");

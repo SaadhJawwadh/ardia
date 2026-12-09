@@ -9,6 +9,7 @@ use super::contributions::{self, Contributions};
 use super::program_decls::{self, TelemetryDisclosure};
 
 pub const MANIFEST_VERSION: i64 = 3;
+pub const HOST_API_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "plugin.json";
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 pub const MAX_ID_BYTES: usize = 64;
@@ -57,6 +58,7 @@ pub struct ManifestV3 {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub api_version: u32,
     pub description: String,
     pub main: Option<String>,
     pub capabilities: Capabilities,
@@ -445,6 +447,18 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
     }
     let name = reader.text("name", 80, true);
     let version = reader.text("version", 32, false);
+    let api_version = match doc.get("apiVersion") {
+        None => HOST_API_VERSION,
+        Some(Value::Number(num)) if num.as_u64() == Some(u64::from(HOST_API_VERSION)) => {
+            HOST_API_VERSION
+        }
+        Some(_) => {
+            reader
+                .problems
+                .push(format!("apiVersion must be {HOST_API_VERSION}"));
+            HOST_API_VERSION
+        }
+    };
     let description = reader.text("description", 300, false);
     let main = match doc.get("main") {
         None => None,
@@ -525,6 +539,7 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         id,
         name,
         version,
+        api_version,
         description,
         main,
         capabilities,

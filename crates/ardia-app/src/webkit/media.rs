@@ -2139,6 +2139,89 @@ process.stdout.write(JSON.stringify(out));
         (app, tab)
     }
 
+    const NOW_PLAYING_ARTWORK_HARNESS: &str = r#"
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const source = readFileSync(process.argv[1], "utf8");
+class MediaElement { addEventListener() {} }
+const artworkOf = (artwork, poster, posterAttribute) => {
+  const timers = [], listeners = {}, posted = [];
+  const video = Object.assign(new MediaElement(), { tagName: "VIDEO", isConnected: true, paused: false, ended: false, muted: false, volume: 1, currentTime: 30, duration: 120, playbackRate: 1, videoWidth: 640, poster });
+  if (posterAttribute !== undefined) video.getAttribute = (name) => (name === "poster" ? posterAttribute : null);
+  const document = { readyState: "complete", addEventListener: (name, run) => (listeners[name] ??= []).push(run), removeEventListener() {}, querySelectorAll: (s) => (s === "video" || s === "video, audio" ? [video] : []), body: null, documentElement: {} };
+  const mediaSession = { playbackState: "playing", metadata: artwork && { title: "Clip", artist: "", album: "", artwork } };
+  const window = { document, addEventListener() {}, location: { protocol: "https:", hostname: "example.test", origin: "https://example.test" }, navigator: { mediaSession }, performance: { now: () => 0 }, setTimeout: (fn) => timers.push(fn), requestAnimationFrame() {}, EventTarget: class { addEventListener() {} }, HTMLMediaElement: MediaElement, HTMLVideoElement: MediaElement, webkit: { messageHandlers: { ardia: { postMessage: (m) => posted.push(m) } } } };
+  window.window = window.parent = window.top = window;
+  runInNewContext(source, window);
+  for (const run of listeners.playing || []) run({ type: "playing", target: video, isTrusted: true });
+  while (timers.length) timers.shift()();
+  const reports = posted.filter((m) => m.kind === "nowPlaying" && m.data);
+  return reports.length ? reports.at(-1).data.artwork : "unreported";
+};
+const cover = { src: "https://cdn.example.test/cover-256.jpg", sizes: "256x256" };
+const data = { src: "data:image/png;base64,AAAA", sizes: "512x512" };
+const poster = "https://example.test/thumbs/clip.jpg";
+const large = { src: "https://cdn.example.test/cover-512.jpg", sizes: "512x512" };
+const small = { src: "https://cdn.example.test/cover-96.jpg", sizes: "96x96" };
+const oversized = { src: `https://cdn.example.test/${"a".repeat(2048)}.jpg`, sizes: "1024x1024" };
+process.stdout.write(JSON.stringify([
+  artworkOf([cover, data], poster),
+  artworkOf([data], poster),
+  artworkOf([data], ""),
+  artworkOf([cover], poster),
+  artworkOf(null, poster),
+  artworkOf([large, small], poster),
+  artworkOf([oversized, small], poster),
+  artworkOf([oversized], poster),
+  artworkOf(null, `https://example.test/${"p".repeat(2048)}.jpg`),
+  artworkOf([{ src: large.src, sizes: "16x16\t512x512" }, { src: cover.src, sizes: "256x256" }], poster),
+  artworkOf([{ src: large.src, sizes: "16x16\n512x512" }, { src: cover.src, sizes: "256x256" }], poster),
+  artworkOf(null, "https://example.test/watch", ""),
+  artworkOf(null, "https://example.test/watch", "   "),
+  artworkOf(null, poster, "thumbs/clip.jpg"),
+]));
+"#;
+
+    #[test]
+    fn the_largest_fetchable_session_artwork_wins_over_data_oversized_addresses_and_the_poster() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("world.js");
+        std::fs::write(&script, crate::webkit::services::WORLD_SCRIPT).expect("script");
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", NOW_PLAYING_ARTWORK_HARNESS])
+            .arg(&script)
+            .output()
+            .expect("node runs the page script");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: Value = serde_json::from_slice(&output.stdout).expect("json");
+        let cover = "https://cdn.example.test/cover-256.jpg";
+        let poster = "https://example.test/thumbs/clip.jpg";
+        let small = "https://cdn.example.test/cover-96.jpg";
+        assert_eq!(
+            out,
+            json!([
+                cover,
+                poster,
+                "data:image/png;base64,AAAA",
+                cover,
+                poster,
+                "https://cdn.example.test/cover-512.jpg",
+                small,
+                poster,
+                null,
+                "https://cdn.example.test/cover-512.jpg",
+                "https://cdn.example.test/cover-512.jpg",
+                null,
+                null,
+                poster
+            ])
+        );
+    }
+
     #[test]
     fn hostile_pip_ended_and_unloaded_messages_do_not_mutate_state() {
         let (app, tab) = live_pip_tab("hostile-pip-tab");

@@ -311,7 +311,6 @@ windows_feeds_live=1
 [ "$dry" = 1 ] || [ "$arch" != arm64 ] || check_windows_feeds
 
 tap() {
-  [ "$arch" = arm64 ] || { echo "note: the Homebrew tap's cask is the Apple Silicon app's, so the $arch publish leaves it alone"; return 0; }
   [ "${PUBLISH_TAP:-1}" = 0 ] && { echo "note: the Homebrew tap is left alone (PUBLISH_TAP=0): run update-tap.sh $version"; return 0; }; "$here/update-tap.sh" "$@"; }
 [ "$dry" = 1 ] && { tap "$version" --dry-run || true; echo "dry run: nothing published"; exit 0; }
 status=0

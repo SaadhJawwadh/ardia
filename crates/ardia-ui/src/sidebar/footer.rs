@@ -9,9 +9,10 @@ use ardia_state::{Action, ProfileId};
 use ardia_theme::layout::sidebar;
 use gpui::{
     Animation, AnimationExt, AnyElement, ElementId, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, div, prelude::*,
+    SharedString, Styled, deferred, div, prelude::*,
 };
 
+use crate::chrome_slots::SlotId;
 use crate::msg::{MenuTarget, Msg};
 use crate::primitives::controls::EmptyDrag;
 use crate::sidebar::header::{
@@ -304,25 +305,38 @@ fn tooltip_above(c: &Chrome, name: SharedString, cell: f32, key: String) -> AnyE
     let p = *c.surface().p;
     let delay = TOOLTIP_DELAY.as_secs_f32();
     let total = delay + TOOLTIP_FADE.as_secs_f32();
-    div()
-        .absolute()
-        .left(px(cell / 2.0 - 140.0))
-        .w(px(280.0))
-        .bottom(px(sidebar::SWITCHER_BAND_HEIGHT / 2.0 + DOT_TOOLTIP_LIFT))
-        .flex()
-        .justify_center()
-        .child(crate::primitives::controls::tooltip_above_plate_raw(
-            name, &p,
-        ))
-        .with_animation(
-            ElementId::Name(SharedString::from(key)),
-            Animation::new(Duration::from_secs_f32(total)),
-            move |this, delta| {
-                let at = delta * total;
-                this.opacity(((at - delay) / (total - delay)).clamp(0.0, 1.0))
-            },
-        )
-        .into_any_element()
+    deferred(
+        div()
+            .absolute()
+            .left(px(cell / 2.0 - 140.0))
+            .w(px(280.0))
+            .bottom(px(sidebar::SWITCHER_BAND_HEIGHT / 2.0 + DOT_TOOLTIP_LIFT))
+            .flex()
+            .justify_center()
+            .child(
+                crate::primitives::controls::tooltip_above_plate_raw(name.clone(), &p)
+                    .relative()
+                    .children(crate::sidebar::paint_log::probe(|| {
+                        crate::sidebar::paint_log::Probe {
+                            mark: crate::sidebar::paint_log::Mark::ProfileTooltip,
+                            key: name.clone(),
+                            text: name,
+                            icon: false,
+                            active: false,
+                            stand_in: false,
+                        }
+                    })),
+            )
+            .with_animation(
+                ElementId::Name(SharedString::from(key)),
+                Animation::new(Duration::from_secs_f32(total)),
+                move |this, delta| {
+                    let at = delta * total;
+                    this.opacity(((at - delay) / (total - delay)).clamp(0.0, 1.0))
+                },
+            ),
+    )
+    .into_any_element()
 }
 
 fn mark(
@@ -735,12 +749,52 @@ fn dots_band(c: &Chrome) -> f32 {
     }
 }
 
-pub fn footer_height(c: &Chrome) -> f32 {
+pub const PLUGIN_FOOTER_BAND: f32 = sidebar::FOOTER_HEIGHT;
+
+fn plugin_band(c: &Chrome) -> f32 {
+    if crate::chrome_slots::shown_in(SlotId::SidebarFooter, c.window.id.as_str()) {
+        PLUGIN_FOOTER_BAND
+    } else {
+        0.0
+    }
+}
+
+fn stock_height(c: &Chrome) -> f32 {
     dots_band(c) + bottom_field_band(c)
 }
 
+pub fn footer_height(c: &Chrome) -> f32 {
+    stock_height(c) + plugin_band(c)
+}
+
 pub fn footer(c: &Chrome, position: f32) -> Option<AnyElement> {
-    let height = footer_height(c);
+    let band = plugin_band(c);
+    if band <= 0.0 {
+        return stock_footer(c, position);
+    }
+    let stock = stock_footer(c, position);
+    Some(
+        div()
+            .debug_selector(|| "sidebar-footer-slot".into())
+            .flex_none()
+            .flex()
+            .flex_col()
+            .mx(px(-sidebar::INSET))
+            .px(px(sidebar::INSET))
+            .h(px(stock_height(c) + band))
+            .overflow_hidden()
+            .child(crate::chrome_slots::compose(
+                SlotId::SidebarFooter,
+                c.window.id.as_str(),
+                c.active.map(|tab| tab.id.as_str()),
+                || stock.unwrap_or_else(|| div().into_any_element()),
+            ))
+            .into_any_element(),
+    )
+}
+
+fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
+    let height = stock_height(c);
     if height <= 0.0 {
         return None;
     }

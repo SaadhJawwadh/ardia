@@ -13,7 +13,8 @@
 #     AC_CARGO_BUILD_SLOTS slots (default 2) at cores/slots jobs each; --check takes one of AC_CARGO_CHECK_SLOTS check
 #     slots (default 1) at a quarter of the cores, for fmt, clippy and test runs before a push, so they never queue behind
 #     an app build, and falls back to a free build slot. CARGO_BUILD_JOBS is set to the slot's jobs and RUSTC_WRAPPER
-#     to sccache when it is installed. Test threads are left alone: the GPUI tests mostly wait, an ardia-ui run used
+#     to sccache when it is installed, found in ~/.cargo/bin, /opt/homebrew/bin or /usr/local/bin even when a bare
+#     SSH PATH lacks them. Test threads are left alone: the GPUI tests mostly wait, an ardia-ui run used
 #     0.6 cores uncapped and took 3x as long at two threads (#5517). On the owner's working Mac (the
 #     file ~/.config/ardia/owner-mac exists; AC_OWNER_MAC_MARKER moves it) every slot gets half its usual jobs, so
 #     agents' Rust work stays under half its cores. A command already inside a cargo slot runs straight through. Measured on mini
@@ -318,7 +319,7 @@ if [[ $name == cargo ]]; then
   fi
   if [[ -z "${RUSTC_WRAPPER+set}" ]]; then
     command -v cargo >/dev/null 2>&1 || { [[ -x "$HOME/.cargo/bin/cargo" ]] && export PATH="$HOME/.cargo/bin:$PATH"; }
-    wrapper=$(command -v sccache 2>/dev/null || true)
+    wrapper=$(PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"; command -v sccache 2>/dev/null || true)
     [[ -n "$wrapper" ]] && export RUSTC_WRAPPER=$wrapper
   fi
   marks=$(mktemp -d "${TMPDIR:-/tmp}/locked-cargo.XXXXXX") || exit 1

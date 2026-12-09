@@ -359,20 +359,33 @@ pub fn partition_site(key: &str) -> Option<String> {
     Some(format!("{}://{host}", fields[0]))
 }
 
+const SESSION_FILES: [&str; 3] = [
+    "sessionstore-backups/recovery.jsonlz4",
+    "sessionstore.jsonlz4",
+    "sessionstore-backups/previous.jsonlz4",
+];
+
+pub fn session_problem(profile: &Path) -> Option<String> {
+    SESSION_FILES
+        .iter()
+        .find_map(|name| match std::fs::metadata(profile.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Some(format!("Couldn't read {name}: {e}"))
+            }
+            _ => None,
+        })
+}
+
 pub fn session_file(profile: &Path) -> Option<PathBuf> {
-    [
-        "sessionstore-backups/recovery.jsonlz4",
-        "sessionstore.jsonlz4",
-        "sessionstore-backups/previous.jsonlz4",
-    ]
-    .iter()
-    .map(|name| profile.join(name))
-    .filter_map(|path| {
-        let modified = std::fs::metadata(&path).ok()?.modified().ok();
-        Some((modified, path))
-    })
-    .max_by_key(|(modified, _)| *modified)
-    .map(|(_, path)| path)
+    SESSION_FILES
+        .iter()
+        .map(|name| profile.join(name))
+        .filter_map(|path| {
+            let modified = std::fs::metadata(&path).ok()?.modified().ok();
+            Some((modified, path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
 }
 
 pub fn decompress_mozlz4(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -531,7 +544,9 @@ pub fn session(json: &[u8]) -> Result<OpenTabs, String> {
 }
 
 pub fn load_session(profile: &Path) -> Result<OpenTabs, String> {
-    let file = session_file(profile).ok_or("No session store in this profile")?;
+    let file = session_file(profile).ok_or_else(|| {
+        session_problem(profile).unwrap_or_else(|| "No session store in this profile".to_owned())
+    })?;
     let data =
         crate::import_readers::read_regular(&file, crate::import_readers::PROFILE_FILE_BYTES)
             .map_err(|e| e.to_string())?;

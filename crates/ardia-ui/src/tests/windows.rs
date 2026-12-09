@@ -499,6 +499,82 @@ fn settings_popups_pick_values_and_use_native_menus_when_available(cx: &mut Test
     }
 }
 
+#[gpui::test]
+fn sidebar_text_size_slider_keys_and_menu_resize_the_sidebar_live(cx: &mut TestAppContext) {
+    use ardia_theme::SidebarTextSize;
+    use ardia_theme::layout::sidebar;
+    let shown = |s: &mut Win<'_, SettingsWindowView>| {
+        let size = s.cfg().sidebar_text_size;
+        let saved = s.cfg().get("sidebarTextSize");
+        (size.pt(), saved, sidebar::row_height())
+    };
+    let mut s = Win::settings_on(cx, "settings-pane:Appearance");
+    s.reveal("appearance.sidebarTextSize");
+    assert_eq!(shown(&mut s), (13, Some("default".into()), 34.0));
+    assert!(!s.has("sidebar-text-size-reset"));
+
+    let slider = s.bounds("slider:sidebarTextSize").expect("slider");
+    s.click_at(point(slider.right() - px(8.), slider.center().y));
+    assert_eq!(shown(&mut s), (20, Some(20.into()), 52.0));
+    let slider = s.bounds("slider:sidebarTextSize").expect("slider");
+    s.click_at(point(slider.left() + px(8.), slider.center().y));
+    assert_eq!(shown(&mut s), (11, Some(11.into()), 29.0));
+    assert!(s.has("sidebar-text-size-reset"));
+
+    let ring_on_slider = |s: &mut Win<'_, SettingsWindowView>| {
+        let slider = s.bounds("slider:sidebarTextSize").expect("slider");
+        s.bounds("focus-ring")
+            .is_some_and(|ring| (ring.center().y - slider.center().y).abs() < px(2.))
+    };
+    let mut tabs = 0;
+    while !ring_on_slider(&mut s) {
+        assert!(tabs < 400, "Tab never reaches the sidebar text size slider");
+        s.keys("tab");
+        tabs += 1;
+    }
+    for (key, points) in [("right", 12), ("right", 13), ("right", 14), ("left", 13)] {
+        s.keys(key);
+        assert_eq!(s.cfg().sidebar_text_size.pt(), points, "{key}");
+    }
+    assert_eq!(shown(&mut s), (13, Some("default".into()), 34.0));
+    s.keys("end");
+    assert_eq!(shown(&mut s), (20, Some(20.into()), 52.0));
+    s.keys("home");
+    assert_eq!(s.cfg().sidebar_text_size.pt(), 11);
+
+    s.host.take_calls();
+    s.host.set_menu_pick(Some(Some("15".into())));
+    s.click("popup:appearance.sidebarTextSize");
+    let menus = s.map_calls(|c| match c {
+        HostCall::ShowMenu(it) => Some(it),
+        _ => None,
+    });
+    let listed: Vec<_> = menus[0]
+        .iter()
+        .map(|i| (i.id.as_str(), i.title.as_str(), i.checked))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("11", "11 pt", true),
+            ("12", "12 pt", false),
+            ("13", "Default", false),
+            ("14", "14 pt", false),
+            ("15", "Large", false),
+            ("16", "16 pt", false),
+            ("17", "Larger", false),
+            ("18", "18 pt", false),
+            ("19", "19 pt", false),
+            ("20", "20 pt", false),
+        ]
+    );
+    assert_eq!(shown(&mut s), (15, Some("large".into()), 39.0));
+    s.click("sidebar-text-size-reset");
+    assert_eq!(shown(&mut s), (13, Some("default".into()), 34.0));
+    assert_eq!(s.cfg().sidebar_text_size, SidebarTextSize::DEFAULT);
+    assert!(!s.has("sidebar-text-size-reset"));
+}
+
 struct DrawnAs;
 
 impl DrawnAs {

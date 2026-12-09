@@ -124,6 +124,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["usage_counts", "tabs_opened", "searches", "pins_to_mac", "tabs_sent", "page_processes_gone", "links_given_up", "pages_reloaded_online", "failure_screens_unstuck", "find_opened_system", "find_opened_bar", "find_closed_bar", "spaces_swiped", "tray_hidden_rows_opened", "deck_pictures_late", "deck_pictures_at_press", "deck_opens_while_landing", "bar_taps_unanswered", "tray_back_swiped", "search_tabs_opened", "spaces_picked", "tabs_moved_to_space", "pages_printed", "pages_translated", "pinned_tabs_refound", "site_permissions_revoked", "card_opens_waited", "native_menus_opened", "drawn_menus_opened", "library_opened", "deck_grid_shown", "landscape_shown", "duo_layout_shown", "list_sheets_late", "settings_opened_cold", "list_pages_added", "search_reveals_late", "address_field_scrolled", "deck_bar_swipes", "tabs_swiped_closed", "tabs_swiped_reopened", "tabs_returned_to_app", "page_menu_tapped_away", "new_tab_search_opened", "new_tab_pins_opened", "deck_incognito_switches", "deck_bar_swipes_returned", "tabs_bar_swiped", "tab_swipe_hints_shown", "deck_pulls_hitched", "bottom_bar_collapses"],
       },
       {
+        text: "In the same daily counts: how often Undo restored tabs after Close All, and how often Undo moved a tab back to its previous space. Counts only, never which tabs or spaces, and never while browsing privately",
+        fields: ["close_all_undone", "move_to_space_undone"],
+      },
+      {
         text: "In the same daily counts, how often you connected Google Drive sync, how often Ardia lost access, and how many records exceeded the sync size limit",
         fields: ["sync_drive_connected", "sync_drive_access_lost", "sync_drive_oversized_records"],
       },

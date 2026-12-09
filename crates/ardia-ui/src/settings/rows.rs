@@ -159,6 +159,7 @@ pub enum Custom {
     SyncSection,
     SyncSectionPart,
     InterfaceSize,
+    SidebarTextSize,
     DefaultPageZoom,
     ProfileBar,
     ProfileColour,
@@ -558,11 +559,6 @@ const SELECTED_TOP_APP: Options = &[
     ("ring", "Ring"),
     ("fill", "Fill only"),
     ("outline", "Outline only"),
-];
-const SIDEBAR_TEXT_SIZES: Options = &[
-    ("default", "Default"),
-    ("large", "Large"),
-    ("larger", "Larger"),
 ];
 const SWITCHER_ORDERS: Cards = &[
     (
@@ -1017,7 +1013,7 @@ pub const ROWS: &[Row] = &[
     row("appearance.defaultPageZoom", Appearance, "Size and text", "Default page zoom", Control::Custom(C::DefaultPageZoom))
         .explains("Sites you zoom yourself keep their own zoom.")
         .keys("page zoom default zoom zoom level web page size page size text size bigger smaller larger accessibility low vision"),
-    row("appearance.sidebarTextSize", Appearance, "Size and text", "Sidebar text size", Popup("sidebarTextSize", SIDEBAR_TEXT_SIZES))
+    row("appearance.sidebarTextSize", Appearance, "Size and text", "Sidebar text size", Control::Custom(C::SidebarTextSize))
         .says("Titles and icons in the sidebar.")
         .keys("bigger text larger text large text text size small text readability readable low vision accessibility a11y tab titles arc")
         .when(When::Sidebar, NEEDS_SIDEBAR),

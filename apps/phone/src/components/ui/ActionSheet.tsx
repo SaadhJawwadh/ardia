@@ -8,6 +8,7 @@ import { focusForScreenReader, takeHandedFocus } from "./coverFocus";
 import { useDesign } from "./design";
 import { useFocusReturn } from "./focusReturn";
 import { MATERIAL_STATE } from "./materialRoles";
+import { FabricCatchUp } from "./FabricCatchUp";
 import { useMaterialBack } from "./MaterialSurfaces";
 import { useMaterialTheme } from "./materialTheme";
 import { materialDuration, materialMotion, materialMove, materialShape, materialSize, materialType } from "./materialTokens";
@@ -116,11 +117,16 @@ function MaterialDialogCard({ title, message, actions, cancel = dismissWords.can
   }, [leaving, reduceMotion]);
   const fade = useAnimatedStyle(() => ({ opacity: shown.value }));
   const panelStyle = useAnimatedStyle(() => ({ transform: [{ scale: 0.9 + 0.1 * shown.value }] }));
+  const dialogMotionNow = () => {
+    "worklet";
+    return shown.value;
+  };
   const cancelAction = screenReaderActions([{ name: "cancel", label: cancel, run: onCancel }]);
   const buttons = [{ title: cancel, destructive: false, onPress: onCancel, dismisses: true }, ...actions.map((action) => ({ ...action, dismisses: false }))];
   const ripple = { color: withAlpha(scheme.onSurface, MATERIAL_STATE.pressed), foreground: true };
   return (
     <Animated.View style={[StyleSheet.absoluteFill, fade]} pointerEvents={leaving ? "none" : "auto"} collapsable={false} accessibilityElementsHidden={leaving} importantForAccessibility={leaving ? "no-hide-descendants" : "auto"}>
+      {leaving ? null : <FabricCatchUp motion={dialogMotionNow} testID="drawnActionSheetFabricCatchUp" />}
       <Pressable testID="drawnConfirmationOutside" accessible={false} importantForAccessibility="no" style={[StyleSheet.absoluteFill, { backgroundColor: withAlpha(scheme.scrim, MATERIAL_STATE.scrim) }]} onPress={onCancel} />
       <View style={styles.centre} pointerEvents="box-none">
         <Animated.View testID="drawnActionSheet" accessibilityViewIsModal style={[styles.dialog, { width, maxHeight, backgroundColor: scheme.surfaceContainerHigh }, panelStyle]}>

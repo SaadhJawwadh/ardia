@@ -7,6 +7,7 @@ use ardia_ui::host::{OfficialPlugin, OfficialPluginState};
 use super::manager::Manager;
 use super::official::read_receipts;
 use super::official::tests::{Served, approve_v2, archive, entry};
+use super::programs::{LinkState, SPOOFED_OFFICIAL};
 use super::programs_tests::bench;
 use crate::plugins::official::{CANCELLED, Download, FetchFailure, Limits};
 
@@ -318,4 +319,176 @@ fn repeated_official_queries_reuse_cached_verification_and_still_detect_tamperin
     let after_remove = fresh.official_plugins();
     assert_eq!(after_remove[0].state, OfficialPluginState::Available);
     assert_eq!(fresh.intact_hash_passes(), 2);
+}
+
+#[test]
+fn start_hashes_an_enabled_official_plugin_once_and_serves_the_ui_from_that_verification() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &super::official::tests::saved(&bench, &good))
+        .unwrap();
+    bench.manager.discover();
+    assert_eq!(
+        bench.manager.set_grant(
+            "cli",
+            ardia_ui::plugins::disclosure::AccessToggle::Enabled,
+            true
+        ),
+        Ok(true)
+    );
+    assert!(!bench.manager.is_running("cli"));
+    bench.manager.reset_intact_hash_passes();
+
+    bench.manager.start();
+    assert!(bench.manager.is_running("cli"));
+    assert_eq!(
+        bench.manager.intact_hash_passes_during_discovery(),
+        0,
+        "the Discovery timing never pays for a package hash"
+    );
+    assert_eq!(
+        bench.manager.intact_hash_passes(),
+        1,
+        "launching, linking programs and warming the cache share one hash of the package"
+    );
+
+    let listed = bench.manager.official_plugins();
+    assert_eq!(listed[0].state, OfficialPluginState::Installed);
+    let detail = bench.manager.official_detail("cli").expect("v3 detail");
+    assert!(
+        !detail
+            .problems
+            .iter()
+            .any(|p| p == super::official::TAMPERED_OFFICIAL)
+    );
+    assert_eq!(bench.manager.intact_hash_passes(), 1);
+    bench.manager.shutdown();
+}
+
+#[test]
+fn start_verifies_an_installed_official_plugin_that_will_not_launch_before_the_ui_asks() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &super::official::tests::saved(&bench, &good))
+        .unwrap();
+    let catalog = bench.manager.official_catalog();
+    bench.manager.shutdown();
+
+    let fresh = Manager::new(
+        super::manager::ManagerConfig {
+            data_dir: bench.data.clone(),
+            config_dir: bench.config,
+            isolated: true,
+            persist_grants: true,
+        },
+        Arc::new(super::programs_tests::NoBrowser),
+        Arc::new(super::programs_tests::Quiet),
+    );
+    fresh.set_official_catalog(catalog);
+    fresh.start();
+    assert!(!fresh.is_running("cli"));
+    assert_eq!(fresh.intact_hash_passes_during_discovery(), 0);
+    assert_eq!(fresh.intact_hash_passes(), 1);
+
+    assert_eq!(
+        fresh.official_plugins()[0].state,
+        OfficialPluginState::Installed
+    );
+    assert_eq!(
+        fresh.intact_hash_passes(),
+        1,
+        "the UI query reuses the launch warm-up"
+    );
+    fresh.shutdown();
+}
+
+#[test]
+fn safe_mode_start_still_verifies_an_enabled_official_plugin_it_will_not_launch() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &super::official::tests::saved(&bench, &good))
+        .unwrap();
+    bench.manager.discover();
+    assert_eq!(
+        bench.manager.set_grant(
+            "cli",
+            ardia_ui::plugins::disclosure::AccessToggle::Enabled,
+            true
+        ),
+        Ok(true)
+    );
+    assert!(
+        bench
+            .manager
+            .enter_safe_mode(super::safe_mode::SafeModeReason::Inspector)
+    );
+    bench.manager.reset_intact_hash_passes();
+
+    bench.manager.start();
+    assert!(!bench.manager.is_running("cli"));
+    assert_eq!(bench.manager.intact_hash_passes_during_discovery(), 0);
+    assert_eq!(bench.manager.intact_hash_passes(), 1);
+
+    assert_eq!(
+        bench.manager.official_plugins()[0].state,
+        OfficialPluginState::Installed
+    );
+    assert_eq!(bench.manager.intact_hash_passes(), 1);
+    bench.manager.shutdown();
+}
+
+#[test]
+fn programs_link_from_a_fresh_hash_when_the_folder_changes_after_launch_verification() {
+    let bench = bench();
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &super::official::tests::saved(&bench, &good))
+        .unwrap();
+    bench.manager.discover();
+    assert_eq!(
+        bench.manager.set_grant(
+            "cli",
+            ardia_ui::plugins::disclosure::AccessToggle::Enabled,
+            true
+        ),
+        Ok(true)
+    );
+    bench.manager.start();
+    assert!(bench.manager.is_running("cli"));
+
+    bench.manager.reset_intact_hash_passes();
+    let untouched = bench.manager.link_programs_after_launch_check("cli", || {});
+    assert!(
+        matches!(&untouched, Some(LinkState::Linked { failed, .. }) if failed.is_empty()),
+        "{untouched:?}"
+    );
+    assert_eq!(
+        bench.manager.intact_hash_passes(),
+        1,
+        "an unchanged folder links from the launch hash"
+    );
+
+    let program = bench.manager.official_root().join("cli/bin/ardia");
+    bench.manager.reset_intact_hash_passes();
+    let changed = bench.manager.link_programs_after_launch_check("cli", || {
+        std::fs::write(&program, "#!/bin/sh\necho changed after the launch check\n").unwrap();
+    });
+    assert_eq!(
+        changed,
+        Some(LinkState::Failed(SPOOFED_OFFICIAL.to_owned())),
+        "a folder that changed after the launch check is hashed again and refused"
+    );
+    assert_eq!(bench.manager.intact_hash_passes(), 2);
+    bench.manager.shutdown();
 }

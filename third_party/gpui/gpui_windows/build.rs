@@ -28,8 +28,6 @@ mod shader_compilation {
             crate::fast_rounded_clip_shader::generated_path(std::env::var("OUT_DIR").unwrap());
         let out_dir = std::env::var("OUT_DIR").unwrap();
 
-        println!("cargo:rerun-if-changed={}", shader_path.display());
-
         // Check if fxc.exe is available
         let fxc_path = find_fxc_compiler();
 

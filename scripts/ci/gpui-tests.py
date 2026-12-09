@@ -1,4 +1,5 @@
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -74,6 +75,7 @@ WINDOWS_RACE_LAB_THREADS = 2
 LIBTEST_CHUNK_TESTS = 24
 LIBTEST_RACE_CHUNK_TESTS = 4
 LIBTEST_CHUNK_CHARS = 12000
+LIBTEST_SLOW_SECONDS = 60
 LIBTEST_STARTED = re.compile(r"^test (\S+)(?: - [a-z ]+)? \.\.\. ", re.MULTILINE)
 LIBTEST_OUTCOME = re.compile(r"^test (\S+)(?: - [a-z ]+)? \.\.\. (ok|FAILED|ignored)\b", re.MULTILINE)
 UTF8_OUTPUT = {"encoding": "utf-8", "errors": "replace"}
@@ -536,15 +538,15 @@ def list_nextest(flags, allowed_packages=None, custom_harnesses=(), filter_expr=
 
 
 def nextest_config(junit, *, serial_bundle_script=False):
-    parts = [f"[profile.ci.junit]\npath = {json.dumps(str(junit))}\n"]
+    serial = {"serial-secret-service": "test(secret_service)"}
     if serial_bundle_script:
-        parts.append(
-            "[test-groups.serial-bundle-script]\n"
-            "max-threads = 1\n\n"
-            "[[profile.ci.overrides]]\n"
-            'filter = "test(bundle_script::)"\n'
-            'test-group = "serial-bundle-script"\n'
-        )
+        serial["serial-bundle-script"] = "test(bundle_script::)"
+    parts = [f"[profile.ci.junit]\npath = {json.dumps(str(junit))}\n"]
+    parts += [f"[test-groups.{group}]\nmax-threads = 1\n" for group in serial]
+    parts += [
+        f"[[profile.ci.overrides]]\nfilter = {json.dumps(expr)}\ntest-group = {json.dumps(group)}\n"
+        for group, expr in serial.items()
+    ]
     return "\n".join(parts)
 
 
@@ -693,7 +695,8 @@ def windows_libtest_jobs(standard, packages):
     custom = {(pkg, target) for pkg in packages for target in manifest_custom_harnesses(pkg)}
     jobs, expected, ignored = [], set(), set()
     runnable = 0
-    for pkg, target, kinds, exe, manifest_dir in standard:
+    binaries_by_name = sorted(standard, key=lambda entry: (entry[0], entry[1], entry[2], entry[3].name))
+    for pkg, target, kinds, exe, manifest_dir in binaries_by_name:
         if pkg not in allowed or ("test" in kinds and (pkg, target) in custom):
             continue
         runnable += 1
@@ -776,9 +779,11 @@ def run_libtest_jobs(jobs, *, workers, race_limit, run_job=None):
                 with ready:
                     running_races[0] -= job.race
                     done[0] += 1
+                    elapsed = time.monotonic() - started
+                    slow = f": {' '.join(job.names)}" if elapsed >= LIBTEST_SLOW_SECONDS else ""
                     print(
                         f"[{done[0]}/{total}] {outcome} {job.package}/{job.target} "
-                        f"{len(job.names)} test(s) in {time.monotonic() - started:.1f}s",
+                        f"{len(job.names)} test(s) in {elapsed:.1f}s{slow}",
                         flush=True,
                     )
                     ready.notify_all()
@@ -793,9 +798,10 @@ def run_libtest_jobs(jobs, *, workers, race_limit, run_job=None):
     return passed
 
 
-def finish_portable(platform, output, harnesses, expected, ignored, passed, doctests, ignored_doctests):
+def finish_portable(platform, output, harnesses, expected, ignored, passed, doctests, ignored_doctests, extra=None):
     result = report(expected, ignored, passed, doctests, ignored_doctests)
     result["harnesses"] = [f"{pkg}/{target}" for pkg, target in harnesses]
+    result.update(extra or {})
     print(
         f"==> {platform}: {len(result['passed'])} passed, {len(result['ignored'])} ignored, "
         f"{doctests} doctests, {len(harnesses)} harnesses",
@@ -815,19 +821,43 @@ def run_linux(packages, output, *, run_harnesses=False):
     finish_portable("linux", output, harnesses, expected, ignored, passed, doctests, ignored_doctests)
 
 
-def run_windows(packages, output, *, run_harnesses=False):
+def parse_shard(text):
+    index, slash, count = text.partition("/")
+    if not (slash and index.isdigit() and count.isdigit() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError(f"'{text}' is not a shard such as 1/2")
+    return int(index), int(count)
+
+
+def run_windows(packages, output, *, run_harnesses=False, shard=(1, 1)):
+    index, count = shard
+    first, last = index == 1, index == count
     harnesses = list(WINDOWS_HARNESSES) if run_harnesses else []
     pkg_flags = package_flags(packages, harnesses)
     executables, standard = build_all_tests(pkg_flags, harnesses)
-    jobs, expected, ignored = windows_libtest_jobs(standard, packages)
+    every_job, every_test, ignored = windows_libtest_jobs(standard, packages)
+    jobs = every_job[index - 1::count]
+    expected = {job.identity(name) for job in jobs for name in job.names}
     workers = os.cpu_count() or 4
-    print(f"==> windows: {len(expected)} tests in {len(jobs)} libtest chunks on {workers} workers", flush=True)
+    print(
+        f"==> windows shard {index}/{count}: {len(expected)} of {len(every_test)} tests "
+        f"in {len(jobs)} of {len(every_job)} libtest chunks on {workers} workers",
+        flush=True,
+    )
     passed = run_libtest_jobs(jobs, workers=workers, race_limit=WINDOWS_RACE_LAB_THREADS)
     if passed != expected:
         raise ValueError(f"windows: missing {sorted(expected - passed)}, unexpected {sorted(passed - expected)}")
-    lanes = [[harness_job(executables, pair) for pair in harnesses]]
-    doctests, ignored_doctests = run_lanes(lanes, beside=lambda: run_doctests(pkg_flags))
-    finish_portable("windows", output, harnesses, expected, ignored, passed, doctests, ignored_doctests)
+    run_here = harnesses if last else []
+    lanes = [[harness_job(executables, pair) for pair in run_here]]
+    doctests, ignored_doctests = 0, 0
+    if first:
+        doctests, ignored_doctests = run_lanes(lanes, beside=lambda: run_doctests(pkg_flags))
+    else:
+        run_lanes(lanes)
+    finish_portable(
+        f"windows {index}/{count}", output, run_here, expected, ignored if first else set(),
+        passed, doctests, ignored_doctests,
+        extra={"shard": [index, count], "listed": sorted(every_test)},
+    )
 
 
 def start_clippy(packages, target_dir):
@@ -970,6 +1000,27 @@ def run_macos(packages, output, *, all_tests=False, run_visual=False, run_attach
     output.write_text(json.dumps(result, indent=2) + "\n")
 
 
+def verify_windows(paths):
+    reports = [json.loads(path.read_text()) for path in paths]
+    shards = sorted(tuple(report["shard"]) for report in reports)
+    count = shards[-1][1] if shards else 0
+    if not shards or shards != [(index, count) for index in range(1, count + 1)]:
+        raise ValueError(f"windows: reports from shards {shards}, not one from each of 1..{count}")
+    listings = {tuple(report["listed"]) for report in reports}
+    if len(listings) != 1:
+        raise ValueError(f"windows: the {count} shards listed {len(listings)} different test inventories")
+    listed = set(next(iter(listings)))
+    runs = Counter(name for report in reports for name in report["passed"])
+    twice = sorted(name for name, seen in runs.items() if seen > 1)
+    missing = sorted(listed - set(runs))
+    unlisted = sorted(set(runs) - listed)
+    if twice or missing or unlisted:
+        raise ValueError(
+            f"windows: ran twice {twice[:15]}, never ran {missing[:15]}, not listed {unlisted[:15]}"
+        )
+    print(f"==> windows: all {len(listed)} listed tests passed exactly once across {count} shards", flush=True)
+
+
 def verify(macos_path, linux_path=None):
     macos = json.loads(macos_path.read_text())
     linux = json.loads(linux_path.read_text()) if linux_path is not None else None
@@ -1015,6 +1066,7 @@ def main():
     windows_cmd.add_argument("report", type=Path)
     windows_cmd.add_argument("--crates", required=True)
     windows_cmd.add_argument("--harnesses", action="store_true")
+    windows_cmd.add_argument("--shard", type=parse_shard, default=(1, 1))
 
     macos_cmd = subparsers.add_parser("macos")
     macos_cmd.add_argument("report", type=Path)
@@ -1023,6 +1075,9 @@ def main():
     macos_cmd.add_argument("--visual", action="store_true")
     macos_cmd.add_argument("--attached", action="store_true")
     macos_cmd.add_argument("--clippy-target-dir", type=Path)
+
+    verify_windows_cmd = subparsers.add_parser("verify-windows")
+    verify_windows_cmd.add_argument("reports", type=Path, nargs="+")
 
     verify_cmd = subparsers.add_parser("verify")
     verify_cmd.add_argument("--macos", type=Path, required=True)
@@ -1041,6 +1096,7 @@ def main():
             [c for c in args.crates.split(",") if c],
             args.report.resolve(),
             run_harnesses=args.harnesses,
+            shard=args.shard,
         )
     elif args.command == "macos":
         run_macos(
@@ -1051,6 +1107,8 @@ def main():
             run_attached=args.attached,
             clippy_target_dir=args.clippy_target_dir.resolve() if args.clippy_target_dir else None,
         )
+    elif args.command == "verify-windows":
+        verify_windows([path.resolve() for path in args.reports])
     else:
         verify(args.macos.resolve(), args.linux.resolve() if args.linux else None)
 

@@ -191,17 +191,24 @@ pub fn generate_dts(
     out.push_str("  import type { Element, EventProps, Handler } from \"ardia/ui\";\n");
     for (name, widget) in widgets.iter() {
         doc(&mut out, "  ", widget.doc());
-        let mut omitted = vec![json_string("children")];
+        let mut omitted = Vec::new();
+        if !widget.accepts_children() {
+            omitted.push(json_string("children"));
+        }
         let mut events = String::new();
         for (event, payload) in widget.events() {
             let prop = format!("on{}", capitalised(event));
             omitted.push(json_string(&prop));
             let _ = write!(events, " {prop}?: Handler<{payload}>;");
         }
-        let omitted = omitted.join(" | ");
+        let base_props = if omitted.is_empty() {
+            "EventProps".to_owned()
+        } else {
+            format!("Omit<EventProps, {}>", omitted.join(" | "))
+        };
         let _ = writeln!(
             out,
-            "  export function {name}(props: Omit<EventProps, {omitted}> & ({}) & {{{events} }}): Element;",
+            "  export function {name}(props: {base_props} & ({}) & {{{events} }}): Element;",
             widget.props_type()
         );
     }
@@ -250,6 +257,15 @@ pub fn generate_dts(
         }
         out.push_str("}\n");
     }
+    out.push_str("declare function setTimeout(callback: (...args: any[]) => void, delay?: number, ...args: any[]): number;\n");
+    out.push_str("declare function clearTimeout(id?: number): void;\n");
+    out.push_str("declare function setInterval(callback: (...args: any[]) => void, delay?: number, ...args: any[]): number;\n");
+    out.push_str("declare function clearInterval(id?: number): void;\n");
+    out.push_str(
+        "declare function requestAnimationFrame(callback: (timeMs: number) => void): number;\n",
+    );
+    out.push_str("declare function cancelAnimationFrame(id?: number): void;\n");
+    out.push_str("declare const performance: { readonly now: () => number };\n");
     out
 }
 
@@ -290,5 +306,35 @@ mod tests {
             "{dts}"
         );
         assert!(dts.contains("onClick?: Handler<number>;"), "{dts}");
+    }
+
+    struct ContainerWidget;
+
+    impl NativeWidget for ContainerWidget {
+        fn accepts_children(&self) -> bool {
+            true
+        }
+
+        fn render(
+            &self,
+            _cx: WidgetContext<'_>,
+            _window: &mut gpui::Window,
+            _app: &mut gpui::App,
+        ) -> AnyElement {
+            div().into_any_element()
+        }
+    }
+
+    #[test]
+    fn widgets_that_accept_children_keep_the_children_prop_in_dts() {
+        let mut widgets = NativeWidgetRegistry::new();
+        widgets
+            .register("AnimatedBox", Arc::new(ContainerWidget))
+            .unwrap();
+        let dts = generate_dts(&[], &widgets, &ThemePalette::default());
+        assert!(
+            dts.contains("export function AnimatedBox(props: EventProps &"),
+            "{dts}"
+        );
     }
 }

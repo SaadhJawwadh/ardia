@@ -25,8 +25,8 @@ a Mac, keeps a hold list, or polls GitHub to see whether a PR can go in. The ori
    - the gate could read the head's PRs. When a read fails, the head goes pending and the run fails, so an earlier
      green never stands in for it; the next event or the 15-minute sweep reads it again. The PR board shows a head
      green only once the gate wrote success on it;
-   - a PR that changes UI files shows it: its description embeds or links a video, or before and after screenshots
-     (or the PR has `visual-proof-waived`). See [Visual proof](#visual-proof) below;
+   - a PR that changes UI files shows it: its description embeds or links a before/after video, or before and after
+     screenshots. No label waives it. See [Visual proof](#visual-proof) below;
    - Vouch labelled the author `vouch:trusted`;
    - Greptile's `Greptile Review` check passed on the head (or the PR has `greptile-waived`);
    - the PR carries `land`, has no `hold` label and isn't a draft;
@@ -61,22 +61,24 @@ or calls a script other than its reviewed entry point.
 - `hold`: overrides `land`. The Land gate fails while it's on. Take it off and the PR lands as soon as it's green.
 - `greptile-waived`: land without a passing Greptile review of the head. Use it only when Greptile skipped, failed to
   run or is down.
-- `visual-proof-waived`: land a PR that changes UI files without before/after media. Use it only for a change in a
-  UI directory that nothing on screen shows (a pure refactor, a rename, logging, a non-visual fix).
+- Visual proof has no waiver. A PR that changes UI files lands only with before/after media in its description, even
+  when the change shows nothing new on screen: then the before/after proves the affected surface looks the same. A
+  stale `visual-proof-waived` label does nothing.
 - A draft never lands. Mark it ready for review.
 
 ## Visual proof
 
 The gate reads the PR's changed files (100 per page, paged further only while no UI file has turned up, the
-description shows no proof, the PR isn't waived, and the PR is vouched and queued with `land`, up to 1,000 files;
-larger non-UI PRs wait for visual proof in the description or `visual-proof-waived`) and GitHub's rendered HTML
-description (`bodyHTML`) on every run, so editing the description re-checks it. A file list GitHub can't page to the
-end (no cursor, a cursor that doesn't move, or a changed total count) waits instead of passing.
+description shows no proof, and the PR is vouched and queued with `land`, up to 1,000 files; larger PRs wait for
+visual proof in the description) and GitHub's rendered HTML description (`bodyHTML`) on every run, so editing the
+description re-checks it. A file list GitHub can't page to the end (no cursor, a cursor that doesn't move, or a
+changed total count) waits instead of passing.
 
 - **UI files.** `crates/ardia-ui/src/**` and `crates/ardia-theme/src/**` Rust; `apps/browser/src/components/**`;
   `apps/phone/src`, `assets`, `ios` and `android` source, layouts and images; `apps/site/src/**` pages, components,
-  styles, scripts and assets. Android XML counts only under UI resource directories (`res/layout*`,
-  `drawable*`, `values*`, `color*`, `anim*`, `menu*`, `navigation*`, `mipmap*`, `font*`). Tests and snapshots never
+  styles, scripts and assets; `packages/shaders` `src` (except generated native types), `assets` and `windows`
+  source, pages and images. Android XML counts only under UI resource directories (`res/layout*`, `drawable*`,
+  `values*`, `color*`, `anim*`, `menu*`, `navigation*`, `mipmap*`, `font*`). Tests and snapshots never
   count (`tests/`, `test/`, `__tests__/`, `__snapshots__/`, `androidTest/`, `tests.rs`, `*_test.rs`, `*.test.*`,
   `*.spec.*`, `*Tests.swift`, `*Test.kt`), and neither do JSON data, docs, phone scripts and config (`res/xml/` backup
   rules, the manifest), the site's release notes and `data/*.json`, or its `.txt`/`.xml` endpoints. Every other directory

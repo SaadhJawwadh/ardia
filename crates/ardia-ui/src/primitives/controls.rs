@@ -28,4 +28,31 @@ mod tests {
         assert_eq!(slider_value(10.0, 0.0, 0.0, Some(12)), 0.0);
         assert_eq!(slider_value(f32::NAN, 0.0, 10.0, None), 0.0);
     }
+
+    #[test]
+    fn slider_arrow_keys_step_and_home_end_jump() {
+        let key = |name: &str| gpui::Keystroke {
+            key: name.into(),
+            ..Default::default()
+        };
+        let nine = Some(9);
+        assert_eq!(slider_key(&key("right"), 2.0 / 9.0, nine), Some(3.0 / 9.0));
+        assert_eq!(slider_key(&key("up"), 2.0 / 9.0, nine), Some(3.0 / 9.0));
+        assert_eq!(slider_key(&key("left"), 2.0 / 9.0, nine), Some(1.0 / 9.0));
+        assert_eq!(slider_key(&key("down"), 0.0, nine), Some(0.0));
+        assert_eq!(slider_key(&key("right"), 1.0, nine), Some(1.0));
+        assert_eq!(slider_key(&key("home"), 0.5, nine), Some(0.0));
+        assert_eq!(slider_key(&key("end"), 0.5, nine), Some(1.0));
+        assert_eq!(slider_key(&key("right"), 0.5, None), Some(0.6));
+        assert_eq!(slider_key(&key("tab"), 0.5, nine), None);
+        assert_eq!(slider_key(&key("space"), 0.5, nine), None);
+        let shifted = gpui::Keystroke {
+            key: "right".into(),
+            modifiers: gpui::Modifiers::shift(),
+            ..Default::default()
+        };
+        assert_eq!(slider_key(&shifted, 0.5, nine), None);
+        assert_eq!(slider_nudged(4.0 / 9.0, nine, 1), 5.0 / 9.0);
+        assert_eq!(slider_nudged(8.0 / 9.0, nine, 3), 1.0);
+    }
 }

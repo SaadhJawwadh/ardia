@@ -713,6 +713,24 @@ test("a pile of identical batches left by an older build collapses to one on the
   assert.equal(a.state.applying?.filter((b) => b.l === "macA-old").every((b) => b.r), true);
 });
 
+test("a pile left by an older build whose failing set grew every cycle keeps one step per key and is still judged against what Chrome holds", async () => {
+  const { a } = await declinedPair(25, 1_000);
+  const step = (n: number): ApplyBatch["k"][string] => [null, JSON.stringify(`${n}`.repeat(1_000))];
+  const batch = (n: number): ApplyBatch => ({ id: n + 1, p: "b:", l: "macA-old", at: n + 1, f: 1, k: Object.fromEntries(Array.from({ length: 5 + Math.floor(n / 10) }, (_, i) => [`b:k${i}`, step(i)])) });
+  a.state.applying = Array.from({ length: 200 }, (_, n) => batch(n));
+  const bloated = stringifyUnderHermesLimit(a.state).length;
+  a.mode = { throttled: true };
+  a.tick(15_000);
+  await a.sync();
+  const old = a.state.applying?.filter((b) => b.l === "macA-old") ?? [];
+  assert.equal(old.flatMap((b) => Object.keys(b.k)).length, 24);
+  assert.ok(stringifyUnderHermesLimit(a.state).length * 20 < bloated, "the pile shrank to its distinct steps");
+  a.mode = {};
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 25);
+});
+
 test("an expired duplicate recovery batch never deletes a still-live recovery batch", async () => {
   const { a } = await declinedPair(1, 20);
   a.tick(UNSEEN_KEPT_MS);

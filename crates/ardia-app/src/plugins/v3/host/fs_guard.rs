@@ -6,6 +6,8 @@ pub struct ProtectedRoots<'a> {
     pub storage_dir: &'a Path,
     pub plugin_dir: &'a Path,
     pub config_dir: &'a Path,
+    pub allow_ardia_data: bool,
+    pub allow_arbitrary_fs: bool,
 }
 
 #[cfg(windows)]
@@ -90,33 +92,134 @@ pub fn resolve_entry(path: &Path) -> Result<PathBuf, String> {
     resolve_real_inner(path, 0, false)
 }
 
+fn push_protected_variants(out: &mut Vec<PathBuf>, path: &Path) -> Result<(), String> {
+    let entry = resolve_entry(path)?;
+    let real = resolve_real(path)?;
+    out.push(entry.clone());
+    if real != entry {
+        out.push(real);
+    }
+    Ok(())
+}
+
 pub(super) fn check_resolved(
     real: &Path,
     roots: &ProtectedRoots<'_>,
     for_mutation: bool,
 ) -> Result<(), String> {
     let storage_real = resolve_real(roots.storage_dir)?;
-    let plugin_real = resolve_real(roots.plugin_dir)?;
+    let storage_entry = resolve_entry(roots.storage_dir)?;
     let config_real = resolve_real(roots.config_dir)?;
-    if path_starts_with(real, &plugin_real) {
-        return Err("plugins can't access plugin installation folders".into());
-    }
-    if path_starts_with(real, &config_real) && !path_starts_with(real, &storage_real) {
-        return Err("plugins can't access Ardia's config folder".into());
-    }
-    if for_mutation && path_starts_with(&plugin_real, real) {
-        return Err("plugins can't modify folders containing plugin installations".into());
-    }
-    if for_mutation && path_starts_with(&config_real, real) {
-        return Err("plugins can't modify folders containing Ardia's config".into());
-    }
-    if let Some(data_dir) = roots.storage_dir.parent().and_then(Path::parent) {
-        let data_real = resolve_real(data_dir)?;
-        if path_starts_with(real, &data_real) && !path_starts_with(real, &storage_real) {
-            return Err("plugins can't access Ardia's internal data folder".into());
+    let data_dir = roots.storage_dir.parent().and_then(Path::parent);
+    let in_own_storage =
+        path_starts_with(real, &storage_real) || path_starts_with(real, &storage_entry);
+    if roots.allow_ardia_data {
+        let mut protected = Vec::new();
+        push_protected_variants(&mut protected, roots.plugin_dir)?;
+        push_protected_variants(
+            &mut protected,
+            &roots
+                .config_dir
+                .join(crate::plugins::v3::discovery::CONFIG_FOLDER),
+        )?;
+        push_protected_variants(
+            &mut protected,
+            &config_real.join(crate::plugins::v3::discovery::CONFIG_FOLDER),
+        )?;
+        if let Some(data_dir) = data_dir {
+            push_protected_variants(
+                &mut protected,
+                &data_dir.join(crate::plugins::v3::grants::GRANTS_FOLDER),
+            )?;
+            push_protected_variants(
+                &mut protected,
+                &data_dir.join(crate::plugins::v3::discovery::DATA_FOLDER),
+            )?;
+            push_protected_variants(
+                &mut protected,
+                &data_dir.join(crate::plugins::v3::staging::FOLDER),
+            )?;
+            push_protected_variants(
+                &mut protected,
+                &data_dir.join(crate::plugins::v3::programs::STORE),
+            )?;
+            push_protected_variants(
+                &mut protected,
+                &data_dir.join(crate::plugins::folders::OFFICIAL_FOLDER),
+            )?;
+            let mut all_storage = Vec::new();
+            push_protected_variants(
+                &mut all_storage,
+                &data_dir.join(super::storage::STORAGE_FOLDER),
+            )?;
+            for storage_root in &all_storage {
+                if path_starts_with(real, storage_root) && !in_own_storage {
+                    return Err("plugins can't access another plugin's storage folder".into());
+                }
+                if for_mutation && path_starts_with(storage_root, real) {
+                    return Err("plugins can't modify folders containing plugin storage".into());
+                }
+            }
         }
-        if for_mutation && path_starts_with(&data_real, real) {
-            return Err("plugins can't modify folders containing Ardia's internal data".into());
+        for root in &protected {
+            if path_starts_with(real, root) {
+                return Err(
+                    "plugins can't access Ardia's plugin code, grants, or extension folders".into(),
+                );
+            }
+            if for_mutation && path_starts_with(root, real) {
+                return Err(
+                    "plugins can't modify folders containing Ardia's plugin code or grants".into(),
+                );
+            }
+        }
+        if !roots.allow_arbitrary_fs {
+            let mut allowed = vec![storage_real, storage_entry];
+            push_protected_variants(&mut allowed, roots.config_dir)?;
+            if let Some(data_dir) = data_dir {
+                push_protected_variants(&mut allowed, data_dir)?;
+            }
+            if !allowed.iter().any(|root| path_starts_with(real, root)) {
+                return Err(
+                    "this plugin only has access to Ardia's data and config folders".into(),
+                );
+            }
+        }
+        return Ok(());
+    }
+    if !roots.allow_arbitrary_fs && !in_own_storage {
+        return Err("this plugin doesn't have general filesystem access".into());
+    }
+    let mut plugin_roots = Vec::new();
+    push_protected_variants(&mut plugin_roots, roots.plugin_dir)?;
+    for root in &plugin_roots {
+        if path_starts_with(real, root) {
+            return Err("plugins can't access plugin installation folders".into());
+        }
+        if for_mutation && path_starts_with(root, real) {
+            return Err("plugins can't modify folders containing plugin installations".into());
+        }
+    }
+    let mut config_roots = Vec::new();
+    push_protected_variants(&mut config_roots, roots.config_dir)?;
+    for root in &config_roots {
+        if path_starts_with(real, root) && !in_own_storage {
+            return Err("plugins can't access Ardia's config folder".into());
+        }
+        if for_mutation && path_starts_with(root, real) {
+            return Err("plugins can't modify folders containing Ardia's config".into());
+        }
+    }
+    if let Some(data_dir) = data_dir {
+        let mut data_roots = Vec::new();
+        push_protected_variants(&mut data_roots, data_dir)?;
+        for root in &data_roots {
+            if path_starts_with(real, root) && !in_own_storage {
+                return Err("plugins can't access Ardia's internal data folder".into());
+            }
+            if for_mutation && path_starts_with(root, real) {
+                return Err("plugins can't modify folders containing Ardia's internal data".into());
+            }
         }
     }
     Ok(())
@@ -143,23 +246,45 @@ fn check_entry_identity(
     {
         return Ok(());
     }
-    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-        return Ok(());
-    }
+    let is_symlink = (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
     let entry_dev = i128::from(st.st_dev);
     let entry_ino = i128::from(st.st_ino);
     let matches_path = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|meta| {
+        let meta = if is_symlink {
+            std::fs::symlink_metadata(path)
+        } else {
+            std::fs::metadata(path)
+        };
+        meta.is_ok_and(|meta| {
             i128::from(meta.dev()) == entry_dev && i128::from(meta.ino()) == entry_ino
         })
     };
-    let mut protected = vec![
-        roots.plugin_dir.to_path_buf(),
-        roots.config_dir.to_path_buf(),
-    ];
-    if let Some(data_dir) = roots.storage_dir.parent().and_then(Path::parent) {
-        protected.push(data_dir.to_path_buf());
-    }
+    let mut protected = if roots.allow_ardia_data {
+        let mut protected = vec![
+            roots.plugin_dir.to_path_buf(),
+            roots
+                .config_dir
+                .join(crate::plugins::v3::discovery::CONFIG_FOLDER),
+        ];
+        if let Some(data_dir) = roots.storage_dir.parent().and_then(Path::parent) {
+            protected.push(data_dir.join(crate::plugins::v3::grants::GRANTS_FOLDER));
+            protected.push(data_dir.join(crate::plugins::v3::discovery::DATA_FOLDER));
+            protected.push(data_dir.join(crate::plugins::v3::staging::FOLDER));
+            protected.push(data_dir.join(crate::plugins::v3::programs::STORE));
+            protected.push(data_dir.join(crate::plugins::folders::OFFICIAL_FOLDER));
+        }
+        protected
+    } else {
+        let mut protected = vec![
+            roots.plugin_dir.to_path_buf(),
+            roots.config_dir.to_path_buf(),
+        ];
+        if let Some(data_dir) = roots.storage_dir.parent().and_then(Path::parent) {
+            protected.push(data_dir.to_path_buf());
+        }
+        protected
+    };
+    protected.retain(|path| !path.as_os_str().is_empty());
     for root in protected {
         if matches_path(&root) {
             return Err("plugins can't access Ardia's protected folders".into());
@@ -626,6 +751,8 @@ mod tests {
             storage_dir: &own_storage,
             plugin_dir: &own_plugin,
             config_dir: &config_dir,
+            allow_ardia_data: false,
+            allow_arbitrary_fs: true,
         };
         let grants_file = grants_dir.join("grants.json");
         std::fs::write(&grants_file, "{}").unwrap();
@@ -690,5 +817,89 @@ mod tests {
         assert!(entry_refusal(&own_storage.join("notes.txt"), &roots, true).is_ok());
         assert!(path_refusal(&outside.join("readme.md"), &roots).is_ok());
         assert!(entry_refusal(&outside, &roots, true).is_ok());
+
+        let open_roots = ProtectedRoots {
+            storage_dir: &own_storage,
+            plugin_dir: &own_plugin,
+            config_dir: &config_dir,
+            allow_ardia_data: true,
+            allow_arbitrary_fs: true,
+        };
+        let ardia_data_only_roots = ProtectedRoots {
+            storage_dir: &own_storage,
+            plugin_dir: &own_plugin,
+            config_dir: &config_dir,
+            allow_ardia_data: true,
+            allow_arbitrary_fs: false,
+        };
+        assert!(path_refusal(&data_dir.join("History"), &ardia_data_only_roots).is_ok());
+        assert!(path_refusal(&config_dir.join("settings.json"), &ardia_data_only_roots).is_ok());
+        assert!(
+            path_refusal(&outside.join("readme.md"), &ardia_data_only_roots).is_err(),
+            "ardiaData-only plugins without fs capability must not read arbitrary paths outside data/config"
+        );
+        assert!(path_refusal(&data_dir.join("History"), &open_roots).is_ok());
+        assert!(path_refusal(&config_dir.join("settings.json"), &open_roots).is_ok());
+        assert!(path_refusal(&own_storage.join("notes.txt"), &open_roots).is_ok());
+        assert!(
+            path_refusal(&grants_file, &open_roots).is_err(),
+            "grants ledger stays protected even with ardiaData access"
+        );
+        assert!(
+            path_refusal(&other_plugin.join("main.ts"), &open_roots).is_err(),
+            "other plugins' code stays protected even with ardiaData access"
+        );
+        assert!(
+            path_refusal(&own_plugin.join("main.ts"), &open_roots).is_err(),
+            "own plugin install folder stays protected even with ardiaData access"
+        );
+        assert!(
+            path_refusal(&config_victim.join("main.ts"), &open_roots).is_err(),
+            "config plugins stay protected even with ardiaData access"
+        );
+        assert!(
+            path_refusal(&other_storage.join("kv.json"), &open_roots).is_err(),
+            "other plugins' storage stays protected even with ardiaData access"
+        );
+        assert!(
+            path_refusal(
+                &data_dir.join("PluginExtensions").join("ext/bg.js"),
+                &open_roots
+            )
+            .is_err(),
+            "staged extensions stay protected even with ardiaData access"
+        );
+        assert!(
+            path_refusal(&data_dir.join("ProgramsV3").join("bin"), &open_roots).is_err(),
+            "linked plugin programs stay protected even with ardiaData access"
+        );
+        assert!(
+            entry_refusal(&data_dir, &open_roots, true).is_err(),
+            "mutating ancestor data dir containing grants and plugins stays refused"
+        );
+        #[cfg(unix)]
+        {
+            let linked_config = dir.path().join("linked-config");
+            let external_plugins = outside.join("external-plugins");
+            std::fs::create_dir_all(&linked_config).unwrap();
+            std::fs::create_dir_all(&external_plugins).unwrap();
+            let config_plugins_link = linked_config.join("plugins");
+            std::os::unix::fs::symlink(&external_plugins, &config_plugins_link).unwrap();
+            let linked_roots = ProtectedRoots {
+                storage_dir: &own_storage,
+                plugin_dir: &own_plugin,
+                config_dir: &linked_config,
+                allow_ardia_data: true,
+                allow_arbitrary_fs: true,
+            };
+            assert!(
+                entry_refusal(&config_plugins_link, &linked_roots, true).is_err(),
+                "removing a symlinked config/plugins root must stay refused"
+            );
+            assert!(
+                remove_validated(&config_plugins_link, true, &linked_roots).is_err(),
+                "remove_validated must refuse removing a symlinked config/plugins root"
+            );
+        }
     }
 }

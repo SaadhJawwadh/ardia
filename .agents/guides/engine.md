@@ -19,6 +19,7 @@ When a bug or feature belongs in the engine, make the change in the same branch,
 - **Check version alignment**: compare `engine/patches/build/env.sh` against the local tree's `chrome/VERSION` before trusting a tree.
 - **Fast read-only C++ syntax check**: read `defines`/`include_dirs`/`cflags`/`cflags_cc` from `out/.../obj/chrome/browser/ardia/ardia.ninja`, strip `-fmodules*`/`-fprofile*`/modulemap flags, prepend `-I<scratch>`, and run the tree's `clang -fsyntax-only` without touching `out/`.
 - **Platform engine keys**: `engine/engine-key.sh --platform macos|linux` hashes only that platform's inputs. macOS-only changes keep Linux's key, and vice versa; Windows sources live under `scripts/windows/engine/` so they never move macOS's key.
+- **Unpublished engine key in a dev build**: when `scripts/build-gpui-macos.sh` can't fetch the prebuilt engine for the tree's key (not yet published, or the download fails), a debug dev build bundles the newest complete engine in `~/Library/Caches/ardia-engines` for its CPU, warns with both keys, and records `ArdiaEngineMatch` `nearest`. `--release`, `--brand release`, `CI`, `ARDIA_RELEASE`, `ARDIA_RELEASE_VERSION`, `ARDIA_STRICT_ENGINE=1`, and `--strict-engine` keep the exact-key requirement and fail instead, so a release never ships a stale engine. Use the fallback only for UI proof builds that don't depend on the engine change.
 
 ## Engine CI and Seeds
 

@@ -1678,3 +1678,100 @@ fn ardia_engine_urls_translate_to_chrome_scheme_for_chromium() {
             .is_err()
     );
 }
+
+#[test]
+fn settings_extensions_carry_the_api_permissions_chromium_granted() {
+    let h = Harness::new(CoordinatorConfig::default(), |engine| {
+        engine.set_service_handler("ac_extensions_list", |_, _| {
+            Ok(json!({"extensions": [
+                {"id": "icloud", "name": "iCloud Passwords", "enabled": true,
+                    "permissions": ["更改您的隐私相关设置"]},
+                {"id": "paused", "name": "Paused", "enabled": false}
+            ]}))
+        });
+        engine.set_service_handler("ac_extension_grants_get", |_, args| {
+            let grants: Vec<Value> = args["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|id| *id == "icloud")
+                .map(|id| json!({"id": id, "apis": ["nativeMessaging", "privacy"]}))
+                .collect();
+            Ok(json!({ "grants": grants }))
+        });
+    });
+    let profile = ProfileId::from(h.app.store().snapshot().settings.default_profile_id.clone());
+    let query = SettingsQuery::Extensions(profile);
+    let apis = |app: &AppCoordinator| {
+        app.settings_value(&query)
+            .map(|listed| listed["extensions"][0]["apis"].clone())
+    };
+    h.pump_until(|app| apis(app) == Some(json!(["nativeMessaging", "privacy"])));
+    assert_eq!(
+        h.service_calls("ac_extension_grants_get").last().unwrap()["ids"],
+        json!(["icloud"])
+    );
+    let listed = h.app.settings_value(&query).unwrap();
+    assert!(listed["extensions"][1].get("apis").is_none());
+}
+
+#[test]
+fn settings_extensions_still_list_when_the_engine_has_no_grants_call() {
+    let h = Harness::new(CoordinatorConfig::default(), |engine| {
+        engine.set_service_handler("ac_extensions_list", |_, _| {
+            Ok(json!({"extensions": [
+                {"id": "icloud", "name": "iCloud Passwords", "enabled": true,
+                    "permissions": ["Change your privacy-related settings"]}
+            ]}))
+        });
+        engine.set_service_handler("ac_extension_grants_get", |name, _| {
+            Err(ardia_engine::EngineError::MissingService(name.to_owned()))
+        });
+    });
+    let profile = ProfileId::from(h.app.store().snapshot().settings.default_profile_id.clone());
+    let query = SettingsQuery::Extensions(profile);
+    h.pump_until(|app| app.settings_value(&query).is_some());
+    let listed = h.app.settings_value(&query).unwrap();
+    assert_eq!(listed["extensions"][0]["name"], "iCloud Passwords");
+    assert!(listed["extensions"][0].get("apis").is_none());
+}
+
+#[test]
+fn a_privacy_grant_at_runtime_reaches_the_settings_extension_list() {
+    let privacy = Arc::new(Mutex::new(false));
+    let granted = Arc::clone(&privacy);
+    let h = Harness::new(CoordinatorConfig::default(), move |engine| {
+        engine.set_service_handler("ac_extensions_list", |_, _| {
+            Ok(json!({"extensions": [
+                {"id": "icloud", "name": "iCloud Passwords", "enabled": true}
+            ]}))
+        });
+        engine.set_service_handler("ac_extension_grants_get", move |_, _| {
+            let apis = if *granted.lock() {
+                json!(["storage", "privacy"])
+            } else {
+                json!(["storage"])
+            };
+            Ok(json!({"grants": [{"id": "icloud", "apis": apis}]}))
+        });
+    });
+    let profile = ProfileId::from(h.app.store().snapshot().settings.default_profile_id.clone());
+    let query = SettingsQuery::Extensions(profile);
+    let apis = |app: &AppCoordinator| {
+        app.settings_value(&query)
+            .map(|listed| listed["extensions"][0]["apis"].clone())
+    };
+    h.pump_until(|app| apis(app) == Some(json!(["storage"])));
+    let listings = h.service_calls("ac_extensions_list").len();
+    h.emit_service(
+        "extensions.grants",
+        json!({"id": "icloud", "apis": ["storage"]}),
+    );
+    assert_eq!(h.service_calls("ac_extensions_list").len(), listings);
+    *privacy.lock() = true;
+    h.emit_service(
+        "extensions.grants",
+        json!({"id": "icloud", "apis": ["storage", "privacy"]}),
+    );
+    h.pump_until(|app| apis(app) == Some(json!(["storage", "privacy"])));
+}

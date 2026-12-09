@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import re
 import sys
@@ -211,10 +212,22 @@ class DiscoveryTest(unittest.TestCase):
     def test_nextest_config_serializes_bundle_script_on_macos(self):
         plain = gpui.nextest_config(Path("/tmp/junit.xml"))
         self.assertNotIn("serial-bundle-script", plain)
+        self.assertIn('filter = "test(secret_service)"', plain)
         mac = gpui.nextest_config(Path("/tmp/junit.xml"), serial_bundle_script=True)
         self.assertIn("max-threads = 1", mac)
         self.assertIn('filter = "test(bundle_script::)"', mac)
         self.assertIn('test-group = "serial-bundle-script"', mac)
+
+    def test_nextest_config_runs_secret_service_tests_one_at_a_time_everywhere(self):
+        for serial_bundle_script in (False, True):
+            text = gpui.nextest_config(Path("/tmp/junit.xml"), serial_bundle_script=serial_bundle_script)
+            self.assertIn("[test-groups.serial-secret-service]\nmax-threads = 1\n", text)
+            self.assertIn(
+                '[[profile.ci.overrides]]\nfilter = "test(secret_service)"\ntest-group = "serial-secret-service"\n',
+                text,
+            )
+            self.assertLess(text.rindex("[test-groups."), text.index("[[profile.ci.overrides]]"))
+            self.assertEqual(text.count("[[profile.ci.overrides]]"), 2 if serial_bundle_script else 1)
 
     def test_unified_package_flags_include_harness_packages_and_features(self):
         linux_flags = gpui.package_flags(["ardia-app", "ardia-state"], gpui.LINUX_HARNESSES)
@@ -386,6 +399,12 @@ class RunnerTest(unittest.TestCase):
         races = sorted(n for job in jobs if job.race for n in job.names)
         self.assertEqual(races, ["race_lab::a", "race_lab::b"])
         self.assertTrue(all(job.exe == app for job in jobs if job.race))
+        with patch.object(gpui, "list_libtests", side_effect=listing):
+            reordered, _, _ = gpui.windows_libtest_jobs(standard[::-1], ["ardia-app", "ardia-ui"])
+        self.assertEqual(
+            [(job.exe, job.names, job.race) for job in reordered],
+            [(job.exe, job.names, job.race) for job in jobs],
+        )
 
     def test_libtest_jobs_hold_race_lab_to_two_and_keep_every_worker_busy(self):
         jobs = [gpui.LibtestJob("ardia-app", "ardia_app", Path("a.exe"), self.scratch, [f"race_lab::{i}"], race=True)
@@ -625,6 +644,120 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["ignored"], ["ardia-app/ardia_app/b"])
         self.assertEqual(result["doctests"], 7)
         self.assertEqual(len(result["harnesses"]), len(gpui.WINDOWS_HARNESSES))
+
+    def run_windows_shard(self, jobs, shard, ran):
+        every_test = {job.identity(name) for job in jobs for name in job.names}
+
+        def libtests(dealt, **options):
+            ran.append([job.names for job in dealt])
+            return {job.identity(name) for job in dealt for name in job.names}
+
+        def doctests(pkg_flags):
+            self.note(("doctests", shard))
+            return 7, 1
+
+        def harness(exe, manifest_dir, **options):
+            self.note(("harness", shard, exe.name))
+            return ""
+
+        build = patch.object(
+            gpui, "build_all_tests", return_value=(self.executables(gpui.WINDOWS_HARNESSES), []),
+        )
+        output = self.scratch / f"windows-{shard[0]}.json"
+        with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+            built = stack.enter_context(build)
+            stack.enter_context(patch.object(
+                gpui, "windows_libtest_jobs", return_value=(jobs, every_test, {"ardia-app/ardia_app/skipped"}),
+            ))
+            stack.enter_context(patch.object(gpui, "run_libtest_jobs", side_effect=libtests))
+            stack.enter_context(patch.object(gpui, "run_doctests", side_effect=doctests))
+            stack.enter_context(patch.object(gpui, "run_harness_binary", side_effect=harness))
+            gpui.run_windows(["ardia-app"], output, run_harnesses=True, shard=shard)
+        self.assertEqual(built.call_args.args[1], list(gpui.WINDOWS_HARNESSES))
+        return json.loads(output.read_text())
+
+    def test_windows_shards_split_every_chunk_exactly_once_and_share_one_build(self):
+        jobs = [
+            gpui.LibtestJob("ardia-app", "ardia_app", Path("a.exe"), self.scratch, [f"race_lab::r{i}"], race=True)
+            for i in range(3)
+        ] + [
+            gpui.LibtestJob("ardia-ui", "ardia_ui", Path("u.exe"), self.scratch, [f"t{i}", f"u{i}"])
+            for i in range(4)
+        ]
+        every_test = {job.identity(name) for job in jobs for name in job.names}
+        ran, reports = [], []
+        for index in (1, 2, 3):
+            reports.append(self.run_windows_shard(jobs, (index, 3), ran))
+        dealt = [names for shard in ran for names in shard]
+        self.assertEqual(sorted(map(tuple, dealt)), sorted(tuple(job.names) for job in jobs))
+        self.assertTrue(all(shard for shard in ran))
+        passed = [set(report["passed"]) for report in reports]
+        self.assertEqual(set().union(*passed), every_test)
+        self.assertEqual(sum(map(len, passed)), len(every_test))
+        self.assertEqual([report["doctests"] for report in reports], [7, 0, 0])
+        self.assertEqual([report["ignored"] for report in reports], [["ardia-app/ardia_app/skipped"], [], []])
+        self.assertEqual([len(report["harnesses"]) for report in reports], [0, 0, len(gpui.WINDOWS_HARNESSES)])
+        self.assertEqual([e for e in self.events if e[0] == "doctests"], [("doctests", (1, 3))])
+        self.assertEqual(
+            [e[2] for e in self.events if e[0] == "harness"],
+            [target for _, target in gpui.WINDOWS_HARNESSES],
+        )
+        self.assertTrue(all(e[1] == (3, 3) for e in self.events if e[0] == "harness"))
+        self.assertTrue(all(report["listed"] == sorted(every_test) for report in reports))
+        paths = sorted(self.scratch.glob("windows-*.json"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            gpui.verify_windows(paths)
+        self.assertIn(f"all {len(every_test)} listed tests passed exactly once across 3 shards", out.getvalue())
+
+    def shard_report(self, index, count, passed, listed=("a", "b", "c")):
+        path = self.scratch / f"shard-{index}-{count}-{len(list(self.scratch.iterdir()))}.json"
+        path.write_text(json.dumps({"shard": [index, count], "listed": sorted(listed), "passed": sorted(passed)}))
+        return path
+
+    def test_verify_windows_rejects_shards_that_drop_repeat_or_disagree(self):
+        cases = {
+            "never ran \\['c'\\]": [self.shard_report(1, 2, ["a"]), self.shard_report(2, 2, ["b"])],
+            "ran twice \\['b'\\]": [self.shard_report(1, 2, ["a", "b"]), self.shard_report(2, 2, ["b", "c"])],
+            "not listed \\['d'\\]": [self.shard_report(1, 2, ["a", "b"]), self.shard_report(2, 2, ["c", "d"])],
+            "2 different test inventories": [
+                self.shard_report(1, 2, ["a", "b"]), self.shard_report(2, 2, ["c"], listed=("a", "b", "c", "d")),
+            ],
+            "not one from each of 1..2": [self.shard_report(1, 2, ["a", "b"]), self.shard_report(1, 2, ["c"])],
+        }
+        for message, paths in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                gpui.verify_windows(paths)
+        with self.assertRaisesRegex(ValueError, "not one from each"):
+            gpui.verify_windows([self.shard_report(2, 2, ["a", "b", "c"])])
+        with contextlib.redirect_stdout(io.StringIO()):
+            gpui.verify_windows([self.shard_report(2, 2, ["c"]), self.shard_report(1, 2, ["a", "b"])])
+
+    def test_windows_single_shard_runs_doctests_and_harnesses_together(self):
+        jobs = [gpui.LibtestJob("ardia-app", "ardia_app", Path("a.exe"), self.scratch, ["a"])]
+        report = self.run_windows_shard(jobs, (1, 1), [])
+        self.assertEqual(report["passed"], ["ardia-app/ardia_app/a"])
+        self.assertEqual(report["doctests"], 7)
+        self.assertEqual(len(report["harnesses"]), len(gpui.WINDOWS_HARNESSES))
+
+    def test_shard_argument_names_one_of_n(self):
+        self.assertEqual(gpui.parse_shard("2/3"), (2, 3))
+        self.assertEqual(gpui.parse_shard("1/1"), (1, 1))
+        for bad in ("0/2", "3/2", "2", "a/b", "1/", "/2", "-1/2"):
+            with self.assertRaises(gpui.argparse.ArgumentTypeError):
+                gpui.parse_shard(bad)
+
+    def test_slow_libtest_chunks_name_their_tests(self):
+        jobs = [gpui.LibtestJob("ardia-app", "ardia_app", Path("a.exe"), self.scratch, ["slow_one", "slow_two"])]
+        clock = itertools.count(0.0, gpui.LIBTEST_SLOW_SECONDS + 1.0)
+        out = io.StringIO()
+        with patch.object(gpui.time, "monotonic", side_effect=lambda: next(clock)), contextlib.redirect_stdout(out):
+            gpui.run_libtest_jobs(jobs, workers=1, race_limit=1, run_job=lambda job: set(job.names))
+        self.assertRegex(out.getvalue(), r"2 test\(s\) in \d+\.\ds: slow_one slow_two")
+        fast = itertools.count(0.0, 1.0)
+        out = io.StringIO()
+        with patch.object(gpui.time, "monotonic", side_effect=lambda: next(fast)), contextlib.redirect_stdout(out):
+            gpui.run_libtest_jobs(jobs, workers=1, race_limit=1, run_job=lambda job: set(job.names))
+        self.assertNotIn("slow_one", out.getvalue())
 
     def test_windows_fails_when_a_listed_test_never_passes(self):
         jobs = [gpui.LibtestJob("ardia-app", "ardia_app", Path("a.exe"), self.scratch, ["a"])]

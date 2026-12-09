@@ -42,13 +42,18 @@ pub fn session_files(profile: &Path) -> Vec<PathBuf> {
     ];
     files.extend(dated.iter().map(|n| backups.join(n)));
     files.extend(session_file(profile));
-    files.into_iter().filter(|f| f.exists()).collect()
+    files
+        .into_iter()
+        .filter(|f| !super::confirmed_absent(f))
+        .collect()
 }
+
+pub const NO_SESSION: &str = "No Zen session in this profile";
 
 pub fn load(profile: &Path, profile_id: &str) -> Result<ZenSidebar, String> {
     let files = session_files(profile);
     if files.is_empty() {
-        return Err("No Zen session in this profile".into());
+        return Err(NO_SESSION.into());
     }
     let separate = separate_essentials(profile);
     let mut failure = None;

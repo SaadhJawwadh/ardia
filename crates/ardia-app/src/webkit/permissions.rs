@@ -274,18 +274,26 @@ pub fn drop_tab(tab: &TabId) -> Vec<String> {
 }
 
 pub fn drain_on_exit() {
-    let book = BOOK
-        .try_with(|book| std::mem::take(&mut *book.borrow_mut()))
+    let (displays, asking, pending) = BOOK
+        .try_with(|book| {
+            let mut book = book.borrow_mut();
+            book.captures.clear();
+            (
+                std::mem::take(&mut book.displays),
+                std::mem::take(&mut book.asking),
+                std::mem::take(&mut book.pending),
+            )
+        })
         .unwrap_or_default();
-    for displays in book.displays.into_values() {
+    for displays in displays.into_values() {
         for decide in displays {
             decide(DISPLAY_DENY);
         }
     }
-    for asked in book.asking.into_values() {
+    for asked in asking.into_values() {
         (asked.decide)(false);
     }
-    for pending in book.pending.into_values() {
+    for pending in pending.into_values() {
         for decide in pending.decisions {
             decide(false);
         }
@@ -548,6 +556,54 @@ mod tests {
             blocked_captures("incognito-w2@p", "https://cam.com", "camera"),
             vec![tab]
         );
+    }
+
+    #[test]
+    fn draining_on_exit_denies_every_waiting_decision_and_keeps_lookup_ids_unique() {
+        std::thread::spawn(|| {
+            let tab = TabId::new("perm-exit");
+            let (seen, decide) = recorder();
+            let Settled::Asked(id) = settle(
+                &tab,
+                "p",
+                "https://exit.com",
+                capture_kinds(0),
+                decide(),
+                &[None],
+            ) else {
+                panic!("an unanswered request asks");
+            };
+            let looking_up = with_book(|book| {
+                book.next += 1;
+                book.asking.insert(
+                    book.next,
+                    Asking {
+                        tab: tab.clone(),
+                        profile: "p".into(),
+                        origin: "https://exit.com".into(),
+                        kinds: capture_kinds(1),
+                        decide: decide(),
+                    },
+                );
+                book.next
+            });
+            let shown = Rc::new(Cell::new(-1));
+            let answer = shown.clone();
+            assert!(hold_display(&tab, Box::new(move |d| answer.set(d))).is_ok());
+            noting_grants(&tab, "p", "https://exit.com", &capture_kinds(0), decide())(true);
+            seen.borrow_mut().clear();
+            drain_on_exit();
+            assert_eq!(*seen.borrow(), vec![false, false]);
+            assert_eq!(shown.get(), DISPLAY_DENY);
+            assert_eq!(pending_count(), 0);
+            assert!(resolve(&id, true).is_none());
+            assert!(blocked_captures("p", "https://exit.com", "camera").is_empty());
+            assert_eq!(with_book(|book| book.next), looking_up);
+            drain_on_exit();
+            assert_eq!(seen.borrow().len(), 2);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

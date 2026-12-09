@@ -58,7 +58,7 @@ writeFileSync(join(fakeBin, "cargo"), '#!/bin/sh\necho "cargo $*" >> "${FAKE_CAR
 chmodSync(join(fakeBin, "cargo"), 0o755);
 
 export function quietEnv(extra = {}) {
-  const env = { ...process.env, ...extra };
+  const env = { ...process.env, GPUI_CHECKS_RUNTIME_SHADERS: "0", ...extra };
   for (const [name, value] of Object.entries(extra)) if (value === undefined) delete env[name];
   for (const name of ["ARDIA_SKIP_PUSH_CHECKS", "ARDIA_GUARD_COMMON_DIR", "GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "CI"]) {
     if (!(name in extra)) delete env[name];
@@ -98,6 +98,7 @@ export function rustFixture() {
   copyFileSync(checksScript, join(tree, "scripts", "gpui-checks.sh"));
   mkdirSync(join(tree, "scripts", "lib"), { recursive: true });
   copyFileSync(join(agentDir, "..", "lib", "current-copy.sh"), join(tree, "scripts", "lib", "current-copy.sh"));
+  copyFileSync(join(agentDir, "..", "lib", "runtime-shaders.sh"), join(tree, "scripts", "lib", "runtime-shaders.sh"));
   copyFileSync(source, join(tree, "scripts", "agent", "guard-git"));
   copyFileSync(launcherSource, join(tree, "scripts", "agent", "guard-launch"));
   copyFileSync(join(dirname(source), "deadline"), join(tree, "scripts", "agent", "deadline"));

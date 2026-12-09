@@ -505,7 +505,7 @@ pub fn finish_held(
     }
 }
 
-fn drop_repeated_steps(list: &mut Vec<ApplyBatch>, launch: &str) -> u64 {
+fn drop_repeated_steps(list: &mut Vec<ApplyBatch>, launch: &str, trims: Trims) -> u64 {
     let mut earlier: Vec<usize> = (0..list.len()).filter(|&i| list[i].l != launch).collect();
     earlier.sort_by_key(|&i| list[i].id);
     let mut dropped = 0u64;
@@ -526,7 +526,97 @@ fn drop_repeated_steps(list: &mut Vec<ApplyBatch>, launch: &str) -> u64 {
         }
         prev_by_prefix.insert(prefix, i);
     }
+    dropped += drop_repeated_unrecovered_keys(list, &earlier, trims);
     list.retain(|b| b.l == launch || !b.k.is_empty());
+    dropped
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Trims {
+    Recorded,
+    Unrecorded,
+}
+
+struct RepeatRun {
+    key: String,
+    copies: Vec<usize>,
+}
+
+fn repeat_runs(list: &[ApplyBatch], earlier: &[usize]) -> HashMap<usize, Vec<RepeatRun>> {
+    let mut first_of: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
+    let mut runs: HashMap<usize, Vec<RepeatRun>> = HashMap::new();
+    for &i in earlier {
+        let batch = &list[i];
+        for (key, step) in &batch.k {
+            let id = (batch.p.as_str(), key.as_str());
+            let run = first_of.get(&id).copied().filter(|&(first, _)| {
+                let prior = &list[first];
+                prior.r.is_none()
+                    && batch.r.is_none()
+                    && prior.ok.is_some() == batch.ok.is_some()
+                    && prior.k.get(key) == Some(step)
+            });
+            match run {
+                Some((first, slot)) => runs.entry(first).or_default()[slot].copies.push(i),
+                None => {
+                    let started = runs.entry(i).or_default();
+                    first_of.insert(id, (i, started.len()));
+                    started.push(RepeatRun {
+                        key: key.clone(),
+                        copies: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    runs
+}
+
+fn drop_repeated_unrecovered_keys(list: &mut [ApplyBatch], earlier: &[usize], trims: Trims) -> u64 {
+    let mut runs = repeat_runs(list, earlier);
+    let mut drops: HashMap<usize, HashSet<String>> = HashMap::new();
+    for &i in earlier {
+        let Some(started) = runs.remove(&i) else {
+            continue;
+        };
+        let repeated: Vec<(RepeatRun, usize, i64)> = started
+            .into_iter()
+            .filter_map(|run| {
+                let last = *run.copies.iter().max_by_key(|&&c| list[c].at)?;
+                let deadline = list[last].at.max(list[i].at);
+                Some((run, last, deadline))
+            })
+            .collect();
+        let surviving = list[i].k.len() - drops.get(&i).map_or(0, HashSet::len);
+        let shared = if repeated.len() == surviving {
+            repeated.iter().map(|&(_, _, deadline)| deadline).min()
+        } else {
+            None
+        };
+        let at = shared.unwrap_or(list[i].at).max(list[i].at);
+        list[i].at = at;
+        for (run, last, deadline) in repeated {
+            for copy in run.copies {
+                if copy != last || deadline <= at {
+                    drops.entry(copy).or_default().insert(run.key.clone());
+                }
+            }
+        }
+    }
+    let mut dropped = 0u64;
+    for (i, keys) in drops {
+        let cut: Vec<String> = list[i]
+            .k
+            .keys()
+            .filter(|key| keys.contains(*key))
+            .cloned()
+            .collect();
+        list[i].k.retain(|key, _| !keys.contains(key));
+        dropped += cut.len() as u64;
+        if trims == Trims::Recorded && !cut.is_empty() {
+            list[i].cut.get_or_insert_with(Vec::new).extend(cut);
+        }
+    }
     dropped
 }
 
@@ -538,7 +628,7 @@ pub fn compact_earlier_applying(state: &mut ScopeState, now: Millis) -> u64 {
         .into_iter()
         .filter(|b| b.r.is_none() || now.saturating_sub(b.at) < UNSEEN_KEPT_MS)
         .collect();
-    let dropped = drop_repeated_steps(&mut live, "");
+    let dropped = drop_repeated_steps(&mut live, "", Trims::Unrecorded);
     state.applying = (!live.is_empty()).then_some(live);
     dropped
 }
@@ -572,7 +662,7 @@ pub fn start_applying(state: &mut ScopeState, now: Millis, launch: Launch) {
             b.r.is_none() || now.saturating_sub(b.at) < UNSEEN_KEPT_MS
         })
         .collect();
-    state.runtime.steps_dropped += drop_repeated_steps(&mut live, launch.id);
+    state.runtime.steps_dropped += drop_repeated_steps(&mut live, launch.id, Trims::Recorded);
     state.applying = (!live.is_empty()).then_some(live);
 }
 

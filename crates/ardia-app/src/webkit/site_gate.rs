@@ -194,4 +194,30 @@ mod tests {
         set_hook(None);
         set_watching(false);
     }
+
+    #[test]
+    fn draining_on_exit_drops_held_loads_without_running_them() {
+        std::thread::spawn(|| {
+            let ran = Rc::new(Cell::new(0));
+            for n in 0..2 {
+                let counter = Rc::clone(&ran);
+                GATES.with(|gates| {
+                    gates.borrow_mut().1.insert(
+                        format!("exit-{n}"),
+                        Box::new(move || counter.set(counter.get() + 1)),
+                    );
+                });
+            }
+            assert_eq!(pending(), 2);
+            assert_eq!(Rc::strong_count(&ran), 3);
+            drain_on_exit();
+            assert_eq!(pending(), 0);
+            assert_eq!(ran.get(), 0);
+            assert_eq!(Rc::strong_count(&ran), 1);
+            release("exit-0");
+            assert_eq!(ran.get(), 0);
+        })
+        .join()
+        .unwrap();
+    }
 }

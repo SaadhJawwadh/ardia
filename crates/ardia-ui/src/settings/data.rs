@@ -662,6 +662,7 @@ pub struct InstalledExtension {
     pub enabled: bool,
     pub icon: String,
     pub permissions: Vec<String>,
+    pub api_permissions: Option<Vec<String>>,
     pub site_access: Option<String>,
     pub sites: Vec<String>,
     pub options_url: Option<String>,
@@ -702,6 +703,10 @@ pub fn extensions_of(value: &Value) -> Vec<InstalledExtension> {
                 enabled: flag(row, "enabled"),
                 icon: text(row, "icon"),
                 permissions: strings(row, "permissions"),
+                api_permissions: row
+                    .get("apis")
+                    .is_some_and(Value::is_array)
+                    .then(|| strings(row, "apis")),
                 site_access: optional(row, "siteAccess"),
                 sites: strings(row, "sites"),
                 options_url: optional(row, "optionsUrl"),
@@ -1247,6 +1252,27 @@ mod tests {
         assert_eq!(
             site_pattern_label("https://a.com:8080/*"),
             "https://a.com:8080"
+        );
+    }
+
+    #[test]
+    fn extensions_keep_chromiums_api_permissions_only_when_it_sent_them() {
+        let list = extensions_of(&json!({"extensions": [
+            {"id": "granted", "apis": ["privacy", 3, "storage"]},
+            {"id": "none", "apis": []},
+            {"id": "older"},
+            {"id": "odd", "apis": "privacy"}
+        ]}));
+        let apis: Vec<Option<Vec<String>>> =
+            list.into_iter().map(|ext| ext.api_permissions).collect();
+        assert_eq!(
+            apis,
+            vec![
+                Some(vec!["privacy".to_owned(), "storage".to_owned()]),
+                Some(Vec::new()),
+                None,
+                None
+            ]
         );
     }
 

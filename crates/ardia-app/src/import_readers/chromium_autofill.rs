@@ -235,10 +235,11 @@ fn legacy_addresses(
 
 pub fn load(profile: &Path, key: Option<&Key>, cancel: &AtomicBool) -> Result<Outcome, String> {
     let file = profile.join("Web Data");
-    if std::fs::symlink_metadata(&file).is_err() {
-        return Err(NO_AUTOFILL.into());
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(NO_AUTOFILL.into()),
+        Err(e) => Err(format!("Couldn't read Web Data: {e}")),
+        Ok(_) => load_database(&file, key, cancel),
     }
-    load_database(&file, key, cancel)
 }
 
 pub fn load_database(

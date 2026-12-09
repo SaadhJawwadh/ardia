@@ -160,6 +160,7 @@ test("MaterialBarPill exposes the address long-press menu and screen-reader acti
     "./NotSecureLock": { NotSecureLock: Symbol("NotSecureLock") },
     "./DownloadIndicator": { DownloadIndicator: Symbol("DownloadIndicator") },
     "../ui/materialTheme": { useMaterialTheme: () => ({ scheme: {} }) },
+    "../ui/FabricCatchUp": { FabricCatchUp: Symbol("FabricCatchUp") },
     "../ui/materialTokens": {
       materialBarPill: { height: 36, shadowRoom: 12, maxWidth: 240, sideInset: 14, spacing: 8, siteIcon: 16, collapsedScale: 0.62 },
       materialBottomBar: { height: 56, inset: 8, edge: 12 },

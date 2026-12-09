@@ -862,11 +862,20 @@
  {
   "key": "sidebarTextSize",
   "schema": {
-   "type": "string",
-   "enum": [
-    "default",
-    "large",
-    "larger"
+   "anyOf": [
+    {
+     "type": "string",
+     "enum": [
+      "default",
+      "large",
+      "larger"
+     ]
+    },
+    {
+     "type": "integer",
+     "minimum": 11,
+     "maximum": 20
+    }
    ]
   },
   "default": "default",

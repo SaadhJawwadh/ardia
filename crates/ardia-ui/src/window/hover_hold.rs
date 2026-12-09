@@ -201,11 +201,11 @@ pub fn address_field_hovered(c: &Chrome) -> bool {
     c.ui.url_hover || address_field_held(c)
 }
 
-pub fn native_menu_opened() {
+fn native_menu_opened() {
     NATIVE_MENUS.with(|n| n.set(n.get() + 1));
 }
 
-pub fn native_menu_closed() {
+fn native_menu_closed() {
     NATIVE_MENUS.with(|n| n.set(n.get().saturating_sub(1)));
 }
 

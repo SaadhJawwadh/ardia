@@ -133,6 +133,7 @@ mod macos {
         own_window_fades_a_material_and_its_content_as_one_layer();
         an_unfocused_dark_window_hides_what_is_behind_it();
         a_bare_system_region_follows_its_window_into_dark_without_a_redraw();
+        classic_window_glass_pins_its_window_side_until_the_next_frame();
         a_frame_without_the_fade_hides_its_layer_while_a_later_fade_waits();
         own_window_keeps_material_changes_for_the_frame_that_presents_them();
         a_parked_window_awaits_no_presentation();
@@ -3722,6 +3723,66 @@ mod macos {
             light_again[3] >= 0.999 && light_again[0] > 0.5,
             "back in light, no dark backing is left over: {light_again:?}"
         );
+        drop(window);
+        run_main_queue(0.2);
+    }
+
+    fn pinned_appearance(view: *mut AnyObject) -> Option<String> {
+        unsafe {
+            let appearance: *mut AnyObject = msg_send![view, appearance];
+            if appearance.is_null() {
+                return None;
+            }
+            let name: *mut AnyObject = msg_send![appearance, name];
+            let text: *const c_char = msg_send![name, UTF8String];
+            Some(CStr::from_ptr(text).to_string_lossy().into_owned())
+        }
+    }
+
+    fn classic_window_glass_pins_its_window_side_until_the_next_frame() {
+        let platform = MacPlatform::new_attached();
+        let handle = WindowHandle::<Blank>::new(WindowId::from(95)).into();
+        let window = platform
+            .open_window(handle, window_params(None))
+            .expect("a GPUI window of its own");
+        let ns_window = gpui_ns_window(&*window);
+        let content_view: *mut AnyObject = unsafe { msg_send![ns_window, contentView] };
+        set_window_appearance(ns_window, c"NSAppearanceNameDarkAqua");
+        let mut scene = Scene::default();
+        scene.insert_liquid_glass(region(1, scaled(40., 40., 200., 100.), None));
+        scene.finish();
+        let pinned = || {
+            subviews(content_view)
+                .into_iter()
+                .filter(|view| class_name(*view).starts_with("GPUILiquidGlass"))
+                .map(pinned_appearance)
+                .collect::<Vec<_>>()
+        };
+        let pending = || {
+            window.debug_state()["renderer"]["deferred_presents_pending"]
+                .as_u64()
+                .expect("the window reports its pending presents")
+        };
+        let draw = || {
+            window.draw(&scene);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while pending() > 0 && std::time::Instant::now() < deadline {
+                run_main_queue(0.02);
+            }
+            assert_eq!(pending(), 0, "the frame and its layout are presented");
+            pinned()
+        };
+        let dark = Some("NSAppearanceNameDarkAqua".to_string());
+        let light = Some("NSAppearanceNameAqua".to_string());
+
+        assert_eq!(draw(), [dark.clone()], "glass in a dark window pins dark");
+        set_window_appearance(ns_window, c"NSAppearanceNameAqua");
+        assert_eq!(
+            pinned(),
+            [dark],
+            "AppKit's switch leaves pinned glass alone until GPUI draws"
+        );
+        assert_eq!(draw(), [light], "the next frame pins the new side");
         drop(window);
         run_main_queue(0.2);
     }

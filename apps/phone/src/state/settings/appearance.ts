@@ -5,8 +5,7 @@ import type { Design } from "../../lib/design";
 import { activeCustomLook, themedScheme, type CustomLook } from "../../lib/profileLook";
 import { overrideColorScheme, overridePageScheme } from "../../platform/look";
 import { useReduceTransparency } from "../app/systemLook";
-import { syncData, useSync } from "../sync/store";
-import { shownProfile } from "../sync/syncRules";
+import { shownSpace, syncData, useSync } from "../sync/store";
 import { currentPreferences, usePreferences } from "./store";
 import { currentCustomTheme, useThemeDraft } from "./themeDraft";
 import { syncOffered } from "../../platform/system";
@@ -20,8 +19,8 @@ export const notePageDark = (dark: boolean) => usePageDark.setState({ dark });
 export const useMacLook = () => useSync((s) => macLookOf(s.status.isEnabled, s.view.look));
 
 function currentActiveCustomLook(theme = currentCustomTheme()): CustomLook | null {
-  const { status, view } = syncData();
-  return activeCustomLook(currentPreferences().colorChoice, theme, status.isEnabled, shownProfile(view, status));
+  const sync = syncData();
+  return activeCustomLook(currentPreferences().colorChoice, theme, sync.status.isEnabled, shownSpace(sync));
 }
 
 const schemeFor = (design: Design, preferred: PreferredScheme, custom: CustomLook | null): PreferredScheme => (design === "material" ? preferred : themedScheme(custom, preferred));

@@ -371,3 +371,26 @@ test("a failed send keeps the events and tries again later", async () => {
   assert.equal(gate.pending(), 0);
   assert.ok(posts.length >= 2);
 });
+
+test("undo counts require consent, roll over as counts only, and are deleted when sharing stops", async () => {
+  const h = harness();
+  for (const field of ["close_all_undone", "move_to_space_undone"] as const) h.gate.count(field);
+  assert.equal(h.stored.get(DAILY_KEY), undefined);
+  assert.equal(h.gate.pending(), 0);
+  h.gate.setSharing(true, "settings");
+  for (const field of ["close_all_undone", "move_to_space_undone"] as const) h.gate.count(field);
+  const daily = JSON.parse(h.stored.get(DAILY_KEY)!);
+  assert.equal(daily.close_all_undone, 1);
+  assert.equal(daily.move_to_space_undone, 1);
+  h.advance(DAY);
+  h.gate.rollDaily();
+  await h.runTimers();
+  const usage = h.sent().find((record) => record.event === "usage_counts")!;
+  assert.equal(usage.properties.close_all_undone, 1);
+  assert.equal(usage.properties.move_to_space_undone, 1);
+  assert.deepEqual(recordProblems(usage), []);
+  for (const field of ["close_all_undone", "move_to_space_undone"] as const) h.gate.count(field);
+  h.gate.setSharing(false, "settings");
+  assert.equal(h.stored.get(DAILY_KEY), undefined);
+  assert.equal(h.gate.pending(), 0);
+});

@@ -1714,7 +1714,7 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 
 - (void)tab:(ArdiaCoreTab *)tab requestsActivation:(NSString *)reason {
   BOOL fromOtherApp = NO;
-  const BOOL backToTab = ardia_pip::TabRequestedActivationFor(tab, &fromOtherApp);
+  const BOOL backToTab = ardia_pip::TabRequestedActivationFor(tab, [reason isEqualToString:@"pictureInPicture"], &fromOtherApp);
   Emit(@{@"event" : @"activation", @"tab" : @(TabIdent(tab)), @"reason" : backToTab ? @"pictureInPicture" : reason ?: @"", @"fromOtherApp" : @(backToTab && fromOtherApp)});
 }
 
@@ -2316,6 +2316,9 @@ NSDictionary<NSString *, EngineOp> *EngineOps() {
       @"videoUpscalingState" : ^id(ArdiaCoreEngine *, NSDictionary *) { return [E videoUpscalingState] ?: @{}; },
       @"desktopCaptureAudio" : ^id(ArdiaCoreEngine *, NSDictionary *) { return [E desktopCaptureAudio] ?: @{}; },
       @"pagesPickDisplayMedia" : ^id(ArdiaCoreEngine *, NSDictionary *) { return @([E pagesPickDisplayMedia]); },
+      @"nativeDisplayPicker" : ^id(ArdiaCoreEngine *, NSDictionary *) {
+        return [E respondsToSelector:@selector(nativeDisplayPicker)] ? @([E nativeDisplayPicker]) : @NO;
+      },
       @"isTracing" : ^id(ArdiaCoreEngine *, NSDictionary *) { return @([E isTracing]); },
       @"holdTabsForCli" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
         NSMutableArray<ArdiaCoreTab *> *tabs = [NSMutableArray array];
@@ -2390,6 +2393,12 @@ NSDictionary<NSString *, EngineOp> *EngineOps() {
       },
       @"allowDesktopCapture" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
         [E allowDesktopCapture:Str(a, @"sourceId") tab:NeedTab(a, @"tab") frame:OptStr(a, @"frame") origin:OptStr(a, @"origin") audio:OptStr(a, @"audio")];
+        return nil;
+      },
+      @"closeNativeDisplaySource" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
+        if ([E respondsToSelector:@selector(closeNativeDisplaySource:)]) {
+          [E closeNativeDisplaySource:Str(a, @"sourceId")];
+        }
         return nil;
       },
       @"setPagesPickDisplayMedia" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
@@ -2993,6 +3002,13 @@ extern "C" bool ardia_bridge_reports_profile_acquisition(void) {
          [ABEngineDelegate instancesRespondToSelector:@selector(engineDidAcquireProfileAtPath:)];
 }
 
+extern "C" bool ardia_bridge_supports_native_display_picker(void) {
+  Class engine = EngineClass();
+  return engine && [engine respondsToSelector:@selector(nativeDisplayPicker)] &&
+         [engine respondsToSelector:@selector(pickNativeDisplaySource:completion:)] &&
+         [engine respondsToSelector:@selector(closeNativeDisplaySource:)];
+}
+
 extern "C" void ardia_bridge_set_profile_acquired(int32_t (*acquired)(const char *user_data_dir)) {
   gProfileAcquired = acquired;
 }
@@ -3070,6 +3086,14 @@ extern "C" ArdiaBridgeStatus ardia_bridge_engine_async(const char *json, uint64_
                }];
     } else if ([op isEqualToString:@"beginTracing"]) {
       [EngineClass() beginTracing:^(BOOL started) { [done finish:@{@"started" : @(started)}]; }];
+    } else if ([op isEqualToString:@"pickNativeDisplaySource"]) {
+      Class engineClass = EngineClass();
+      if ([engineClass respondsToSelector:@selector(pickNativeDisplaySource:completion:)]) {
+        [engineClass pickNativeDisplaySource:Flag(args, @"window")
+                                  completion:^(NSString *source) { [done finish:@{@"source" : source ?: NSNull.null}]; }];
+      } else {
+        [done finish:@{@"source" : NSNull.null}];
+      }
     } else if ([op isEqualToString:@"endTracing"]) {
       [EngineClass() endTracing:Flag(args, @"keep")
                      completion:^(NSString *path) { [done finish:@{@"path" : path ?: NSNull.null}]; }];
@@ -4460,9 +4484,7 @@ NSArray<NSString *> *DocumentURLs(NSAppleEventDescriptor *event) {
 }
 
 - (void)reopen:(NSAppleEventDescriptor *)event withReply:(NSAppleEventDescriptor *)reply {
-  bool visible = false;
-  for (NSWindow *window in NSApp.windows) visible = visible || window.isVisible;
-  Emit(@{@"event" : @"reopen", @"visible" : @(visible)});
+  Emit(@{@"event" : @"reopen"});
 }
 
 @end

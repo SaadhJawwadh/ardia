@@ -79,8 +79,8 @@ For each fix:
      origin main v<version>` and `.claude/skills/release/scripts/publish.sh <version>` after `release.sh`.
    - Intel Mac: the same run builds the `x86_64` app in `intel-build`/`intel-sign` when a `mac-x64` engine is published
      for the commit, and `intel-publish` adds `Ardia-<version>-x86_64.*`, `appcast-x86_64.xml` and
-     `Ardia-Nightly-x86_64.dmg` (https://ardia.dev/nightly-intel) to the release (the run summary says when it's
-     skipped). Locally: `ARDIA_ARCH=x86_64 scripts/release.sh <version>`, then
+     `Ardia-Nightly-x86_64.dmg` (https://ardia.dev/nightly-intel) to the release and the Intel DMG to the tap's cask
+     (the run summary says when it's skipped). Locally: `ARDIA_ARCH=x86_64 scripts/release.sh <version>`, then
      `ARDIA_ARCH=x86_64 .claude/skills/release/scripts/publish.sh <version>` after the Apple Silicon publish
      (`.agents/guides/releasing-reference.md` › Intel Macs).
    - Site: pushing the notes redeploys it (`.github/workflows/deploy.yml`), so the after-update tab finds the nightly's
@@ -523,9 +523,17 @@ A release without `--phased` goes to everyone at once, as before.
 https://github.com/ardia-browser/homebrew-tap holds `Casks/ardia.rb` (stable) and `Casks/ardia@nightly.rb`, so
 `brew install ardia-browser/tap/ardia` installs the latest DMG. `update-tap.sh <version>` clones the tap into a temp dir,
 sets the matching cask's `version` and `sha256` (GitHub's digest of the published DMG, checked against
-`dist/<version>/`), and pushes; `--dry-run` prints the diff instead. It refuses a version older than the cask's and
-does nothing when the cask is already there. `publish.sh` runs it for both channels (in CI only with the
-`HOMEBREW_TAP_TOKEN` secret; otherwise run it yourself after the workflow). The casks have `auto_updates true`: Sparkle updates installed copies and `brew upgrade`
+`dist/<version>/`), and pushes; `--dry-run` prints the diff instead. When `v<version>` also has
+`Ardia-<version>-x86_64.dmg` (checked against `dist/<version>-x86_64/`; with `RELEASE_DIST` set, both DMGs are looked
+for only there), the cask becomes the two-architecture form
+(`arch intel: "-x86_64"`, `sha256 arm:` and `intel:`, `Ardia-#{version}#{arch}.dmg`, no `depends_on arch:`);
+without it, the Apple Silicon form with `depends_on arch: :arm64`, so a nightly that skips Intel never points Intel
+Macs at a missing DMG. It refuses a version older than the cask's (an Intel publish, `ARDIA_ARCH=x86_64`, leaves the tap alone then), a digest that isn't 64 hex digits, a DMG
+GitHub lists without a digest yet, a `gh` error other than a missing release, an Intel publish whose DMG isn't on the
+release, and a cask laid out some other way, and does nothing when the cask is already there. `publish.sh` runs it for both channels and
+both architectures, so `intel-publish` adds the Intel DMG after `publish` wrote the Apple Silicon one (in CI only with
+the `HOMEBREW_TAP_TOKEN` secret; otherwise run it yourself after the workflow). `node --test
+scripts/release/update-tap.test.mjs` runs it against fixture casks in a local tap. The casks have `auto_updates true`: Sparkle updates installed copies and `brew upgrade`
 skips them, so a late tap push only delays new installs. Lint after a cask edit by hand (never `brew install` it: that
 writes `/Applications/Ardia.app`): `brew audit --cask --online ardia-browser/tap/ardia` and `brew style ardia-browser/tap`.
 

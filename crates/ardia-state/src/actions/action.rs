@@ -52,6 +52,7 @@ pub struct NewTab {
     pub index: Option<usize>,
     pub after: Option<TabId>,
     pub pin: Option<TabPin>,
+    pub pinned_url: Option<String>,
     pub snapshot: Option<Box<TabSnapshot>>,
     pub require_profile: Option<ProfileId>,
     pub opens_split: bool,

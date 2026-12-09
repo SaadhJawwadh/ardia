@@ -131,6 +131,7 @@ pub enum ShellEffect {
     FocusWindow {
         window: WindowId,
     },
+    DockReopened,
     ActivateNotification {
         window: WindowId,
         token: Option<String>,
@@ -322,6 +323,7 @@ pub struct Bridge {
     pub tab_switch_generation: u64,
     pub strip_follow: crate::strip_follow::StripFollow,
     pub window_profiles: HashMap<WindowId, ProfileId>,
+    pub profile_switch_refocus: HashMap<WindowId, (ProfileId, TabId)>,
     pub applied: HashMap<TabId, Applied>,
     pub default_page_zoom: HashMap<(EngineProfileId, u64), u64>,
     pub followed_page_zoom: Option<u64>,
@@ -329,6 +331,7 @@ pub struct Bridge {
     pub icon_urls: HashMap<TabId, String>,
     pub favicon_pages: HashMap<TabId, String>,
     pub icons: crate::favicons::IconCache,
+    pub artwork: crate::media_artwork::ArtworkCache,
     pub data_icon_themes: crate::favicons::DataIconThemes,
     pub backdrops: crate::backdrop::BackdropCache,
     pub readers: crate::reader::ReaderBook,
@@ -347,6 +350,7 @@ pub struct Bridge {
     pub settings_data: crate::settings_data::SettingsData,
     pub settings_services: crate::settings_services::SettingsServices,
     pub program_control: crate::program_control::ProgramControlBook,
+    pub cli_active_tab: crate::cli_active_tab::SentActive,
     pub control_gate: Arc<crate::control_doorbell::ControlGate>,
     pub prompts: PromptBook,
     pub site: crate::site::SiteBook,
@@ -355,6 +359,7 @@ pub struct Bridge {
     pub devtools_open: HashSet<TabId>,
     pub closing_windows: HashMap<EngineWindowId, crate::counted::Token>,
     pub closing_tabs: HashSet<EngineTabId>,
+    pub reparenting_tabs: HashSet<EngineTabId>,
     pub leave_states: HashMap<EngineTabId, LeaveState>,
     pub closing_rows: HashSet<TabId>,
     pub strays: HashMap<WindowId, EngineTabId>,
@@ -1354,6 +1359,18 @@ impl AppCoordinator {
         {
             self.note_menu_change();
         }
+        if !progress_only
+            && update.changes.topics.intersects(
+                Topics::WINDOWS
+                    | Topics::TABS
+                    | Topics::SPLITS
+                    | Topics::FOCUS
+                    | Topics::LIVE
+                    | Topics::SETTINGS,
+            )
+        {
+            self.post(|coordinator| coordinator.report_cli_active_tab());
+        }
         if update.changes.topics.intersects(Topics::SETTINGS) {
             self.post(|coordinator| coordinator.sync_control_server());
             self.post(|coordinator| coordinator.note_lifecycle_settings());
@@ -1417,6 +1434,7 @@ impl AppCoordinator {
 
     pub(crate) fn boot_session(&self) {
         self.sync_control_server();
+        self.report_cli_active_tab();
         self.prewarm_automation_rules();
         self.recover_download_moves_at_launch();
         self.reclaim_dropped_crx_at_launch();
@@ -5610,6 +5628,18 @@ impl UiHost for AppCoordinator {
         self.sidebar_player_for(window_id, profile_id)
     }
 
+    fn sidebar_player_tabs(&self, window_id: &WindowId, profile_id: &ProfileId) -> Vec<TabId> {
+        self.sidebar_players_for(window_id, profile_id)
+    }
+
+    fn choose_sidebar_player(&self, window_id: &WindowId, profile_id: &ProfileId, tab: TabId) {
+        self.choose_sidebar_player_for(window_id, profile_id, &tab);
+    }
+
+    fn media_artwork(&self, profile: &ProfileId, url: &str) -> Option<Arc<gpui::Image>> {
+        AppCoordinator::media_artwork(self, profile, url)
+    }
+
     fn media_pip_open(&self, tab_id: &TabId) -> bool {
         self.media_pip_open_for(tab_id)
     }
@@ -5671,6 +5701,10 @@ impl UiHost for AppCoordinator {
 
     fn screen_recording_allowed(&self) -> bool {
         crate::screen_capture::screen_recording_allowed()
+    }
+
+    fn native_display_picker(&self, tab_id: &TabId) -> bool {
+        AppCoordinator::native_display_picker(self, tab_id)
     }
 
     fn display_thumbnails(
@@ -5754,6 +5788,10 @@ impl UiHost for AppCoordinator {
 
     fn reader_status(&self, tab_id: &TabId) -> ardia_ui::ReaderStatus {
         self.reader_status_of(tab_id)
+    }
+
+    fn installed_app(&self, tab_id: &TabId) -> Option<String> {
+        self.installed_app_for(tab_id).map(|app| app.name)
     }
 
     fn toggle_reader(&self, tab_id: TabId) {

@@ -22,10 +22,10 @@ on:
         type: string
         default: ""
       runner:
-        description: ubuntu (8 vCPU) or macos (Blacksmith M4, 12 vCPU)
+        description: ubuntu (8 vCPU), macos (Blacksmith M4, 12 vCPU), windows (GitHub windows-latest, x64) or windows-arm (GitHub windows-11-arm, Arm64)
         required: false
         type: choice
-        options: [macos, ubuntu]
+        options: [macos, ubuntu, windows, windows-arm]
         default: macos
 
 permissions:
@@ -34,15 +34,18 @@ permissions:
 jobs:
   run:
     name: Command
-    runs-on: ${{ inputs.runner == 'ubuntu' && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-12vcpu-macos-27' }}
+    runs-on: ${{ inputs.runner == 'ubuntu' && 'blacksmith-8vcpu-ubuntu-2404' || inputs.runner == 'windows' && 'windows-latest' || inputs.runner == 'windows-arm' && 'windows-11-arm' || 'blacksmith-12vcpu-macos-27' }}
     timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ inputs.runner == 'macos' && '1' || '0' }}
       AGENT_SHA: ${{ inputs.sha }}
       AGENT_NONCE: ${{ inputs.nonce }}
       AGENT_COMMAND: ${{ inputs.command }}
       AGENT_ARTIFACT: ${{ inputs.artifact }}
+      AGENT_RUST_HOST: ${{ inputs.runner == 'windows' && 'x86_64-pc-windows-msvc' || inputs.runner == 'windows-arm' && 'aarch64-pc-windows-msvc' || '' }}
     defaults:
       run:
         shell: bash
@@ -54,6 +57,9 @@ jobs:
           if [ -n "$AGENT_ARTIFACT" ]; then
             [[ "$AGENT_ARTIFACT" != /* && "$AGENT_ARTIFACT" != *..* ]] || { echo "::error::artifact must be a path inside the repository"; exit 1; }
           fi
+      - name: Line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ inputs.sha }}
@@ -68,19 +74,56 @@ jobs:
           persist-credentials: false
       - run: echo /.agent-check-tools/ >> .git/info/exclude
       - id: xcode
-        if: inputs.runner != 'ubuntu'
+        if: runner.os == 'macOS'
         run: .agent-check-tools/scripts/ci/xcode-cache-build.sh
+      - id: cargo-cache
+        env:
+          PREFIX: ${{ inputs.runner == 'ubuntu' && 'gpui-linux-v3' || 'gpui-macos-v2' }}
+          XCODE: ${{ steps.xcode.outputs.build }}
+        run: |
+          channel=""
+          if [ -f rust-toolchain.toml ]; then channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml); fi
+          echo "main=$PREFIX${XCODE:+-$XCODE}-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: runner.os != 'Windows'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ inputs.runner == 'ubuntu' && format('gpui-linux-v2-{0}-main-', hashFiles('rust-toolchain.toml', 'Cargo.lock')) || format('gpui-macos-v2-{0}-{1}-main-', steps.xcode.outputs.build, hashFiles('rust-toolchain.toml', 'Cargo.lock')) }}
+          key: ${{ steps.cargo-cache.outputs.main }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
           restore-keys: |
-            ${{ inputs.runner == 'ubuntu' && format('gpui-linux-v2-{0}-main-', hashFiles('rust-toolchain.toml', 'Cargo.lock')) || format('gpui-macos-v2-{0}-{1}-main-', steps.xcode.outputs.build, hashFiles('rust-toolchain.toml', 'Cargo.lock')) }}
-            ${{ inputs.runner == 'ubuntu' && 'gpui-linux-v2-' || format('gpui-crates-{0}-', steps.xcode.outputs.build) }}
+            ${{ steps.cargo-cache.outputs.main }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            ${{ steps.cargo-cache.outputs.main }}-
+      - name: Exclude Rust and the workspace from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".cargo"), (Join-Path $env:USERPROFILE ".rustup")) | Where-Object { $_ } | Select-Object -Unique
+          $processes = @("tar.exe", "zstd.exe", "cargo.exe", "rustc.exe", "rustup.exe", "rustdoc.exe", "clippy-driver.exe", "build-script-build.exe", "lld-link.exe", "link.exe", "cl.exe")
+          try {
+            Add-MpPreference -ExclusionPath $paths -ExclusionProcess $processes -ErrorAction Stop
+          } catch {
+            Write-Host "Defender exclusions unavailable: $($_.Exception.Message)"
+          }
+      - id: windows-cache
+        if: inputs.runner == 'windows'
+        run: |
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          echo "prefix=gpui-windows-v3-rust-${channel:-default}-main" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: inputs.runner == 'windows'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.windows-cache.outputs.prefix }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ steps.windows-cache.outputs.prefix }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            ${{ steps.windows-cache.outputs.prefix }}-
       - id: packages
         if: inputs.runner == 'ubuntu'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -92,16 +135,52 @@ jobs:
         run: .agent-check-tools/scripts/ci/gpui-linux-dev-packages.sh "$RUNNER_TEMP/gpui-apt"
       - name: Toolchain
         run: |
+          if [ "$RUNNER_OS" = Windows ] && ! command -v rustup >/dev/null; then
+            rustup_init="$(cygpath -u "$RUNNER_TEMP")/rustup-init.exe"
+            curl -fsSLo "$rustup_init" "https://static.rust-lang.org/rustup/dist/$AGENT_RUST_HOST/rustup-init.exe"
+            "$rustup_init" -y --profile minimal --default-toolchain none --default-host "$AGENT_RUST_HOST" --no-modify-path
+            cygpath -w "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if [ -n "$AGENT_RUST_HOST" ]; then rustup set default-host "$AGENT_RUST_HOST"; fi
           command -v rustup >/dev/null || { curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
           rustup toolchain install
           rustup component add clippy rustfmt
           if [ "$(uname -s)" = Darwin ]; then .agent-check-tools/scripts/ci/metal-toolchain.sh; fi
+          if [ "$CARGO_PROFILE_TEST_OPT_LEVEL" = 0 ]; then
+            mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+            printf '[profile.test.package.%s]\nopt-level = 1\n' gpui ardia-ui >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+          fi
           if [ "$(uname -s)" = Linux ] && command -v ld.lld >/dev/null; then
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
           fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+            [ "$host" = "$AGENT_RUST_HOST" ] || { echo "::error::rustc's host is $host, not $AGENT_RUST_HOST"; exit 1; }
+            if ! command -v lld-link >/dev/null && [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
+              printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+              export PATH="/c/Program Files/LLVM/bin:$PATH"
+            fi
+            if command -v lld-link >/dev/null; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+              echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            fi
+            {
+              echo "CARGO_PROFILE_DEV_DEBUG=0"
+              echo "CARGO_PROFILE_TEST_DEBUG=0"
+            } >> "$GITHUB_ENV"
+          fi
+          rustc -vV
+      - if: runner.os == 'Windows'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
       - name: Reuse Cargo artifacts for unchanged sources
-        run: python3 -I .agent-check-tools/scripts/ci/gpui-cache-times.py restore "$AGENT_SHA" target/gpui-source-times.json
+        run: |
+          python_cmd=python3
+          if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
+          "$python_cmd" -I .agent-check-tools/scripts/ci/gpui-cache-times.py restore "$AGENT_SHA" target/gpui-source-times.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
@@ -119,7 +198,9 @@ jobs:
         if: inputs.artifact != ''
         run: |
           [ -e "$AGENT_ARTIFACT" ] || { echo "::error::the command made no $AGENT_ARTIFACT"; exit 1; }
-          if [ -d "$AGENT_ARTIFACT" ]; then tar -czf "$RUNNER_TEMP/artifact.tgz" -C "$AGENT_ARTIFACT" .; else tar -czf "$RUNNER_TEMP/artifact.tgz" -C "$(dirname "$AGENT_ARTIFACT")" "$(basename "$AGENT_ARTIFACT")"; fi
+          packed="$RUNNER_TEMP/artifact.tgz"
+          if [ "$RUNNER_OS" = Windows ]; then packed="$(cygpath -u "$RUNNER_TEMP")/artifact.tgz"; fi
+          if [ -d "$AGENT_ARTIFACT" ]; then tar -czf "$packed" -C "$AGENT_ARTIFACT" .; else tar -czf "$packed" -C "$(dirname "$AGENT_ARTIFACT")" "$(basename "$AGENT_ARTIFACT")"; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.artifact != ''
         with:

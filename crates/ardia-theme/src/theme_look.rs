@@ -490,6 +490,10 @@ pub fn themed_metrics() -> Option<LookMetrics> {
     with_look(|look| look.map(|l| l.metrics))
 }
 
+pub fn home_sidebar_width() -> f32 {
+    with_look(|look| look?.sidebar_width).map_or(crate::layout::DEFAULT_SIDEBAR_WIDTH, f32::round)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +542,40 @@ mod tests {
                 "t.json: icons.ok must be an SF Symbol name (lowercase letters, digits and dots)",
             ]
         );
+    }
+
+    #[test]
+    fn the_sidebar_returns_to_the_themes_width_or_ardias_default() {
+        struct Inherit;
+        impl Drop for Inherit {
+            fn drop(&mut self) {
+                set_thread_look(ThreadLook::Inherit);
+            }
+        }
+        let _inherit = Inherit;
+        set_thread_look(ThreadLook::Clear);
+        assert_eq!(home_sidebar_width(), crate::layout::DEFAULT_SIDEBAR_WIDTH);
+        for (given, home) in [
+            (236.0, 236.0),
+            (236.4, 236.0),
+            (160.0, 160.0),
+            (400.0, 400.0),
+        ] {
+            let (look, problems) = parsed(json!({"metrics": {"sidebarWidth": given}}));
+            assert!(problems.is_empty(), "{problems:?}");
+            set_thread_look(ThreadLook::from_override(look));
+            assert_eq!(home_sidebar_width(), home, "a theme width of {given}");
+        }
+        let (look, _) = parsed(json!({"metrics": {"rowHeight": 30}}));
+        set_thread_look(ThreadLook::from_override(look));
+        assert_eq!(home_sidebar_width(), crate::layout::DEFAULT_SIDEBAR_WIDTH);
+        for out_of_range in [120.0, 520.0] {
+            let (look, problems) =
+                parsed(json!({"metrics": {"rowHeight": 30, "sidebarWidth": out_of_range}}));
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            set_thread_look(ThreadLook::from_override(look));
+            assert_eq!(home_sidebar_width(), crate::layout::DEFAULT_SIDEBAR_WIDTH);
+        }
     }
 
     #[test]

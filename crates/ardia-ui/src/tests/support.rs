@@ -287,6 +287,14 @@ impl Browser {
         visual.run_until_parked();
     }
 
+    pub fn click_at(&self, cx: &mut TestAppContext, at: gpui::Point<Pixels>) {
+        cx.executor().advance_clock(CLICK_REACH);
+        self.redraw(cx);
+        let mut visual = VisualTestContext::from_window(self.handle.into(), cx);
+        visual.simulate_click(at, gpui::Modifiers::none());
+        visual.run_until_parked();
+    }
+
     pub fn hold_makes(&self, cx: &mut TestAppContext, value: &str) {
         self.act(
             cx,

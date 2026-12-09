@@ -844,7 +844,20 @@ impl AppCoordinator {
             }
             EngineEvent::TabRemoved { window, tab } => {
                 self.finish_adopting_offer(tab, false);
-                self.hidden_tab_removed(window, tab)
+                self.hidden_tab_removed(window, tab);
+                let reparented_from_home = {
+                    let mut bridge = self.bridge.lock();
+                    let from_home = bridge
+                        .tabs
+                        .by_right(&tab)
+                        .and_then(|state_tab| bridge.tab_homes.get(state_tab))
+                        .and_then(|home| bridge.windows.by_left(home))
+                        .is_some_and(|home_window| *home_window == window);
+                    from_home && bridge.reparenting_tabs.remove(&tab)
+                };
+                if reparented_from_home {
+                    self.on_tab_will_close(tab);
+                }
             }
             EngineEvent::RendererGone { .. } => {}
             EngineEvent::TabActivated { window, tab } => self.on_tab_activated(window, tab),
@@ -1213,15 +1226,7 @@ impl AppCoordinator {
                 ardia_telemetry::counts::count("handoffs_continued");
                 self.open_url_at(&url, crate::links::Batch::SINGLE);
             }
-            EngineEvent::DockReopen {
-                has_visible_windows,
-            } => {
-                crate::link_activation::reopened();
-                ardia_telemetry::counts::count("dock_reopens");
-                if !has_visible_windows {
-                    self.open_last_window_or_new(crate::last_window::LastWindowSource::Dock);
-                }
-            }
+            EngineEvent::DockReopen => self.effect(ShellEffect::DockReopened),
             EngineEvent::WindowRequested => self.open_relaunch_window(),
             EngineEvent::MenuCommand { command, arg } if command == "terminateRequested" => {
                 self.terminate_requested(arg.as_deref());
@@ -1293,6 +1298,9 @@ impl AppCoordinator {
                     } else {
                         self.extension_actions_changed();
                     }
+                }
+                ardia_engine::ServiceTopic::ExtensionGrants => {
+                    self.extension_grants_changed(&service.payload)
                 }
                 ardia_engine::ServiceTopic::HistoryChanged => self.engine_history_changed(&service),
                 ardia_engine::ServiceTopic::BookmarksChanged => {
@@ -2487,6 +2495,7 @@ impl AppCoordinator {
         }
         let (state_tab, bound_engine_profile, ours, window_closing) = {
             let mut bridge = self.bridge.lock();
+            bridge.reparenting_tabs.remove(&tab);
             let ours = bridge.closing_tabs.remove(&tab);
             let state_tab = bridge.tabs.by_right(&tab).cloned();
             let bound_engine_profile = state_tab

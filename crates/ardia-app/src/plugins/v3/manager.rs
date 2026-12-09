@@ -101,6 +101,11 @@ pub struct Manager {
     stopped: AtomicBool,
     pending_work: AtomicUsize,
     folder_watch: Mutex<Option<Arc<crate::folder_watch::FolderWatcher>>>,
+    journal: Arc<super::event_journal::EventJournal>,
+    journal_watch: Mutex<Option<super::env::Guard>>,
+    profile_gate: Arc<host::storage::ProfileStoreGate>,
+    file_image_limiter: Arc<crate::shell::ImageFetchLimiter>,
+    image_budgets: Mutex<BTreeMap<String, Arc<super::image_loader::PluginImageBudget>>>,
     cdp_routes: Arc<host::cdp::Routes>,
     pillar_shared: Arc<pillars::Shared>,
     safe_mode: Mutex<Option<super::safe_mode::SafeModeReason>>,
@@ -112,7 +117,9 @@ pub struct Manager {
     official_transport: Mutex<Option<Arc<dyn crate::plugins::official::Download>>>,
     intact_cache: Mutex<BTreeMap<String, IntactCacheEntry>>,
     #[cfg(test)]
-    intact_hash_passes: AtomicUsize,
+    tree_hashes_before: AtomicUsize,
+    #[cfg(test)]
+    hashes_during_discovery: AtomicUsize,
 }
 
 struct WorkGuard(Arc<Manager>);
@@ -147,7 +154,15 @@ impl Manager {
             Arc::new(crate::plugins::official::HttpDownload)
                 as Arc<dyn crate::plugins::official::Download>
         });
-        Arc::new(Manager {
+        let journal = Arc::new(super::event_journal::EventJournal::open(
+            &config.data_dir,
+            config.persist_grants,
+        ));
+        #[cfg(test)]
+        let tree_hashes_before = crate::plugins::official::tree_hashes_beneath(
+            &discovery::roots(&config.data_dir, &config.config_dir)[1].0,
+        );
+        let manager = Arc::new(Manager {
             config,
             env,
             ui,
@@ -159,6 +174,13 @@ impl Manager {
             stopped: AtomicBool::new(false),
             pending_work: AtomicUsize::new(0),
             folder_watch: Mutex::new(None),
+            journal,
+            journal_watch: Mutex::new(None),
+            profile_gate: Arc::default(),
+            file_image_limiter: crate::shell::ImageFetchLimiter::new(
+                super::image_loader::MAX_CONCURRENT_FILE_IMAGE_LOADS,
+            ),
+            image_budgets: Mutex::new(BTreeMap::new()),
             cdp_routes: Arc::default(),
             pillar_shared,
             safe_mode: Mutex::new(None),
@@ -170,8 +192,12 @@ impl Manager {
             official_transport: Mutex::new(official_transport),
             intact_cache: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
-            intact_hash_passes: AtomicUsize::new(0),
-        })
+            tree_hashes_before: AtomicUsize::new(tree_hashes_before),
+            #[cfg(test)]
+            hashes_during_discovery: AtomicUsize::new(0),
+        });
+        manager.start_journal_watch();
+        manager
     }
 
     #[cfg(test)]
@@ -181,12 +207,21 @@ impl Manager {
 
     #[cfg(test)]
     pub fn intact_hash_passes(&self) -> usize {
-        self.intact_hash_passes.load(Ordering::Acquire)
+        crate::plugins::official::tree_hashes_beneath(&self.official_root())
+            - self.tree_hashes_before.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn intact_hash_passes_during_discovery(&self) -> usize {
+        self.hashes_during_discovery.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub fn reset_intact_hash_passes(&self) {
-        self.intact_hash_passes.store(0, Ordering::Release);
+        self.tree_hashes_before.store(
+            crate::plugins::official::tree_hashes_beneath(&self.official_root()),
+            Ordering::Release,
+        );
     }
 
     #[cfg(test)]
@@ -214,10 +249,13 @@ impl Manager {
 
     pub fn start(self: &Arc<Self>) {
         let started = Instant::now();
+        self.start_journal_watch();
         self.discover();
-        self.warm_intact_cache();
         self.recover_parked();
         telemetry::took(Timing::Discovery, started.elapsed());
+        #[cfg(test)]
+        self.hashes_during_discovery
+            .store(self.intact_hash_passes(), Ordering::Release);
         let keep: BTreeSet<String> = self
             .ids()
             .into_iter()
@@ -226,6 +264,12 @@ impl Manager {
                     .is_some_and(|effective| effective.enabled)
             })
             .collect();
+        let launching = if self.refuses_in_safe_mode() {
+            BTreeSet::new()
+        } else {
+            keep.clone()
+        };
+        self.warm_intact_cache_except(&launching);
         self.pillar_shared.reconcile_orphans(keep);
         self.pillar_shared.set_safe(self.refuses_in_safe_mode());
         self.reconcile_programs_at_start();
@@ -242,12 +286,59 @@ impl Manager {
         }
         self.watch_folders();
         self.start_hot_reload();
+        self.warm_intact_cache();
         self.env.changed();
         self.upgrade_legacy_officials();
     }
 
     pub fn profiles_changed(&self) {
         self.pillar_shared.profiles_changed();
+    }
+
+    #[cfg(test)]
+    pub fn flush_journal(&self) {
+        self.journal.flush();
+    }
+
+    fn drop_profile_stores(&self, profile: &str) {
+        self.profile_gate.revoke_with(profile, || {
+            let running: Vec<Arc<PluginCtx>> = self
+                .plugins
+                .lock()
+                .values()
+                .filter_map(|entry| entry.running.as_ref().map(|r| Arc::clone(&r.ctx)))
+                .collect();
+            for ctx in running {
+                ctx.stores.invalidate_profile_locked(profile);
+            }
+        });
+    }
+
+    pub(super) fn start_journal_watch(self: &Arc<Self>) {
+        if self.closing() || self.journal_watch.lock().is_some() {
+            return;
+        }
+        if let Some(state) = self.env.state() {
+            self.journal.prime(&state);
+        }
+        let journal = Arc::clone(&self.journal);
+        let data_dir = self.config.data_dir.clone();
+        let weak = Arc::downgrade(self);
+        let guard = self.env.watch_updates(Box::new(move |update| {
+            let deleted_profiles =
+                journal.observe_update(&update.state, &update.history_deleted_profiles);
+            for profile in deleted_profiles {
+                if let Some(manager) = weak.upgrade() {
+                    manager.drop_profile_stores(&profile);
+                }
+                journal.enqueue_wipe_profile(data_dir.clone(), profile);
+            }
+        }));
+        let mut slot = self.journal_watch.lock();
+        if self.closing() || slot.is_some() {
+            return;
+        }
+        *slot = guard;
     }
 
     pub fn discover(&self) {
@@ -410,7 +501,7 @@ impl Manager {
                 .map_err(|problems| problems.join("; "))?;
             (entry.found.dir.clone(), entry.found.source, manifest)
         };
-        let manifest = self.runtime_manifest(id, &dir, manifest)?;
+        let (manifest, launch_pin) = self.runtime_manifest(id, &dir, manifest)?;
         let effective = {
             let book = self.book.lock();
             let grants = book
@@ -435,6 +526,8 @@ impl Manager {
             ui: Arc::clone(&self.ui),
             theme: Arc::clone(&self.theme),
             cdp_routes: Arc::clone(&self.cdp_routes),
+            journal: Arc::clone(&self.journal),
+            profile_gate: Arc::clone(&self.profile_gate),
         });
         let pillars = if pillars::wanted(&manifest) {
             match Pillars::new(&ctx, &self.pillar_shared) {
@@ -465,8 +558,23 @@ impl Manager {
                 Vec::new()
             },
         });
+        let image_budget = Arc::clone(
+            self.image_budgets
+                .lock()
+                .entry(id.to_owned())
+                .or_insert_with(|| {
+                    super::image_loader::PluginImageBudget::new(
+                        super::image_loader::MAX_PLUGIN_IMAGE_DECODED_BYTES,
+                    )
+                }),
+        );
         let mut config = RuntimeConfig::new(Arc::new(DirectorySource::new(dir.clone())))
             .widgets(Arc::new(widgets))
+            .image_loader(super::image_loader::plugin_image_loader(
+                &ctx,
+                image_budget,
+                Arc::clone(&self.file_image_limiter),
+            ))
             .carry(crate::counted::stamp, crate::counted::deliver_stamped);
         config.thread_name = format!("ardia-plugin-{id}");
         let started_palette = self.palette.read().clone();
@@ -552,7 +660,7 @@ impl Manager {
             pillars.start();
         }
         self.refresh_hot();
-        self.link_programs(id);
+        self.link_programs(id, launch_pin);
         telemetry::note(Event::Enabled);
         telemetry::took(Timing::Enable, started.elapsed());
         Ok(())

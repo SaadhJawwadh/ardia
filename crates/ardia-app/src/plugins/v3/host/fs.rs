@@ -25,6 +25,8 @@ fn roots(ctx: &PluginCtx) -> fs_guard::ProtectedRoots<'_> {
         storage_dir: &ctx.storage_dir,
         plugin_dir: &ctx.dir,
         config_dir: &ctx.config_dir,
+        allow_ardia_data: ctx.effective.ardia_data,
+        allow_arbitrary_fs: ctx.manifest.capabilities.fs.is_some(),
     }
 }
 
@@ -300,14 +302,47 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             }
         };
     let watch_ctx = Arc::clone(ctx);
+    let paths_ctx = Arc::clone(ctx);
     let watch_set = Arc::clone(&watches);
     let unwatch_set = Arc::clone(&watches);
     HostModule::new(MODULE)
         .doc("Reads and writes files with your account's access.")
+        .sync_fn(
+            "paths",
+            Signature::new().returns(
+                "{ storageDir: string; pluginDir: string; homeDir: string | null; dataDir: string | null; configDir: string | null }",
+            ),
+            move |_| {
+                let data_dir = if paths_ctx.effective.ardia_data {
+                    paths_ctx
+                        .storage_dir
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(|path| path.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                let config_dir = paths_ctx
+                    .effective
+                    .ardia_data
+                    .then(|| paths_ctx.config_dir.to_string_lossy().into_owned());
+                let home_dir = crate::plugins::folders::home_dir()
+                    .map(|path| path.to_string_lossy().into_owned());
+                paths_ctx.audit.record("fs", "paths");
+                Ok(json!({
+                    "storageDir": paths_ctx.storage_dir.to_string_lossy(),
+                    "pluginDir": paths_ctx.dir.to_string_lossy(),
+                    "homeDir": home_dir,
+                    "dataDir": data_dir,
+                    "configDir": config_dir,
+                }))
+            },
+        )
         .async_fn(
             "readText",
             Signature::new().param("path", "string").returns("string"),
             path_call(ctx, |ctx, path, _| {
+                ctx.audit.record("fs", &format!("read {}", path.display()));
                 let file = fs_guard::open_read(&path, &roots(ctx))?;
                 read_file(file, &path, "utf8", MAX_READ_BYTES)
             }),
@@ -316,6 +351,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             "readBase64",
             Signature::new().param("path", "string").returns("string"),
             path_call(ctx, |ctx, path, _| {
+                ctx.audit.record("fs", &format!("readBase64 {}", path.display()));
                 let file = fs_guard::open_read(&path, &roots(ctx))?;
                 read_file(file, &path, "base64", MAX_READ_BYTES)
             }),
@@ -328,6 +364,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("options", "{ append?: boolean }")
                 .returns("void"),
             path_call(ctx, |ctx, path, args| {
+                ctx.audit.record("fs", &format!("write {}", path.display()));
                 let append = options_arg(args, 2)
                     .get("append")
                     .and_then(Value::as_bool)
@@ -469,6 +506,8 @@ mod tests {
             storage_dir: &storage,
             plugin_dir: &plugin,
             config_dir: &config,
+            allow_ardia_data: false,
+            allow_arbitrary_fs: true,
         };
         let guarded_bin = storage.join("guarded.bin");
         write_guarded(&guarded_bin, "AAEC", "base64", false, &guard_roots).unwrap();

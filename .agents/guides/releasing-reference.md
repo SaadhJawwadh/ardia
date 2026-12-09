@@ -78,8 +78,8 @@ every copy on Stable sees only stable items. A copy on Nightly allows `nightly` 
   Silicon, so one feed can't serve both). `ARDIA_ARCH=x86_64 publish.sh <version>` runs after the Apple Silicon publish:
   it adds those assets to `v<version>`, merges onto the newest stable release that carries `appcast-x86_64.xml` (the
   first Intel release starts the feed), puts the feed on the latest stable release like `appcast.xml`, and uploads
-  `Ardia-Nightly-x86_64.dmg` behind `https://ardia.dev/nightly-intel`. It never touches the Apple Silicon assets, the
-  tap, Linux or Windows. Before it uploads anything it checks that `ardia.dev/appcast-x86_64.xml` (and
+  `Ardia-Nightly-x86_64.dmg` behind `https://ardia.dev/nightly-intel`, then reruns `update-tap.sh <version>` so the cask
+  gains the Intel DMG. It never touches the Apple Silicon assets, Linux or Windows. Before it uploads anything it checks that `ardia.dev/appcast-x86_64.xml` (and
   `/nightly-intel` for a nightly) redirect to GitHub, and a retry skips assets `v<version>` already has with the same
   SHA-256 (a different one stops it). An Intel stable whose `v<version>` is no longer the latest release stops before
   uploading. An Apple Silicon stable carries the latest release's `appcast-x86_64.xml` into its own assets, so Intel
@@ -286,7 +286,10 @@ stays up. That's GPL-3.0 §6(d) for the GPL parts (uBlock Origin today), and it'
    by `scripts/publish-engine.sh` (`engine-<tree:12>`), never packed by release.sh. Last,
    `update-tap.sh <version>` points the Homebrew tap's `ardia` or `ardia@nightly` cask
    (https://github.com/ardia-browser/homebrew-tap) at the new DMG: it sets `version` and `sha256` from GitHub's
-   digest of the published DMG and pushes the tap (`PUBLISH_TAP=0` skips it).
+   digest of the published DMG and pushes the tap (`PUBLISH_TAP=0` skips it). When the release also has
+   `Ardia-<version>-x86_64.dmg` it writes the two-architecture cask (`arch intel: "-x86_64"`, `sha256 arm:`
+   and `intel:`, a `#{arch}` DMG URL, no `depends_on arch:`), and without it the Apple Silicon one (`depends_on arch:
+   :arm64`).
 5. Deploy the site so `/release-notes` shows the new version (for a nightly too: the updated app opens its entry on its first launch):
    `pnpm -C apps/site run deploy` builds `apps/site` with `SITE_URL=https://ardia.dev` and ships it
    (`infra/site/hexclave.deploy.ts`). For a stable, run `.claude/skills/release/scripts/site-version.mjs <version>`

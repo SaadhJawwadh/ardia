@@ -138,13 +138,22 @@ pub fn verified_manifest(
     id: &str,
     dir: &Path,
 ) -> Option<ManifestV3> {
+    verified_copy(catalog, receipts, id, dir).map(|(manifest, _)| manifest)
+}
+
+pub fn verified_copy(
+    catalog: &[PinEntry],
+    receipts: &BTreeMap<String, Receipt>,
+    id: &str,
+    dir: &Path,
+) -> Option<(ManifestV3, Arc<Pinned>)> {
     let pinned = trusted_copy(catalog, receipts, id, dir)?;
     let text = read_manifest_text(dir)?;
     if !pinned.matches(manifest::MANIFEST_FILE, text.as_bytes()) {
         return None;
     }
     let parsed = manifest::parse(&text).ok()?;
-    (parsed.id == id).then_some(parsed)
+    (parsed.id == id).then_some((parsed, pinned))
 }
 
 pub fn verified(

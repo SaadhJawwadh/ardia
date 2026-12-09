@@ -118,7 +118,7 @@ else
 fi
 if [ "$phase" != sign ]; then
   if [ -z "${ARDIACORE_FRAMEWORK:-}" ]; then
-    framework_src="$("$gpui_tree/scripts/build-gpui-macos.sh" --release --print-framework)" \
+    framework_src="$(ARDIA_STRICT_ENGINE=1 "$gpui_tree/scripts/build-gpui-macos.sh" --release --print-framework)" \
       || die "couldn't fetch the prebuilt engine for the GPUI port's engine key (above)"
     export ARDIACORE_FRAMEWORK="$framework_src"
     ARDIACORE_FRAMEWORK_ENGINE="$("$gpui_tree/engine/engine-key.sh" --platform macos)"

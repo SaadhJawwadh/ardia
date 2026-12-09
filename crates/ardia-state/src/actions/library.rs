@@ -101,6 +101,7 @@ impl Tx<'_> {
         url: String,
     ) -> Result<(), ActionError> {
         self.history_mut(&profile).remove(&url);
+        super::changes::push_unique(&mut self.out.changes.history_deleted_profiles, &profile);
         self.edit_typed_redirects(&profile, |list, engine| {
             list.remove_urls(engine, std::slice::from_ref(&url))
         });
@@ -115,6 +116,9 @@ impl Tx<'_> {
         let history = self.history_mut(&profile);
         for url in &urls {
             history.remove(url);
+        }
+        if !urls.is_empty() {
+            super::changes::push_unique(&mut self.out.changes.history_deleted_profiles, &profile);
         }
         self.edit_typed_redirects(&profile, |list, engine| list.remove_urls(engine, &urls));
         Ok(())
@@ -165,6 +169,7 @@ impl Tx<'_> {
     ) -> Result<(), ActionError> {
         self.history_mut(&profile)
             .remove_between(since.unwrap_or(Millis::MIN), until.saturating_add(1));
+        super::changes::push_unique(&mut self.out.changes.history_deleted_profiles, &profile);
         self.edit_typed_redirects(&profile, |list, engine| {
             list.clear_between(engine, since, until)
         });

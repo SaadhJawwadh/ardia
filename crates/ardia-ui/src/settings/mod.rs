@@ -2635,6 +2635,7 @@ impl SettingsWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        crate::sidebar::motion_clock::note_still(cx.reduce_motion());
         if self.backdrop.apply(window, std::time::Instant::now()) || self.flash.is_some() {
             window.request_animation_frame();
         }

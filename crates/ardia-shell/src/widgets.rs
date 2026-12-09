@@ -18,6 +18,10 @@ pub const STANDARD_WIDGETS: &[&str] = &[
     "NativeSlot",
     "DockArea",
     "WebView",
+    "Canvas",
+    "Favicon",
+    "Modal",
+    "Animated",
 ];
 
 #[derive(Clone)]
@@ -76,6 +80,8 @@ pub struct WidgetContext<'a> {
     pub style: Option<&'a CompiledStyle>,
     pub palette: &'a ThemePalette,
     pub emitter: WidgetEmitter,
+    pub children: Vec<AnyElement>,
+    pub image_loader: Option<&'a crate::materialize::ImageLoader>,
 }
 
 impl WidgetContext<'_> {
@@ -106,6 +112,10 @@ pub trait NativeWidget: Send + Sync + 'static {
 
     fn doc(&self) -> Option<&str> {
         None
+    }
+
+    fn accepts_children(&self) -> bool {
+        false
     }
 
     fn render(&self, cx: WidgetContext<'_>, window: &mut Window, app: &mut App) -> AnyElement;

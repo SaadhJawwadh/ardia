@@ -6,13 +6,17 @@ import {
   archiveTabs,
   clearArchive,
   closeAllTabs,
+  closedBy,
   recentOtherTabs,
   tabMenuTitle,
   closeTab,
   deckOrder,
+  deleteArchived,
   emptyTabs,
   forgetAllTabs,
+  isLastClosed,
   launchTabs,
+  moveToSpace,
   openTab,
   reopenLastClosed,
   restoreArchived,
@@ -23,6 +27,7 @@ import {
   withArchive,
   type TabsData,
 } from "./tabsState.ts";
+import type { BrowserTab } from "./tabModels.ts";
 
 let ids = 0;
 const nextId = () => `T${++ids}`;
@@ -132,6 +137,99 @@ test("reopening after Close All brings every tab back with the one that was in f
   assert.deepEqual(reopened.map((t) => t.id).sort(), [a.id, b.id, c.id].sort());
   assert.equal(change.data.selectedId, b.id);
   assert.deepEqual(change.data.open.map((t) => t.id), [a.id, b.id, c.id]);
+});
+
+function visitedFourTabs() {
+  let data = emptyTabs();
+  const [a, b, c, d] = ["a", "b", "c", "d"].map((name, at) => {
+    const made = opened(data, `https://${name}.example/`, at + 1);
+    data = made.change.data;
+    return made.tab;
+  }) as [BrowserTab, BrowserTab, BrowserTab, BrowserTab];
+  for (const [at, tab] of [d, a, c, b].entries()) data = selectTab(data, tab.id, 10 + at).data;
+  return { data, a, b, c, d };
+}
+
+test("undoing Close All stamps the tabs as just used, so auto archive does not take them straight back", () => {
+  const { data } = visitedFourTabs();
+  const DAY = 24 * 3_600_000;
+  const closed = closeAllTabs(data, 20).data;
+  const later = 20 + 3 * DAY;
+  const { change } = reopenLastClosed(closed, later);
+  assert.ok(change.data.open.every((t) => later - t.lastActive < 10));
+  assert.equal(runAutoArchive(change.data, "day", later + 1000).data.open.length, 4);
+});
+
+test("an Undo offered for Close All reopens that group, and nothing once another tab has been closed since", () => {
+  const { data } = visitedFourTabs();
+  const closedAll = closeAllTabs(data, 20).data;
+  const group = closedBy(data, closedAll)!;
+  assert.equal(group.count, 4);
+  assert.equal(closedBy(closedAll, closeAllTabs(closedAll, 21).data), null);
+  const extra = opened(closedAll, "https://e.example/", 22);
+  const closedSince = closeTab(extra.change.data, extra.tab.id, 23).data;
+  assert.equal(reopenLastClosed(closedSince, 30, group.id).reopened.length, 0);
+  assert.equal(reopenLastClosed(closedSince, 30, group.id).change.data, closedSince);
+  assert.equal(reopenLastClosed(closedAll, 30, group.id).reopened.length, 4);
+});
+
+test("an Undo offered for Close All survives deleting archived tabs: unrelated ones change nothing, its own are not brought back", () => {
+  const { data, a, b, c, d } = visitedFourTabs();
+  const closedAll = closeAllTabs(data, 20).data;
+  const group = closedBy(data, closedAll)!;
+  const ids = (list: readonly BrowserTab[]) => list.map((t) => t.id).sort();
+  const unrelated = deleteArchived(closedAll, ["archived-long-ago"]).data;
+  assert.deepEqual(ids(reopenLastClosed(unrelated, 30, group.id).reopened), ids([a, b, c, d]));
+  const ownDeleted = deleteArchived(closedAll, [a.id]).data;
+  assert.deepEqual(ids(reopenLastClosed(ownDeleted, 30, group.id).reopened), ids([b, c, d]));
+  const allDeleted = deleteArchived(closedAll, [a.id, b.id, c.id, d.id]).data;
+  assert.equal(reopenLastClosed(allDeleted, 30, group.id).reopened.length, 0);
+});
+
+test("an Undo offered for Close All does nothing once one of its tabs was restored and closed again", () => {
+  const { data, a, b, c, d } = visitedFourTabs();
+  const closing = closeAllTabs(data, 20);
+  const group = closedBy(data, closing.data)!;
+  const ids = (list: readonly BrowserTab[]) => list.map((t) => t.id).sort();
+  const restored = restoreArchived(closing.data, closing.put.find((t) => t.id === a.id)!, 21).data;
+  assert.deepEqual(ids(reopenLastClosed(restored, 30, group.id).reopened), ids([b, c, d]));
+  const closedAgain = closeTab(restored, a.id, 22).data;
+  assert.equal(reopenLastClosed(closedAgain, 30, group.id).reopened.length, 0);
+  assert.equal(reopenLastClosed(closedAgain, 30, group.id).change.data, closedAgain);
+});
+
+test("an Undo offered for Close All stays off when deleting archived tabs empties the later close that replaced it", () => {
+  const { data, a, b, c } = threeTabs();
+  const closing = closeAllTabs(data, 20);
+  const group = closedBy(data, closing.data)!;
+  const restored = restoreArchived(closing.data, closing.put.find((t) => t.id === a.id)!, 21).data;
+  const closedAgain = closeTab(restored, a.id, 22).data;
+  const deleted = deleteArchived(closedAgain, [a.id]).data;
+  assert.equal(isLastClosed(deleted, group.id), false);
+  assert.equal(reopenLastClosed(deleted, 30, group.id).reopened.length, 0);
+  assert.equal(reopenLastClosed(deleted, 30, group.id).change.data, deleted);
+  assert.deepEqual(reopenLastClosed(deleted, 30).reopened.map((t) => t.id).sort(), [b.id, c.id].sort());
+});
+
+test("an Undo offered for Close All still works after auto archive swept an old tab, which is not a close the person made", () => {
+  const { data, a, b, c } = threeTabs();
+  const closing = closeAllTabs(data, 20).data;
+  const group = closedBy(data, closing)!;
+  const old = opened(closing, "https://old.example/", 0).change.data;
+  const swept = runAutoArchive({ ...old, selectedId: null }, "day", AUTO_ARCHIVE_INTERVALS.day! + 1);
+  assert.equal(swept.endedPages.length, 1);
+  assert.equal(isLastClosed(swept.data, group.id), true);
+  assert.deepEqual(reopenLastClosed(swept.data, AUTO_ARCHIVE_INTERVALS.day! + 2, group.id).reopened.map((t) => t.id).sort(), [a.id, b.id, c.id].sort());
+});
+
+test("moving a tab back to the Space it came from, even to none, puts it where it was", () => {
+  const { data, a } = threeTabs();
+  const moved = moveToSpace(data, a.id, "work");
+  assert.equal(moved.data.open.find((t) => t.id === a.id)!.profileSyncId, "work");
+  const back = moveToSpace(moved.data, a.id, a.profileSyncId);
+  assert.equal(back.data.open.find((t) => t.id === a.id)!.profileSyncId, null);
+  assert.deepEqual(back.data.open.map((t) => t.id), data.open.map((t) => t.id));
+  assert.equal(moveToSpace(back.data, a.id, null).put.length, 0);
 });
 
 test("private tabs stay out of the store and out of the regular order", () => {

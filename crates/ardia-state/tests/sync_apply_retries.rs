@@ -1,9 +1,11 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use ardia_state::sync_engine::apply_batches::{
-    ApplyBatch, Launch, batches_from_rest, compact_earlier_applying, failed_targets, finish_batch,
-    is_apply_batch, rest_with_applying, start_applying, valid_batches,
+    ApplyBatch, Launch, Overrides, batches_from_rest, compact_earlier_applying, failed_targets,
+    finish_batch, is_apply_batch, recover_batches, rest_with_applying, start_applying,
+    valid_batches,
 };
 use ardia_state::sync_engine::scope::{
     Adapter, ApplyRecords, CycleResult, ExtractContext, Extraction, Listing, ScopeOptions,
@@ -321,6 +323,34 @@ fn check_start(name: &str, t: i64, batches: Vec<Value>, keep: &[i64]) {
     check_start_step(name, t, batches, keep, false, None);
 }
 
+fn check_start_keys(name: &str, t: i64, batches: Vec<Value>, keep: &[(i64, &[usize], i64)]) {
+    let mut state = state_with(batches);
+    let prefix_of: std::collections::HashMap<i64, String> =
+        map_batches(&state, |b| (b.id, b.p.clone()))
+            .into_iter()
+            .collect();
+    let before = state.applying.clone();
+    run_start(&mut state, t, later());
+    let wanted: Vec<(i64, Vec<String>, i64)> = keep
+        .iter()
+        .map(|&(id, ks, at)| {
+            (
+                id,
+                ks.iter()
+                    .map(|&i| format!("{}{i:02}", prefix_of[&id]))
+                    .collect(),
+                at,
+            )
+        })
+        .collect();
+    assert_eq!(batch_summary(&state), wanted, "{name}");
+    assert_eq!(
+        reload_batches(&state, before.as_ref()),
+        state.applying,
+        "{name} reload"
+    );
+}
+
 #[test]
 fn refusing_repeated_and_failed_write_ahead_batches_stay_bounded() {
     let mut h = Harness::new(None);
@@ -533,8 +563,8 @@ fn start_applying_compaction_dedupe_and_retention_cases() {
     let b = |id, at, ks, fl| batch(id, "kv:", "earlier", at, ks, "new", fl);
     let bp = |id, p, at, ks, fl| batch(id, p, "earlier", at, ks, "new", fl);
 
-    check_start_step(
-        "distinct steps kept and repeats dropped",
+    check_start_keys(
+        "repeats with a later deadline than their first step stay",
         t,
         vec![
             failed_batch(10, "an-earlier-launch", &[0, 1, 2], "new"),
@@ -543,9 +573,12 @@ fn start_applying_compaction_dedupe_and_retention_cases() {
             failed_batch(13, "an-earlier-launch", &[0, 1, 2, 3], "new"),
             failed_batch(14, LAUNCH, &[0, 1], "new"),
         ],
-        &[11, 12, 13, 14],
-        true,
-        None,
+        &[
+            (11, &[0, 1, 2], 11),
+            (12, &[1], 12),
+            (13, &[0, 1, 2, 3], 13),
+            (14, &[0, 1], 14),
+        ],
     );
     check_start(
         "recent recovered kept when 48h expires",
@@ -559,18 +592,18 @@ fn start_applying_compaction_dedupe_and_retention_cases() {
         vec![b(1, t - 48 * H, &[0], "f"), b(2, t - H, &[0], "f")],
         &[2],
     );
-    check_start(
-        "interleaved same-prefix batches keep order",
+    check_start_keys(
+        "interleaved unrecovered repeat of an unchanged step moves its deadline to the first step",
         t,
         vec![
             b(1, t - 2 * H, &[0], "f"),
             b(2, t - H, &[1], "f"),
             b(3, t - H + 1_000, &[0], "f"),
         ],
-        &[1, 2, 3],
+        &[(1, &[0], t - H + 1_000), (2, &[1], t - H)],
     );
-    check_start(
-        "adjacent repeats after intervening batch collapse in place",
+    check_start_keys(
+        "unrecovered repeats after an intervening batch drop to the first step and keep the latest deadline",
         t,
         vec![
             b(1, t - 20 * H, &[0], "f"),
@@ -578,13 +611,13 @@ fn start_applying_compaction_dedupe_and_retention_cases() {
             b(3, t - H, &[0], "f"),
             b(4, t - H + 1_000, &[0], "f"),
         ],
-        &[1, 2, 4],
+        &[(1, &[0], t - H + 1_000), (2, &[1], t - 19 * H)],
     );
-    check_start(
-        "overlapping unrecovered batches keep original deadlines",
+    check_start_keys(
+        "overlapping unrecovered batches keep each key's latest deadline",
         t,
         vec![b(1, t - 23 * H, &[0, 1], "f"), b(2, t - H, &[0, 2], "f")],
-        &[1, 2],
+        &[(1, &[0, 1], t - 23 * H), (2, &[0, 2], t - H)],
     );
     check_start_step(
         "newer recovered keeps full 24h window",
@@ -748,5 +781,265 @@ fn compact_earlier_applying_expires_old_recovered_batches_before_deduping() {
     assert_eq!(
         map_batches(&state, |b| (b.id, b.at)),
         vec![(2, t - 2 * H), (3, t - H), (4, t - 48 * H)]
+    );
+}
+
+fn growing_failed_batches(count: usize, first_keys: usize) -> Vec<Value> {
+    (0..count)
+        .map(|n| {
+            let keys: Vec<usize> = (0..first_keys + n).collect();
+            failed_batch(now() - 10_000 + n as i64, "an-earlier-launch", &keys, "new")
+        })
+        .collect()
+}
+
+#[test]
+fn earlier_launch_batches_repeating_a_growing_failing_set_keep_one_step_per_key_change() {
+    let mut state = state_with(growing_failed_batches(60, 5));
+    let bloated = held_steps(&state);
+    run_start(&mut state, now(), later());
+    assert_eq!(bloated, (5..65).sum::<usize>());
+    assert_eq!(held_steps(&state), 64);
+    assert_eq!(
+        map_batches(&state, |b| b.k.len()),
+        std::iter::once(5)
+            .chain(std::iter::repeat_n(1, 59))
+            .collect::<Vec<_>>()
+    );
+
+    let mut migrated = state_with(growing_failed_batches(60, 5));
+    assert_eq!(
+        compact_earlier_applying(&mut migrated, now()),
+        (bloated - 64) as u64
+    );
+    assert_eq!(batch_summary(&migrated), batch_summary(&state));
+    assert!(
+        map_batches(&migrated, |b| b.cut.is_none())
+            .into_iter()
+            .all(|none| none)
+    );
+    let before = state_with(growing_failed_batches(60, 5)).applying;
+    assert_eq!(reload_batches(&state, before.as_ref()), state.applying);
+}
+
+#[test]
+fn earlier_launch_per_key_compaction_keeps_changed_steps_and_flags_apart() {
+    let t = now();
+    let b = |id, ks: &[usize], to, fl| batch(id, "kv:", "earlier", t - 10 * H + id, ks, to, fl);
+    let mut state = state_with(vec![
+        b(1, &[0, 1], "new", "f"),
+        b(2, &[0, 1, 2], "other", "f"),
+        b(3, &[0, 1, 2], "other", "o"),
+        b(4, &[0, 1, 2, 3], "other", "f"),
+        b(5, &[0, 1, 2, 3], "new", "f"),
+    ]);
+    run_start(&mut state, t, later());
+    let keys = |ks: &[usize]| ks.iter().map(|&i| key(i)).collect::<Vec<_>>();
+    assert_eq!(
+        map_batches(&state, |b| (b.id, b.k.keys().cloned().collect::<Vec<_>>())),
+        vec![
+            (1, keys(&[0, 1])),
+            (2, keys(&[0, 1, 2])),
+            (3, keys(&[0, 1, 2])),
+            (4, keys(&[0, 1, 2, 3])),
+            (5, keys(&[0, 1, 2, 3])),
+        ]
+    );
+    let mut repeated = state_with(vec![
+        b(1, &[0, 1], "new", "f"),
+        b(2, &[0, 1, 2], "other", "f"),
+        b(3, &[0, 1, 2, 3], "other", "f"),
+        b(4, &[1], "new", "rf"),
+        b(5, &[1], "new", "f"),
+    ]);
+    run_start(&mut repeated, t, later());
+    assert_eq!(
+        map_batches(&repeated, |b| (
+            b.id,
+            b.k.keys().cloned().collect::<Vec<_>>()
+        )),
+        vec![
+            (1, keys(&[0, 1])),
+            (2, keys(&[0, 1, 2])),
+            (3, keys(&[3])),
+            (4, keys(&[1])),
+            (5, keys(&[1])),
+        ]
+    );
+}
+
+#[test]
+fn a_repeated_unrecovered_key_outlives_its_first_batch_after_recovery() {
+    let t = 200 * H;
+    let b = |id, at, ks: &[usize]| batch(id, "kv:", "earlier", at, ks, "new", "f");
+    let mut state = state_with(vec![b(1, t - 23 * H, &[0]), b(2, t - H, &[0, 2])]);
+    run_start(&mut state, t, later());
+    assert_eq!(
+        batch_summary(&state),
+        vec![(1, vec![key(0)], t - H), (2, vec![key(2)], t - H)]
+    );
+    for batch in state.applying.iter_mut().flatten() {
+        batch.r = Some(1);
+    }
+    run_start(&mut state, t + 2 * H, later());
+    assert_eq!(
+        map_batches(&state, |b| (b.id, b.k.keys().cloned().collect::<Vec<_>>())),
+        vec![(1, vec![key(0)]), (2, vec![key(2)])]
+    );
+    run_start(&mut state, t + 23 * H, later());
+    assert_eq!(state.applying, None);
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+
+const STEPS: [(&str, &str); 3] = [("old", "new"), ("new", "old"), ("old", "mid")];
+const HELD: [&str; 3] = ["old", "new", "mid"];
+
+fn random_pile(rng: &mut Lcg, t: i64) -> Vec<Value> {
+    let mut last_step: std::collections::HashMap<usize, usize> = Default::default();
+    (1..=2 + rng.below(9) as i64)
+        .map(|id| {
+            let mut k = serde_json::Map::new();
+            for i in 0..6 {
+                if rng.below(3) == 0 {
+                    continue;
+                }
+                let step = match last_step.get(&i) {
+                    Some(&s) if rng.below(4) != 0 => s,
+                    _ => rng.below(STEPS.len() as u64) as usize,
+                };
+                last_step.insert(i, step);
+                let (from, to) = STEPS[step];
+                k.insert(
+                    key(i),
+                    json!([canonical(&val(i, from)), canonical(&val(i, to))]),
+                );
+            }
+            let mut obj = json!({
+                "id": id, "p": "kv:", "l": "earlier", "at": t - rng.below(23 * 60) as i64 * M,
+                "k": k, "f": 1, "done": 1.0,
+            });
+            if rng.below(3) == 0 {
+                obj["ok"] = json!(1);
+            }
+            if rng.below(5) == 0 {
+                obj["r"] = json!(1);
+            }
+            obj
+        })
+        .filter(|b| !b["k"].as_object().unwrap().is_empty())
+        .collect()
+}
+
+fn deadlines(state: &ScopeState) -> std::collections::BTreeMap<String, i64> {
+    let mut out = std::collections::BTreeMap::new();
+    for b in state.applying.iter().flatten() {
+        for k in b.k.keys() {
+            let at = out.entry(k.clone()).or_insert(b.at);
+            *at = (*at).max(b.at);
+        }
+    }
+    out
+}
+
+fn held_extraction(values: IndexMap<String, Value>, ignored: &HashSet<String>) -> Extraction {
+    let ignored = ignored.clone();
+    Extraction {
+        ignore: Some(Box::new(move |k: &str| ignored.contains(k))),
+        ..Extraction::of(values)
+    }
+}
+
+fn recovered(
+    mut state: ScopeState,
+    held: &IndexMap<String, Value>,
+    ignored: &HashSet<String>,
+    uses_base: bool,
+) -> ScopeState {
+    state.unapplied.clear();
+    let mut extract_with = |_: &ScopeState, overrides: &Overrides| {
+        let mut values = held.clone();
+        for (k, json) in overrides {
+            if !values.contains_key(k)
+                && let Some(json) = json
+            {
+                values.insert(k.clone(), serde_json::from_str(json).unwrap());
+            }
+        }
+        Some(held_extraction(values, ignored))
+    };
+    recover_batches(
+        &mut state,
+        "kv:",
+        held_extraction(held.clone(), ignored),
+        &mut extract_with,
+        uses_base,
+        uses_base,
+        LAUNCH,
+    )
+    .unwrap();
+    state
+}
+
+#[test]
+fn per_key_compaction_keeps_every_key_deadline_and_the_recovery_verdict() {
+    let t = 200 * H;
+    let mut rng = Lcg(7369);
+    let mut dropped = 0;
+    let mut held_unresolved = 0;
+    for round in 0..600 {
+        let pile = random_pile(&mut rng, t);
+        let held: IndexMap<String, Value> = (0..6)
+            .filter_map(|i| {
+                let pick = rng.below(HELD.len() as u64 + 1) as usize;
+                HELD.get(pick).map(|v| (key(i), val(i, v)))
+            })
+            .collect();
+        let ignored: HashSet<String> = (0..6).filter(|_| rng.below(3) == 0).map(key).collect();
+        let uses_base = rng.below(2) == 0;
+        let whole = state_with(pile.clone());
+        let mut compacted = state_with(pile);
+        dropped += compact_earlier_applying(&mut compacted, t);
+        assert_eq!(
+            deadlines(&compacted),
+            deadlines(&whole),
+            "round {round} deadlines"
+        );
+        let once = compacted.applying.clone();
+        compact_earlier_applying(&mut compacted, t);
+        assert_eq!(compacted.applying, once, "round {round} idempotent");
+
+        let judged = recovered(whole, &held, &ignored, uses_base);
+        let judged_compacted = recovered(compacted, &held, &ignored, uses_base);
+        assert_eq!(judged_compacted.base, judged.base, "round {round} base");
+        assert_eq!(
+            judged_compacted.unapplied, judged.unapplied,
+            "round {round} queued"
+        );
+        let unresolved = deadlines(&judged);
+        held_unresolved += usize::from(!unresolved.is_empty());
+        assert_eq!(
+            deadlines(&judged_compacted),
+            unresolved,
+            "round {round} unresolved deadlines"
+        );
+    }
+    assert!(
+        held_unresolved > 200,
+        "only {held_unresolved} rounds kept unresolved keys"
+    );
+    assert!(
+        dropped > 600,
+        "only {dropped} repeated steps were compacted"
     );
 }

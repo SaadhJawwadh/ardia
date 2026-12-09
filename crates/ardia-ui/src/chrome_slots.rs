@@ -975,6 +975,18 @@ pub fn contributed_in(slot: SlotId, private: bool) -> bool {
         .unwrap_or(false)
 }
 
+pub fn shown_in(slot: SlotId, window: &str) -> bool {
+    let private = private_window(window);
+    with_table(|table| {
+        table.active(slot)
+            && table.entries[slot.index()].iter().any(|entry| {
+                table.heard(entry.id)
+                    && (!private || table.allows_private(&entry.contribution.owner))
+            })
+    })
+    .unwrap_or(false)
+}
+
 pub fn private_allowed(owner: &str) -> bool {
     with_table(|table| {
         table

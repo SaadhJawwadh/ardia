@@ -245,11 +245,19 @@ jobs:
           ARDIA_RELEASE_VERSION: ${{ env.VERSION }}
           GH_TOKEN: ${{ github.token }}
           FETCH_ENGINE: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'true' || 'false' }}
+          FAST_CODEGEN: ${{ github.event_name == 'pull_request' && env.FULL == 'false' && !inputs.version }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/win-build"
           mkdir -p "$work"
-          cargo build --locked --release -p ardia-app-host --target "$TARGET" >"$work/app.log" 2>&1 &
+          profile=()
+          if [ "$FAST_CODEGEN" = true ]; then
+            for crate in ardia-state ardia-ui ardia-app ardia-app-host; do
+              profile+=(--config "profile.release.package.$crate.opt-level=0")
+            done
+            echo "Fast PR build: ardia-state, ardia-ui, ardia-app and ardia-app-host at opt-level 0, every dependency at the shipped release profile; label the PR full-ci to build and smoke test the shipped profile" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cargo build --locked --release "${profile[@]}" -p ardia-app-host --target "$TARGET" >"$work/app.log" 2>&1 &
           app_pid=$!
           pwsh -NoProfile -File scripts/windows/update-verify.ps1 -Cpu "$SLUG" -Out "$RUNNER_TEMP/update-verify" >"$work/verify.log" 2>&1 &
           verify_pid=$!

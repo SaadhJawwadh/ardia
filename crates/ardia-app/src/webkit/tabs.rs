@@ -39,8 +39,8 @@ pub const UNSAVED_DEADLINE: Duration = Duration::from_millis(1500);
 pub const SITE_MOVE_SPACING: Duration = Duration::from_millis(engines::SITE_MOVE_SPACING_MS);
 pub(crate) const HAS_OPENER: &str = r#"post("result", String(!!window.opener))"#;
 const OPENER_CHECK: Duration = Duration::from_millis(400);
-const OPENER_RETRY: Duration = Duration::from_millis(250);
-const OPENER_GIVE_UP: Duration = Duration::from_millis(4000);
+pub(crate) const OPENER_RETRY: Duration = Duration::from_millis(250);
+pub(crate) const OPENER_GIVE_UP: Duration = Duration::from_millis(4000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenerState {
@@ -55,10 +55,6 @@ fn opener_answer(answer: Option<&serde_json::Value>) -> OpenerState {
         Some(false) => OpenerState::Gone,
         None => OpenerState::Unknown,
     }
-}
-
-fn pause(delay: Duration) -> oneshot::Receiver<()> {
-    crate::counted::sleep_under("opener-check", delay)
 }
 
 type StillWanted = Rc<dyn Fn(&AppCoordinator) -> bool>;
@@ -1299,8 +1295,9 @@ impl AppCoordinator {
     ) -> LocalBoxFuture<'static, OpenerState> {
         let me = self.weak();
         let tab = tab.clone();
+        let clock = self.clock();
         async move {
-            let until = Instant::now() + OPENER_GIVE_UP;
+            let until = clock.now() + OPENER_GIVE_UP;
             loop {
                 let ask = match me.upgrade() {
                     Some(c) if still(&c) => c.evaluate_page_within(&tab, HAS_OPENER, OPENER_CHECK),
@@ -1310,10 +1307,10 @@ impl AppCoordinator {
                 if answer != OpenerState::Unknown {
                     return answer;
                 }
-                if Instant::now() + OPENER_RETRY > until {
+                if clock.now() + OPENER_RETRY > until {
                     return OpenerState::Unknown;
                 }
-                if pause(OPENER_RETRY).await.is_err() {
+                if clock.sleep("opener-check", OPENER_RETRY).await.is_err() {
                     return OpenerState::Unknown;
                 }
             }

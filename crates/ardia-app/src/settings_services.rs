@@ -214,7 +214,28 @@ impl AppCoordinator {
                 SettingsQuery::SiteOrigins(_) => services.sites().origins().await,
                 SettingsQuery::Site(_, origin) => services.sites().settings(origin).await,
                 SettingsQuery::Zooms(_) => services.sites().zoom_levels().await,
-                SettingsQuery::Extensions(_) => services.extensions().list().await,
+                SettingsQuery::Extensions(_) => match services.extensions().list().await {
+                    Ok(listed) => {
+                        let ids = enabled_extension_ids(&listed);
+                        let grants = if ids.is_empty() {
+                            None
+                        } else {
+                            services
+                                .extensions()
+                                .active_grants(&ids)
+                                .await
+                                .inspect_err(|problem| {
+                                    log::debug!("extension grants weren't read: {problem}")
+                                })
+                                .ok()
+                        };
+                        Ok(match grants {
+                            Some(grants) => with_api_permissions(listed, &grants),
+                            None => listed,
+                        })
+                    }
+                    failed => failed,
+                },
                 SettingsQuery::PasswordsUnlocked(_)
                 | SettingsQuery::SavedInstallId
                 | SettingsQuery::ControlApprovals
@@ -298,6 +319,31 @@ impl AppCoordinator {
                 .collect()
         };
         for query in known {
+            self.bridge
+                .lock()
+                .settings_services
+                .asked
+                .insert(query.clone());
+            self.fetch_settings_value(query);
+        }
+    }
+
+    pub(crate) fn extension_grants_changed(&self, grants: &Value) {
+        let stale: Vec<SettingsQuery> = {
+            let bridge = self.bridge.lock();
+            let values = &bridge.settings_services.values;
+            values
+                .keys()
+                .filter(|query| matches!(query, SettingsQuery::Extensions(_)))
+                .filter(|query| {
+                    values
+                        .get(query)
+                        .is_some_and(|listed| grants_differ(listed, grants))
+                })
+                .cloned()
+                .collect()
+        };
+        for query in stale {
             self.bridge
                 .lock()
                 .settings_services
@@ -1118,6 +1164,68 @@ fn note_password_list_shown(value: &Value, took: std::time::Duration) {
     }
 }
 
+pub(crate) fn enabled_extension_ids(listed: &Value) -> Vec<String> {
+    listed
+        .get("extensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("enabled").and_then(Value::as_bool) == Some(true))
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn with_api_permissions(mut listed: Value, grants: &Value) -> Value {
+    let apis: HashMap<&str, &Value> = grants
+        .get("grants")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|grant| {
+            let id = grant.get("id").and_then(Value::as_str)?;
+            let apis = grant.get("apis").filter(|apis| apis.is_array())?;
+            Some((id, apis))
+        })
+        .collect();
+    let rows = listed
+        .get_mut("extensions")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut);
+    for row in rows {
+        let found = row
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| apis.get(id));
+        if let Some(found) = found {
+            row.insert("apis".to_owned(), (*found).clone());
+        }
+    }
+    listed
+}
+
+pub(crate) fn grants_differ(listed: &Value, grants: &Value) -> bool {
+    let Some(id) = grants.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(apis) = grants.get("apis").filter(|apis| apis.is_array()) else {
+        return false;
+    };
+    listed
+        .get("extensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+        .is_some_and(|row| {
+            row.get("enabled").and_then(Value::as_bool) == Some(true)
+                && row.get("apis") != Some(apis)
+        })
+}
+
 pub(crate) fn shaped_reply(query: &SettingsQuery, value: serde_json::Value) -> serde_json::Value {
     match query {
         SettingsQuery::Site(..) => match value.get("settings") {
@@ -1136,6 +1244,82 @@ pub(crate) fn shaped_reply(query: &SettingsQuery, value: serde_json::Value) -> s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_enabled_extensions_are_asked_for_their_grants() {
+        let listed = json!({"extensions": [
+            {"id": "icloud", "enabled": true},
+            {"id": "paused", "enabled": false},
+            {"id": "", "enabled": true},
+            {"name": "no id", "enabled": true}
+        ]});
+        assert_eq!(super::enabled_extension_ids(&listed), vec!["icloud"]);
+        assert!(super::enabled_extension_ids(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn only_a_grant_change_the_list_hasnt_seen_needs_a_refetch() {
+        let listed = json!({"extensions": [
+            {"id": "icloud", "enabled": true, "apis": ["privacy", "storage"]},
+            {"id": "bitwarden", "enabled": true, "apis": ["storage"]},
+            {"id": "older", "enabled": true},
+            {"id": "paused", "enabled": false}
+        ]});
+        let grants = |id: &str, apis: Value| json!({"id": id, "apis": apis});
+        assert!(!super::grants_differ(
+            &listed,
+            &grants("icloud", json!(["privacy", "storage"]))
+        ));
+        assert!(super::grants_differ(
+            &listed,
+            &grants("bitwarden", json!(["privacy", "storage"]))
+        ));
+        assert!(super::grants_differ(
+            &listed,
+            &grants("older", json!(["privacy"]))
+        ));
+        assert!(!super::grants_differ(
+            &listed,
+            &grants("paused", json!(["privacy"]))
+        ));
+        assert!(!super::grants_differ(
+            &listed,
+            &grants("loading", json!(["privacy"]))
+        ));
+        assert!(!super::grants_differ(&listed, &json!({"id": "bitwarden"})));
+        assert!(!super::grants_differ(
+            &listed,
+            &json!({"apis": ["privacy"]})
+        ));
+    }
+
+    #[test]
+    fn active_api_permissions_join_the_extension_rows_by_id() {
+        let listed = json!({"extensions": [
+            {"id": "icloud", "name": "iCloud Passwords", "enabled": true,
+                "permissions": ["Ändern Ihrer datenschutzbezogenen Einstellungen"]},
+            {"id": "reader", "name": "Reader", "enabled": true},
+            {"id": "paused", "name": "Paused", "enabled": false},
+            "not a row"
+        ]});
+        let grants = json!({"grants": [
+            {"id": "icloud", "apis": ["nativeMessaging", "privacy"], "hosts": []},
+            {"id": "reader", "apis": "not a list"},
+            {"apis": ["privacy"]}
+        ]});
+        let merged = super::with_api_permissions(listed, &grants);
+        assert_eq!(
+            merged["extensions"][0]["apis"],
+            json!(["nativeMessaging", "privacy"])
+        );
+        assert_eq!(
+            merged["extensions"][0]["permissions"],
+            json!(["Ändern Ihrer datenschutzbezogenen Einstellungen"])
+        );
+        assert!(merged["extensions"][1].get("apis").is_none());
+        assert!(merged["extensions"][2].get("apis").is_none());
+        assert_eq!(merged["extensions"][3], json!("not a row"));
+    }
+
     #[test]
     fn an_engine_refusal_reaches_settings_as_its_own_words() {
         let refused = ardia_engine::services::parse_service_reply(

@@ -5,8 +5,8 @@ import { useCustomTheme } from "../settings/themeDraft";
 import { useTab } from "../tabs/hooks";
 import { isSyncableUrl } from "../tabs/tabModels";
 import { isPinnedOnMac, pinsOnTheirWay } from "./spaces";
-import { useSync } from "./store";
-import { isSyncConnected, sendReceivers, shownProfile } from "./syncRules";
+import { shownSpace, useSync } from "./store";
+import { isSyncConnected, sendReceivers } from "./syncRules";
 
 export const useSyncStatus = () => useSync((s) => s.status);
 
@@ -19,7 +19,7 @@ export const useSyncEnabled = () => useSync((s) => s.status.isEnabled);
 export const useSyncConnected = () => useSync((s) => isSyncConnected(s.status));
 
 export function useSelectedProfile() {
-  return useSync((s) => shownProfile(s.view, s.status));
+  return useSync(shownSpace);
 }
 
 export function useLook(presets: readonly PresetSpec[], fallback: string): ProfileLook {

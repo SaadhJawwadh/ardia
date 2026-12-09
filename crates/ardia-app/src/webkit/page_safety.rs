@@ -4695,10 +4695,21 @@ mod challenge_tests {
     }
 
     #[test]
-    fn draining_webkit_state_off_the_main_thread_is_a_safe_noop() {
-        std::thread::spawn(drain_on_exit).join().unwrap();
-        assert_eq!(count(), 0);
-        assert_eq!(held_count(), 0);
-        assert_eq!(popup_decisions_waiting(), 0);
+    fn draining_webkit_state_off_the_main_thread_leaves_it_untouched() {
+        std::thread::spawn(|| {
+            let tab = TabId::new("drain-off-main");
+            let shown = Rc::new(std::cell::Cell::new(-1));
+            let answer = shown.clone();
+            assert!(
+                crate::webkit::permissions::hold_display(&tab, Box::new(move |d| answer.set(d)))
+                    .is_ok()
+            );
+            drain_on_exit();
+            assert_eq!(shown.get(), -1);
+            assert!(crate::webkit::permissions::answer_display(&tab, None));
+            assert_eq!(shown.get(), crate::webkit::permissions::DISPLAY_DENY);
+        })
+        .join()
+        .unwrap();
     }
 }

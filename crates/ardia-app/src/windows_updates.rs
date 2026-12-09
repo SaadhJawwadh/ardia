@@ -1089,8 +1089,8 @@ impl Prefs {
         }
     }
 
-    pub fn flush(&self) {
-        self.flush_within(PREFS_FLUSH_WAIT);
+    pub fn flush(&self) -> bool {
+        self.flush_within(PREFS_FLUSH_WAIT)
     }
 
     pub fn flush_within(&self, wait_at_most: Duration) -> bool {
@@ -1103,15 +1103,27 @@ impl Prefs {
 }
 
 fn start_writer(path: PathBuf) -> Option<Sender<PrefWrite>> {
+    spawn_writer(move |text| save_atomically(&path, text))
+}
+
+fn spawn_writer(mut save: impl FnMut(&str) + Send + 'static) -> Option<Sender<PrefWrite>> {
     let (writer, writes) = std::sync::mpsc::channel::<PrefWrite>();
     let started =
         crate::counted::thread_under("update-settings", crate::counted::token(), move || {
-            for write in writes {
-                match write {
-                    PrefWrite::Save(text) => save_atomically(&path, &text),
-                    PrefWrite::Flush(done) => {
-                        done.send(()).ok();
+            while let Ok(first) = writes.recv() {
+                let mut newest = None;
+                let mut flushes = Vec::new();
+                for write in std::iter::once(first).chain(writes.try_iter()) {
+                    match write {
+                        PrefWrite::Save(text) => newest = Some(text),
+                        PrefWrite::Flush(done) => flushes.push(done),
                     }
+                }
+                if let Some(text) = newest {
+                    save(&text);
+                }
+                for done in flushes {
+                    done.send(()).ok();
                 }
             }
         });
@@ -1922,7 +1934,10 @@ mod tests {
         }
         prefs.set("ACUpdateChannel", Value::from("nightly"));
         prefs.set("SUEnableAutomaticChecks", Value::from(false));
-        prefs.flush();
+        assert!(
+            prefs.flush(),
+            "every queued setting is saved before the flush returns"
+        );
         let reopened = Prefs::open(Some(path.clone()));
         assert_eq!(
             reopened.string("ACUpdateChannel").as_deref(),
@@ -1946,5 +1961,41 @@ mod tests {
         );
         std::fs::write(&path, b"[1, 2]").unwrap();
         assert_eq!(Prefs::open(Some(path)).string("ACUpdateChannel"), None);
+    }
+
+    #[test]
+    fn a_backlog_of_update_settings_is_saved_once_as_its_newest_snapshot() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let saved = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = saved.clone();
+        let mut prefs = Prefs {
+            values: serde_json::Map::new(),
+            writer: spawn_writer(move |text| {
+                seen.lock().push(serde_json::from_str(text).unwrap());
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
+            }),
+        };
+        prefs.set("ACUpdateLastCheckMs", Value::from(0));
+        entered_rx.recv().unwrap();
+        for step in 1..50 {
+            prefs.set("ACUpdateLastCheckMs", Value::from(step));
+        }
+        prefs.set("ACUpdateChannel", Value::from("nightly"));
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        assert!(prefs.flush_within(Duration::from_secs(60)));
+        let saved = saved.lock();
+        assert_eq!(
+            saved.len(),
+            2,
+            "the writes queued behind a slow save collapse into one"
+        );
+        assert_eq!(
+            saved[1],
+            serde_json::json!({"ACUpdateLastCheckMs": 49, "ACUpdateChannel": "nightly"}),
+            "only the newest snapshot is written"
+        );
     }
 }

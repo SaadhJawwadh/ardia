@@ -361,8 +361,7 @@ pub fn spawn(launch: &Launch<'_>) -> Result<Spawned, String> {
                     Ok(())
                 });
             }
-            let child = command
-                .spawn()
+            let child = crate::spawn::spawn(&mut command)
                 .map_err(|error| format!("it couldn't start ({error})"))?;
             drop(slave);
             stdin = Some(polled(dup_file(&master)?));
@@ -380,8 +379,7 @@ pub fn spawn(launch: &Launch<'_>) -> Result<Spawned, String> {
             unsafe {
                 command.pre_exec(die_with_parent);
             }
-            let mut child = command
-                .spawn()
+            let mut child = crate::spawn::spawn(&mut command)
                 .map_err(|error| format!("it couldn't start ({error})"))?;
             stdin = child
                 .stdin
@@ -482,7 +480,16 @@ fn read_marked(stdout: &mut std::process::ChildStdout, deadline: Instant) -> Opt
 }
 
 fn ask_shell(shell: &str, timeout: Duration) -> Option<String> {
-    let mut child = Command::new(shell)
+    ask_shell_pausing(shell, timeout, std::thread::sleep)
+}
+
+fn ask_shell_pausing(
+    shell: &str,
+    timeout: Duration,
+    pause: impl FnMut(Duration),
+) -> Option<String> {
+    let mut command = Command::new(shell);
+    command
         .arg("-l")
         .arg("-c")
         .arg(format!(
@@ -491,9 +498,8 @@ fn ask_shell(shell: &str, timeout: Duration) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+        .process_group(0);
+    let mut child = crate::spawn::spawn_pausing(&mut command, pause).ok()?;
     let deadline = Instant::now() + timeout;
     let found = child
         .stdout
@@ -555,6 +561,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    const HANG_GUARD: Duration = Duration::from_secs(20);
+
+    fn exit_status(child: &mut Child) -> std::process::ExitStatus {
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("pid {} still runs after {HANG_GUARD:?}", child.id());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -641,14 +664,14 @@ mod tests {
             .expect("every tree has a watchdog");
         drop(lifeline);
         assert!(
-            pid_gone(grandchild),
-            "the watchdog killed the background grandchild after the browser's end of its pipe closed"
+            exit_status(&mut child).success(),
+            "the watchdog exits on its own"
         );
         let (code, signal) = spawned.tree.wait();
         assert_eq!((code, signal), (None, Some(libc::SIGKILL)));
         assert!(
-            child.wait().unwrap().success(),
-            "the watchdog exits on its own"
+            pid_gone(grandchild),
+            "the watchdog killed the background grandchild after the browser's end of its pipe closed"
         );
     }
 
@@ -658,24 +681,40 @@ mod tests {
             if !Path::new(shell).exists() {
                 continue;
             }
-            let group = Command::new("/bin/sh")
-                .arg("-c")
-                .arg("sleep 30 & sleep 30 & wait")
+            let leader = Command::new("sleep")
+                .arg("30")
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            let pgid = group.id() as libc::pid_t;
+            let pgid = leader.id() as libc::pid_t;
+            let mut members = vec![leader];
+            for _ in 0..2 {
+                members.push(
+                    Command::new("sleep")
+                        .arg("30")
+                        .process_group(pgid)
+                        .spawn()
+                        .unwrap(),
+                );
+            }
             let Watchdog {
                 mut child,
                 lifeline,
             } = watchdog_in(shell, pgid).expect("the watchdog starts");
-            std::thread::sleep(Duration::from_millis(50));
             assert!(unsafe { libc::killpg(pgid, 0) } == 0, "{shell}: alive");
             drop(lifeline);
-            let mut group = group;
-            let _ = group.wait();
-            assert!(group_gone(pgid), "{shell}: the group is gone");
-            assert!(child.wait().unwrap().success(), "{shell}: kill parsed");
+            assert!(exit_status(&mut child).success(), "{shell}: kill parsed");
+            for member in &mut members {
+                assert_eq!(
+                    exit_status(member).signal(),
+                    Some(libc::SIGKILL),
+                    "{shell}: the watchdog killed every member of the group"
+                );
+            }
+            assert!(
+                unsafe { libc::killpg(pgid, 0) } != 0,
+                "{shell}: the group is gone"
+            );
         }
         assert!(watchdog_in("/bin/sh", 0).is_none());
         assert!(watchdog_in("/bin/sh", -5).is_none());
@@ -709,6 +748,26 @@ mod tests {
             .parse()
             .unwrap();
         assert!(pid_gone(job), "the inherited background job is ended");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_login_shell_still_open_for_writing_starts_once_the_writer_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "exec /bin/sh -c \"$3\"");
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shell)
+            .unwrap();
+        let mut writer = Some(writer);
+        let mut busy = 0;
+        let found = ask_shell_pausing(&shell, Duration::from_secs(10), |wait| {
+            busy += 1;
+            drop(writer.take());
+            std::thread::sleep(wait);
+        });
+        assert!(busy >= 1, "the first start hit a busy executable");
+        assert!(found.is_some_and(|path| !path.is_empty()));
     }
 
     #[test]

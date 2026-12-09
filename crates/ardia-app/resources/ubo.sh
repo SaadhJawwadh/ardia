@@ -20,7 +20,7 @@ if ! installed; then
   if [ ! -f "$zip" ]; then
     url="https://github.com/gorhill/uBlock/releases/download/$UBO_VERSION/uBlock0_$UBO_VERSION.chromium.zip"
     echo "Downloading $url"
-    curl -fL --retry 3 -o "$zip.part" "$url"
+    curl -fL --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 -o "$zip.part" "$url"
     mv "$zip.part" "$zip"
   fi
   if command -v sha256sum >/dev/null 2>&1; then

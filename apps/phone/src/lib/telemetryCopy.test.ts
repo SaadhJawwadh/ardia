@@ -66,3 +66,12 @@ test("What’s Sent is written in US spelling with typographic apostrophes, as t
   assert.deepEqual(copy.filter((text) => /colour/i.test(text)), []);
   assert.deepEqual(copy.filter((text) => text.includes("'")), []);
 });
+
+test("What’s Sent describes successful Close All and Move to Space Undo counts and excludes private browsing", () => {
+  const item = PHONE_WHATS_SENT.flatMap((section) => section.items).find((entry) => entry.fields.includes("close_all_undone"))!;
+  assert.deepEqual(item.fields, ["close_all_undone", "move_to_space_undone"]);
+  assert.match(item.text, /Undo restored tabs after Close All/);
+  assert.match(item.text, /Undo moved a tab back to its previous space/);
+  assert.match(item.text, /never which tabs or spaces/);
+  assert.match(item.text, /never while browsing privately/);
+});

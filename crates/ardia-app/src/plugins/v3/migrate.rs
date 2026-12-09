@@ -42,6 +42,10 @@ fn within_legacy(legacy_text: &str, manifest: &ManifestV3) -> bool {
         net,
         tabs,
         browser,
+        state,
+        engine,
+        ardia_data,
+        full_access,
         cdp,
         secrets,
         clipboard,
@@ -61,6 +65,10 @@ fn within_legacy(legacy_text: &str, manifest: &ManifestV3) -> bool {
         || net.is_some()
         || *tabs
         || *browser
+        || *state
+        || *engine
+        || *ardia_data
+        || *full_access
         || *cdp
         || *secrets
         || *clipboard

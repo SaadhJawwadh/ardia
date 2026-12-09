@@ -211,6 +211,8 @@ pub fn extension_site_label(pattern: &str) -> String {
         .to_owned()
 }
 
+pub const PRIVACY_WARNING: &str = "Change your privacy-related settings";
+
 const PERMISSION_WARNINGS: [(&str, &str); 20] = [
     ("bookmarks", "Read and change your bookmarks"),
     ("clipboardRead", "Read data you copy and paste"),
@@ -229,7 +231,7 @@ const PERMISSION_WARNINGS: [(&str, &str); 20] = [
         "Communicate with cooperating native applications",
     ),
     ("notifications", "Display notifications"),
-    ("privacy", "Change your privacy-related settings"),
+    ("privacy", PRIVACY_WARNING),
     ("readingList", "Read and change entries in the reading list"),
     (
         "sessions",

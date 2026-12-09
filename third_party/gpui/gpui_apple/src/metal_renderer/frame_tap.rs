@@ -742,7 +742,8 @@ mod tests {
         let command_buffer = queue.commandBuffer().expect("a command buffer");
         assert!(converter.encode(&command_buffer, &texture, &film, (width, height)));
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        crate::metal_renderer::wait_until_rendered(&command_buffer)
+            .expect("the film frame renders");
         FilmBuffer(film).bytes(length).to_vec()
     }
 

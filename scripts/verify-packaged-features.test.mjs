@@ -36,6 +36,7 @@ import {
   linuxFamily,
   markdown,
   parseArgs,
+  permanentControlError,
   pollUntil,
   runFeatureChecks,
   seedSession,
@@ -410,6 +411,61 @@ test("pollUntil returns the settled value or the last one at the deadline", asyn
   assert.match(timedOut.error.message, /not yet/);
 });
 
+const fakeClock = ({ step }) => {
+  let at = 0;
+  const waits = [];
+  return {
+    waits,
+    now: () => at,
+    wait: async (ms) => {
+      waits.push(ms);
+      at += step(ms);
+    },
+  };
+};
+
+const coded = (message, code) => Object.assign(new Error(message), { code });
+
+test("pollUntil stops at the first permanent error instead of retrying it until the deadline", async () => {
+  const clock = fakeClock({ step: (ms) => ms });
+  let reads = 0;
+  const result = await pollUntil(async () => {
+    reads += 1;
+    throw coded("features.status: unknown_method - features.status", "unknown_method");
+  }, { timeoutMs: 1000, everyMs: 500, fatal: permanentControlError, now: clock.now, wait: clock.wait });
+  assert.equal(reads, 1, "a permanent error is read once");
+  assert.deepEqual(clock.waits, [], "nothing waits on an answer that can't change");
+  assert.equal(result.settled, false);
+  assert.match(result.error.message, /unknown_method/);
+});
+
+test("a timeout squeezed into the deadline's tail never hides the error the poll actually got", async () => {
+  const clock = fakeClock({ step: (ms) => ms - 0.5 });
+  let reads = 0;
+  const result = await pollUntil(async () => {
+    reads += 1;
+    if (reads === 1) throw coded("features.status: failed - not ready", "failed");
+    throw coded("features.status got no answer within 0.001 s", "timeout");
+  }, { timeoutMs: 1000, everyMs: 500, now: clock.now, wait: clock.wait });
+  assert.match(result.error.message, /failed - not ready/);
+  assert.equal(result.settled, false);
+  assert.equal(reads, 3, "an early-firing timer leaves room for a tail read");
+});
+
+test("pollUntil still reports a timeout when that is the only thing it got", async () => {
+  const clock = fakeClock({ step: (ms) => ms });
+  const result = await pollUntil(async () => {
+    throw coded("status got no answer within 0.25 s", "timeout");
+  }, { timeoutMs: 1000, everyMs: 500, now: clock.now, wait: clock.wait });
+  assert.match(result.error.message, /no answer within 0.25 s/);
+});
+
+test("permanentControlError tells protocol refusals from errors worth retrying", () => {
+  for (const code of ["unknown_method", "bad_request", "refused", "closed"]) assert.equal(permanentControlError(coded(code, code)), true, code);
+  for (const code of ["timeout", "failed", "no_window", "ECONNRESET", undefined]) assert.equal(permanentControlError(coded("x", code)), false, String(code));
+  assert.equal(permanentControlError(undefined), false);
+});
+
 test("the fixture serves a page and counts first-party requests", async () => {
   const fixture = await startFixture();
   try {
@@ -466,7 +522,35 @@ test("connectControl answers results and turns error replies into errors", async
   const control = await connectControl(ardia.path);
   try {
     assert.deepEqual(await control.call("hello", { protocol: 4 }), { app: "Ardia", protocol: 4 });
-    await assert.rejects(control.call("nope"), /nope: unknown_method/);
+    await assert.rejects(control.call("nope"), { message: /nope: unknown_method/, code: "unknown_method" });
+  } finally {
+    control.close();
+    await ardia.close();
+  }
+});
+
+test("a control call nobody answers fails with the timeout code, so a poll can tell it from a refusal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "features-control-"));
+  const path = socketPath(dir);
+  const server = net.createServer((socket) => socket.on("error", () => {}).resume());
+  await new Promise((done) => server.listen(path, done));
+  const control = await connectControl(path);
+  try {
+    await assert.rejects(control.call("status", {}, 20), { message: /status got no answer within 0.02 s/, code: "timeout" });
+  } finally {
+    control.close();
+    await new Promise((done) => server.close(done));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a control call after the connection closed fails at once with the closed code instead of waiting out its budget", async () => {
+  const ardia = await fakeArdia({ hello: { app: "Ardia" } });
+  const control = await connectControl(ardia.path);
+  try {
+    assert.deepEqual(await control.call("hello"), { app: "Ardia" });
+    control.close();
+    await assert.rejects(control.call("features.status", {}, 60_000), { message: /features.status: closed/, code: "closed" });
   } finally {
     control.close();
     await ardia.close();
@@ -825,14 +909,31 @@ test("the extensions page probe ends at the shared deadline with no extra floor"
   }
 });
 
+test("extensions.listed asks once when Ardia answers unknown_method, not until the deadline", async () => {
+  const ardia = await fakeArdia({});
+  const control = await connectControl(ardia.path);
+  const out = mkdtempSync(join(tmpdir(), "features-out-"));
+  try {
+    const report = await runFeatureChecks({ control, cdpPort: 1, platform: "macos", out, only: ["extensions.listed"], timeoutSeconds: 30 });
+    assert.deepEqual(report.results.map((result) => [result.id, result.status]), [["extensions.listed", "FAIL"]]);
+    assert.match(report.results[0].detail, /extensions.list didn't answer: .*unknown_method/);
+    assert.deepEqual(ardia.calls, ["extensions.list"]);
+  } finally {
+    control.close();
+    await ardia.close();
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
 test("runFeatureChecks reports a status it never got as a failure, not a pass", async () => {
   const ardia = await fakeArdia({});
   const control = await connectControl(ardia.path);
   const out = mkdtempSync(join(tmpdir(), "features-out-"));
   try {
-    const report = await runFeatureChecks({ control, cdpPort: 1, platform: "macos", out, only: ["adblock.settings", "updates.configured"], timeoutSeconds: 1 });
+    const report = await runFeatureChecks({ control, cdpPort: 1, platform: "macos", out, only: ["adblock.settings", "updates.configured"], timeoutSeconds: 30 });
     assert.deepEqual(report.results.map((result) => result.status), ["FAIL", "FAIL"]);
     assert.match(report.results[0].detail, /features.status didn't answer: .*unknown_method/);
+    assert.deepEqual(ardia.calls, ["features.status"], "unknown_method is asked once, not retried until the deadline");
     assert.equal(report.ok, false);
   } finally {
     control.close();

@@ -207,7 +207,7 @@ export const settingsLayout = {
 } as const;
 
 export const themeEditorLayout = {
-  pad: 232,
+  pad: 184,
   padWedges: 90,
   knob: 30,
   knobHitSlop: 10,
@@ -223,7 +223,7 @@ export const themeEditorLayout = {
   dialNotch: 45,
   dialHand: 2,
   dialHub: 6,
-  preview: 150,
+  preview: 104,
   stepper: 32,
   accessibilityStep: 0.1,
   accessibilityTurn: 1 / 24,

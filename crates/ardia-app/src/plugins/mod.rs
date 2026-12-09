@@ -15,6 +15,8 @@ pub mod os_fs;
 pub mod programs;
 pub mod records;
 pub mod secrets;
+#[cfg(all(test, unix))]
+pub(crate) mod test_processes;
 pub mod v3;
 
 use ardia_state::WindowId;

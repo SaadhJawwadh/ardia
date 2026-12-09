@@ -560,9 +560,82 @@ impl MediaBook {
                 })
                 .cloned()
                 .collect();
-        let order = |id: &TabId| w.tab_ids.iter().position(|t| t == id).unwrap_or(usize::MAX);
+        let order = |id: &TabId| {
+            (
+                w.tab_ids.iter().position(|t| t == id).unwrap_or(usize::MAX),
+                id.clone(),
+            )
+        };
         ids.sort_by_key(order);
         ids
+    }
+
+    fn sidebar_candidates(
+        &self,
+        state: &BrowserState,
+        window: &WindowId,
+        profile: &ProfileId,
+    ) -> Vec<TabId> {
+        self.hidden_player_tabs(state, window, profile)
+            .into_iter()
+            .filter(|id| !self.left_paused.contains(id))
+            .collect()
+    }
+
+    pub fn sidebar_player_tabs(
+        &mut self,
+        state: &BrowserState,
+        window: &WindowId,
+        profile: &ProfileId,
+    ) -> Vec<TabId> {
+        let Some(primary) = self.sidebar_player_tab(state, window, profile) else {
+            return Vec::new();
+        };
+        let candidates: Vec<TabId> = self
+            .sidebar_candidates(state, window, profile)
+            .into_iter()
+            .filter(|id| *id == primary || self.has_player(id))
+            .collect();
+        let after = candidates
+            .iter()
+            .position(|id| *id == primary)
+            .map_or(0, |at| at + 1);
+        let others = candidates[after..]
+            .iter()
+            .chain(&candidates[..after])
+            .filter(|id| **id != primary)
+            .cloned();
+        std::iter::once(primary.clone()).chain(others).collect()
+    }
+
+    pub fn choose_sidebar_player(
+        &mut self,
+        state: &BrowserState,
+        window: &WindowId,
+        profile: &ProfileId,
+        tab: &TabId,
+    ) -> bool {
+        self.note_left_paused(state);
+        if !self.has_player(tab)
+            || !self
+                .sidebar_candidates(state, window, profile)
+                .contains(tab)
+        {
+            return false;
+        }
+        let key = (window.clone(), profile.clone());
+        let before = if state.settings.playing_now_across_profiles {
+            self.shared_players
+                .insert(window.clone(), Some(tab.clone()))
+        } else {
+            self.own_players.get(&key).cloned().map(Some)
+        };
+        self.own_players.insert(key, tab.clone());
+        let switched = before.flatten().as_ref() != Some(tab);
+        if switched {
+            ardia_telemetry::counts::count("sidebar_player_session_switches");
+        }
+        switched
     }
 
     pub fn player_tab_for(&self, tabs: &[TabId], current: Option<&TabId>) -> Option<TabId> {
@@ -599,11 +672,7 @@ impl MediaBook {
         profile: &ProfileId,
     ) -> Option<TabId> {
         self.note_left_paused(state);
-        let candidates: Vec<TabId> = self
-            .hidden_player_tabs(state, window, profile)
-            .into_iter()
-            .filter(|id| !self.left_paused.contains(id))
-            .collect();
+        let candidates = self.sidebar_candidates(state, window, profile);
         let across = state.settings.playing_now_across_profiles;
         let key = (window.clone(), profile.clone());
         let current = if across {
@@ -910,6 +979,25 @@ mod tests {
         assert_eq!(book.player_tab_for(&tabs, Some(&a)), Some(a.clone()));
         book.apply(&state, &b, Some(report("paused", true)), 3000.0);
         assert_eq!(book.player_tab_for(&tabs, None), Some(a.clone()));
+    }
+
+    #[test]
+    fn only_a_shown_sidebar_session_can_be_chosen() {
+        let mut book = MediaBook::default();
+        let state = BrowserState::default();
+        let (window, profile) = (WindowId::from("w"), ProfileId::new("p"));
+        let tab = TabId::from("t1");
+        book.apply(&state, &tab, Some(report("playing", true)), 1000.0);
+        assert!(book.has_player(&tab));
+        assert!(
+            !book.choose_sidebar_player(&state, &window, &profile, &tab),
+            "a tab outside the window is never put in its sidebar"
+        );
+        assert!(
+            book.sidebar_player_tabs(&state, &window, &profile)
+                .is_empty()
+        );
+        assert!(book.own_players.is_empty() && book.shared_players.is_empty());
     }
 
     #[test]

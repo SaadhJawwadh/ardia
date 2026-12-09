@@ -369,6 +369,26 @@ impl NativeViews {
         gone
     }
 
+    pub fn retain_handing_focus_to(
+        &mut self,
+        owner: WindowId,
+        keep: impl Fn(&TabId) -> bool,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let released_held_focus = self
+            .slots
+            .iter()
+            .filter(|((tab, _), _)| !keep(tab))
+            .any(|(_, &pointer)| view_holds_focus(pointer, window, cx));
+        if released_held_focus {
+            window.focus(fallback, cx);
+        }
+        self.retain(owner, keep, cx);
+        released_held_focus
+    }
+
     pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) -> Vec<usize> {
         let (latest, retired) = retired_since(self.retired_seen);
         self.retired_seen = latest;

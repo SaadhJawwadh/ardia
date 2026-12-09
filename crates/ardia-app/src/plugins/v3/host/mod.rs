@@ -2,6 +2,7 @@ pub mod browser;
 pub mod cdp;
 pub mod chrome;
 pub mod clipboard;
+pub mod engine;
 pub mod extensions;
 pub mod fs;
 pub mod fs_guard;
@@ -14,6 +15,7 @@ pub mod programs;
 pub mod scripts;
 pub mod secrets;
 pub mod shortcuts;
+pub mod state;
 pub mod storage;
 pub mod theme;
 pub mod worker;
@@ -112,6 +114,11 @@ pub struct PluginCtx {
     pub cdp: cdp::Sessions,
     pub cdp_routes: Arc<cdp::Routes>,
     pub processes: Arc<super::inspector::ProcessLedger>,
+    pub next_process_id: Arc<AtomicU64>,
+    pub running_processes: Arc<AtomicUsize>,
+    pub audit: Arc<super::inspector::AccessAudit>,
+    pub journal: Arc<super::event_journal::EventJournal>,
+    pub stores: Arc<storage::ScopedStores>,
     emitters: Mutex<HashMap<(String, String), HostEmitter>>,
     runtime: Mutex<Option<ShellRuntime>>,
     io_threads: Arc<AtomicUsize>,
@@ -129,10 +136,16 @@ pub struct CtxParts {
     pub ui: Arc<dyn UiSink>,
     pub theme: Arc<RwLock<ThemeInfo>>,
     pub cdp_routes: Arc<cdp::Routes>,
+    pub journal: Arc<super::event_journal::EventJournal>,
+    pub profile_gate: Arc<storage::ProfileStoreGate>,
 }
 
 impl PluginCtx {
     pub fn new(parts: CtxParts) -> Arc<PluginCtx> {
+        let stores = Arc::new(storage::ScopedStores::with_gate(
+            parts.storage_dir.clone(),
+            parts.profile_gate,
+        ));
         Arc::new(PluginCtx {
             id: parts.id,
             runtime_token: RUNTIMES.fetch_add(1, Ordering::AcqRel) + 1,
@@ -149,6 +162,39 @@ impl PluginCtx {
             cdp: cdp::Sessions::default(),
             cdp_routes: parts.cdp_routes,
             processes: Arc::default(),
+            next_process_id: Arc::new(AtomicU64::new(0)),
+            running_processes: Arc::new(AtomicUsize::new(0)),
+            audit: Arc::default(),
+            journal: parts.journal,
+            stores,
+            emitters: Mutex::new(HashMap::new()),
+            runtime: Mutex::new(None),
+            io_threads: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn for_worker(&self) -> Arc<PluginCtx> {
+        Arc::new(PluginCtx {
+            id: self.id.clone(),
+            runtime_token: RUNTIMES.fetch_add(1, Ordering::AcqRel) + 1,
+            dir: self.dir.clone(),
+            storage_dir: self.storage_dir.clone(),
+            config_dir: self.config_dir.clone(),
+            manifest: self.manifest.clone(),
+            effective: self.effective,
+            isolated: self.isolated,
+            env: Arc::clone(&self.env),
+            ui: Arc::clone(&self.ui),
+            theme: Arc::clone(&self.theme),
+            teardown: Teardown::default(),
+            cdp: cdp::Sessions::default(),
+            cdp_routes: Arc::clone(&self.cdp_routes),
+            processes: Arc::clone(&self.processes),
+            next_process_id: Arc::clone(&self.next_process_id),
+            running_processes: Arc::clone(&self.running_processes),
+            audit: Arc::clone(&self.audit),
+            journal: Arc::clone(&self.journal),
+            stores: Arc::clone(&self.stores),
             emitters: Mutex::new(HashMap::new()),
             runtime: Mutex::new(None),
             io_threads: Arc::new(AtomicUsize::new(0)),
@@ -329,7 +375,7 @@ pub fn modules(
     if caps.process.is_some() {
         out.push(process::module(ctx));
     }
-    if caps.fs.is_some() {
+    if caps.fs.is_some() || ctx.effective.ardia_data {
         out.push(fs::module(ctx));
     }
     if caps.net.is_some() {
@@ -345,10 +391,16 @@ pub fn modules(
         out.push(worker::module(ctx));
     }
     if caps.tabs || caps.browser {
-        out.push(browser::tabs_module(ctx));
+        out.push(browser::tabs_module_with_watch(ctx, true));
     }
     if caps.browser {
         out.push(browser::browser_module(ctx));
+    }
+    if caps.state || caps.browser {
+        out.push(state::module_with_watch(ctx, true));
+    }
+    if caps.engine {
+        out.push(engine::module(ctx));
     }
     if caps.cdp {
         out.push(cdp::module(ctx));
@@ -358,6 +410,39 @@ pub fn modules(
     }
     if caps.chrome {
         out.push(chrome::module(ctx));
+    }
+    out
+}
+
+pub fn worker_modules(ctx: &Arc<PluginCtx>) -> Vec<HostModule> {
+    let caps = &ctx.manifest.capabilities;
+    let mut out = vec![storage::module(ctx)];
+    if caps.process.is_some() {
+        out.push(process::module(ctx));
+    }
+    if caps.fs.is_some() || ctx.effective.ardia_data {
+        out.push(fs::module(ctx));
+    }
+    if caps.net.is_some() {
+        out.push(net::module(ctx));
+    }
+    if caps.secrets {
+        out.push(secrets::module(ctx));
+    }
+    if caps.clipboard {
+        out.push(clipboard::module(ctx));
+    }
+    if caps.tabs || caps.browser {
+        out.push(browser::tabs_module_with_watch(ctx, true));
+    }
+    if caps.browser {
+        out.push(browser::browser_module(ctx));
+    }
+    if caps.state || caps.browser {
+        out.push(state::module_with_watch(ctx, true));
+    }
+    if caps.engine {
+        out.push(engine::module(ctx));
     }
     out
 }

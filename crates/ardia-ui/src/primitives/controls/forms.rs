@@ -302,12 +302,41 @@ pub fn slider_value(position: f32, left: f32, width: f32, steps: Option<u32>) ->
     }
 }
 
+pub fn slider_nudged(value: f32, steps: Option<u32>, by: i32) -> f32 {
+    let step = match steps {
+        Some(steps) if steps > 0 => 1.0 / steps as f32,
+        _ => 0.1,
+    };
+    snapped((value + step * by as f32).clamp(0.0, 1.0), steps)
+}
+
+fn snapped(value: f32, steps: Option<u32>) -> f32 {
+    match steps {
+        Some(steps) if steps > 0 => (value * steps as f32).round() / steps as f32,
+        _ => value,
+    }
+}
+
+pub fn slider_key(keystroke: &gpui::Keystroke, value: f32, steps: Option<u32>) -> Option<f32> {
+    if keystroke.modifiers.modified() {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "left" | "down" => Some(slider_nudged(value, steps, -1)),
+        "right" | "up" => Some(slider_nudged(value, steps, 1)),
+        "home" => Some(0.0),
+        "end" => Some(1.0),
+        _ => None,
+    }
+}
+
 #[derive(IntoElement)]
 pub struct Slider {
     id: ElementId,
     key: u64,
     value: f32,
     steps: Option<u32>,
+    keyboard: Option<(SharedString, SharedString)>,
     p: Palette,
     on_change: Option<ValueHandler<f32>>,
 }
@@ -323,6 +352,7 @@ impl Slider {
             key,
             value: value.clamp(0.0, 1.0),
             steps: None,
+            keyboard: None,
             p: *p,
             on_change: None,
         }
@@ -333,6 +363,15 @@ impl Slider {
         self
     }
 
+    pub fn keyboard(
+        mut self,
+        label: impl Into<SharedString>,
+        value: impl Into<SharedString>,
+    ) -> Self {
+        self.keyboard = Some((label.into(), value.into()));
+        self
+    }
+
     pub fn on_change(mut self, handler: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Rc::new(handler));
         self
@@ -340,16 +379,58 @@ impl Slider {
 }
 
 impl RenderOnce for Slider {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let track = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let steps = self.steps;
         let key = self.key;
         let knob = 16.;
+        let value = self.value;
         let recorded = Rc::clone(&track);
         let pressed = self.on_change.clone();
         let dragged = self.on_change.clone();
+        let keyed = self.on_change.clone();
+        let focus = self
+            .keyboard
+            .as_ref()
+            .map(|_| keyboard_focus(&self.id, true, window, cx));
+        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
+        let accent = self.p.form_accent;
+        let keyboard = focus.is_some();
         div()
             .id(self.id)
+            .when_some(self.keyboard, |this, (label, shown)| {
+                let nudge = |by: i32| {
+                    let handler = keyed.clone();
+                    move |_: Option<&gpui::accesskit::ActionData>,
+                          window: &mut Window,
+                          cx: &mut App| {
+                        if let Some(handler) = &handler {
+                            handler(slider_nudged(value, steps, by), window, cx);
+                        }
+                    }
+                };
+                this.a11y(Role::Slider, label)
+                    .aria_value(shown)
+                    .aria_numeric_value(f64::from(value))
+                    .aria_min_numeric_value(0.0)
+                    .aria_max_numeric_value(1.0)
+                    .on_a11y_action(gpui::accesskit::Action::Increment, nudge(1))
+                    .on_a11y_action(gpui::accesskit::Action::Decrement, nudge(-1))
+            })
+            .when_some(focus, |this, focus| {
+                let handler = keyed.clone();
+                this.track_focus(&focus).on_key_down(
+                    move |event: &gpui::KeyDownEvent, window, cx| {
+                        let Some(next) = slider_key(&event.keystroke, value, steps) else {
+                            return;
+                        };
+                        cx.stop_propagation();
+                        if let Some(handler) = &handler {
+                            handler(next, window, cx);
+                        }
+                    },
+                )
+            })
             .relative()
             .h(px(20.))
             .w_full()
@@ -389,10 +470,14 @@ impl RenderOnce for Slider {
                     .border_color(self.p.knob_border)
                     .shadow(vec![shadow(self.p.shadow.opacity(0.6), 1., 2.5)]),
             )
+            .when(ring, |this| this.child(focus_ring(accent, 10., false)))
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    if keyboard {
+                        window.prevent_default();
+                    }
                     let bounds = track.get();
                     if let Some(handler) = &pressed {
                         let value = slider_value(

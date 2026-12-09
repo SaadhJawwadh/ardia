@@ -15,6 +15,10 @@
           "sha256": "3d7b5617e192eca50149a556abf106514527e73e53bc870b24ee6df20faf6282"
         },
         "linux-x64": {
+          "file": "cli-plugin-0.8.0-linux-x64.tar.gz",
+          "sha256": "2b67d8785feb7237a85811007dc511fa5135f24c8eb377c28dad081345ae24c7"
+        },
+        "linux-x64-standalone": {
           "file": "ardia-cli-0.8.0-linux-x64.tar.gz",
           "sha256": "a88fe09eb90abbbb6186e3627883db4239c9b58dfe209d40258a1f4349bd3146"
         },

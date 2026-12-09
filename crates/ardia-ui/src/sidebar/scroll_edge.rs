@@ -11,6 +11,8 @@ use gpui::{
 };
 
 use crate::window::chrome::Chrome;
+use crate::window::layout::ChromeLayout;
+use ardia_state::model::EffectiveLayout;
 
 pub const EDGE_GAP: f32 = 4.0;
 pub const EDGE_INSET: f32 = 1.0;
@@ -30,6 +32,17 @@ pub fn toolbar_edge_lift(header: f32, card_top: f32, toolbar: f32) -> f32 {
         header + (sidebar::PINNED_TOP - sidebar::HEADER) - EDGE_INSET - sidebar::SCROLL_EDGE_LINE;
     let toolbar_line = card_top + toolbar - sidebar::SCROLL_EDGE_LINE;
     (sidebar_line - toolbar_line).max(0.0)
+}
+
+pub fn list_edge_lift(layout: &ChromeLayout, full_toolbar_row: f32) -> f32 {
+    if layout.layout != EffectiveLayout::Sidebar || layout.toolbar <= 0.0 {
+        return 0.0;
+    }
+    toolbar_edge_lift(
+        layout.header,
+        layout.card.y,
+        layout.toolbar.max(full_toolbar_row),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

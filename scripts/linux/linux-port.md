@@ -767,7 +767,8 @@ python3 scripts/linux/package.py \
   password, and it needs user namespaces: where they're restricted (Ubuntu 24.04 and later) it refuses to start.
 
 That makes a dev package. A release adds `--version <version>` and `--cli <ardia-cli-<version>-linux-x64.tar.gz>`, the
-pinned command renamed for this version (`scripts/release/official-plugins.py linux-cli <version> <out>`).
+pinned `linux-x64-standalone` command renamed for this version (`scripts/release/official-plugins.py linux-cli <version>
+<out>`); the pin's `linux-x64` artifact is the `cli/` plugin folder Settings › Plugins installs.
 `scripts/linux/release.sh <version>` runs the whole release build, the smoke gate included, and prints the upload
 command ([linux-ci.md](linux-ci.md) › Linux releases).
 

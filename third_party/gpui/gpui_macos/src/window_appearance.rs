@@ -1,36 +1,72 @@
-use crate::NSStringExt;
 use gpui::WindowAppearance;
-use objc2::{msg_send, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSAppearance, NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight};
-use objc2_foundation::NSString;
+use objc2::{msg_send, rc::Retained};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
+    NSAppearanceNameVibrantLight,
+};
+use objc2_foundation::{NSArray, NSString};
 
 pub(crate) fn window_appearance_from_native(appearance: Option<&NSAppearance>) -> WindowAppearance {
     let Some(appearance) = appearance else {
         return WindowAppearance::Light;
     };
-    unsafe {
-        let name: Option<Retained<NSString>> = msg_send![appearance, name];
-        let Some(name) = name else {
-            return WindowAppearance::Light;
-        };
-        let name_ptr = Retained::as_ptr(&name).cast::<AnyObject>();
-        if name_ptr == std::ptr::from_ref(NSAppearanceNameVibrantLight).cast() {
-            WindowAppearance::VibrantLight
-        } else if name_ptr == std::ptr::from_ref(NSAppearanceNameVibrantDark).cast() {
-            WindowAppearance::VibrantDark
-        } else if name_ptr == NSAppearanceNameAqua {
-            WindowAppearance::Light
-        } else if name_ptr == NSAppearanceNameDarkAqua {
-            WindowAppearance::Dark
-        } else {
-            println!("unknown appearance: {:?}", name_ptr.cast_mut().to_str());
-            WindowAppearance::Light
-        }
+    let name: Option<Retained<NSString>> = unsafe { msg_send![appearance, name] };
+    let (vibrant_light, vibrant_dark) =
+        unsafe { (NSAppearanceNameVibrantLight, NSAppearanceNameVibrantDark) };
+    match name {
+        Some(name) if name.isEqualToString(vibrant_light) => WindowAppearance::VibrantLight,
+        Some(name) if name.isEqualToString(vibrant_dark) => WindowAppearance::VibrantDark,
+        _ if is_dark(appearance) => WindowAppearance::Dark,
+        _ => WindowAppearance::Light,
     }
 }
 
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    pub static NSAppearanceNameAqua: *mut AnyObject;
-    pub static NSAppearanceNameDarkAqua: *mut AnyObject;
+pub(crate) fn is_dark(appearance: &NSAppearance) -> bool {
+    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let names = NSArray::from_slice(&[aqua, dark_aqua]);
+    appearance
+        .bestMatchFromAppearancesWithNames(&names)
+        .is_some_and(|name| name.isEqualToString(dark_aqua))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from_name(name: &NSString) -> WindowAppearance {
+        let appearance = NSAppearance::appearanceNamed(name).expect("AppKit ships this appearance");
+        window_appearance_from_native(Some(&appearance))
+    }
+
+    #[test]
+    fn maps_every_named_appearance_and_nil() {
+        unsafe {
+            assert_eq!(from_name(NSAppearanceNameAqua), WindowAppearance::Light);
+            assert_eq!(from_name(NSAppearanceNameDarkAqua), WindowAppearance::Dark);
+            assert_eq!(
+                from_name(NSAppearanceNameVibrantLight),
+                WindowAppearance::VibrantLight
+            );
+            assert_eq!(
+                from_name(NSAppearanceNameVibrantDark),
+                WindowAppearance::VibrantDark
+            );
+        }
+        assert_eq!(window_appearance_from_native(None), WindowAppearance::Light);
+    }
+
+    #[test]
+    fn is_dark_agrees_with_the_window_appearance_side() {
+        unsafe {
+            for (name, dark) in [
+                (NSAppearanceNameAqua, false),
+                (NSAppearanceNameDarkAqua, true),
+                (NSAppearanceNameVibrantLight, false),
+                (NSAppearanceNameVibrantDark, true),
+            ] {
+                let appearance = NSAppearance::appearanceNamed(name).unwrap();
+                assert_eq!(is_dark(&appearance), dark);
+            }
+        }
+    }
 }

@@ -425,7 +425,7 @@ settings! {
     selected_tab_glow: "selectedTabGlow" => SelectedTabGlowSetting = SelectedTabGlowSetting::Full, any, true;
     interface_scale: "interfaceScale" => f64 = 1.0, valid_interface_scale, false;
     language: "language" => Language = Language::System, any, false;
-    sidebar_text_size: "sidebarTextSize" => SidebarTextSize = SidebarTextSize::Default, any, false;
+    sidebar_text_size: "sidebarTextSize" => SidebarTextSize = SidebarTextSize::DEFAULT, any, false;
     sidebar_text_contrast: "sidebarTextContrast" => SidebarTextContrast = SidebarTextContrast::Auto, any, true;
     selected_top_app: "selectedTopApp" => SelectedTopApp = SelectedTopApp::Ring, any, true;
     element_outlines: "elementOutlines" => bool = true, any, true;
@@ -1157,6 +1157,58 @@ mod tests {
         for bad in [0.75, 1.55, 1.07, f64::NAN] {
             assert!(!valid_interface_scale(&bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn sidebar_text_size_loads_presets_and_custom_points_and_refuses_the_rest() {
+        for (raw, points, saved) in [
+            (json!("default"), 13, json!("default")),
+            (json!("large"), 15, json!("large")),
+            (json!("larger"), 17, json!("larger")),
+            (json!(11), 11, json!(11)),
+            (json!(14), 14, json!(14)),
+            (json!(14.0), 14, json!(14)),
+            (json!(17), 17, json!("larger")),
+            (json!(20), 20, json!(20)),
+        ] {
+            let loaded = Settings::from_value(Some(&json!({ "sidebarTextSize": raw })));
+            assert_eq!(loaded.sidebar_text_size.pt(), points, "{raw}");
+            assert_eq!(loaded.get("sidebarTextSize"), Some(saved), "{raw}");
+            let again = Settings::from_value(Some(&Value::Object(loaded.to_fields())));
+            assert_eq!(again.sidebar_text_size, loaded.sidebar_text_size, "{raw}");
+            let mut set = Settings::default();
+            assert_eq!(set.set("sidebarTextSize", &raw), Ok(()), "{raw}");
+            assert_eq!(set.sidebar_text_size, loaded.sidebar_text_size, "{raw}");
+        }
+        for bad in [
+            json!(10),
+            json!(21),
+            json!(-13),
+            json!(0),
+            json!(14.5),
+            json!(1e308),
+            json!("larges"),
+            json!("LARGE"),
+            json!("15"),
+            json!(null),
+            json!(false),
+            json!([15]),
+        ] {
+            let loaded = Settings::from_value(Some(&json!({ "sidebarTextSize": bad })));
+            assert_eq!(loaded.sidebar_text_size.pt(), 13, "{bad}");
+            assert!(!loaded.extra.contains_key("sidebarTextSize"), "{bad}");
+            let mut set = Settings {
+                sidebar_text_size: SidebarTextSize::LARGE,
+                ..Settings::default()
+            };
+            assert_eq!(
+                set.set("sidebarTextSize", &bad),
+                Err(SettingError::Invalid("sidebarTextSize".to_owned())),
+                "{bad}"
+            );
+            assert_eq!(set.sidebar_text_size, SidebarTextSize::LARGE, "{bad}");
+        }
+        assert!(!Settings::info("sidebarTextSize").is_some_and(|info| info.synced));
     }
 
     #[test]

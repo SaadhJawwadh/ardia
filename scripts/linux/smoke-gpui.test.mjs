@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-import { backtraceCommand, displayLaunch, captureBacktrace, checkLayout, crashedBeforeSocket, PAINT_MIN_PIXELS, paintVerdict, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, RPM_REPOSITORY_FILES, runSmoke, sampleScreenWithX11, statusReady, tabLoaded, waitForPaint, watchProcessFamily, xDisplayOf, COMPOSITED_START, launchCommand } from "./smoke-gpui.mjs";
+import { backtraceCommand, displayLaunch, captureBacktrace, checkLayout, crashedBeforeSocket, PAINT_MIN_PIXELS, paintVerdict, parseArgs, parseProcStat, quitOnceReady, resolveAppLayout, RPM_REPOSITORY_FILES, runSmoke, sampleScreenWithX11, statusReady, tabLoaded, tryConnectUnix, waitForPaint, watchProcessFamily, xDisplayOf, COMPOSITED_START, launchCommand } from "./smoke-gpui.mjs";
 import { test } from "node:test";
 import { paintedScreen, blankScreen, makeTempDir, killRecorded, fakeApp, alive } from "./smoke-gpui-fixtures.mjs";
 
@@ -310,6 +310,31 @@ setTimeout(() => process.exit(0), 10000);
   chmodSync(join(runtime, "chrome"), 0o755);
   await assert.rejects(runSmoke(crashOptions(join(dir, "app"), out, join(dir, "no-gdb"))), /not an object: null/);
   assert.match(readFileSync(join(out, "smoke-gpui.md"), "utf8"), /FAIL  control socket sent a reply that is not an object/);
+});
+
+test("control errors keep the code the packaged feature checks use to stop retrying", async (t) => {
+  const dir = makeTempDir(t);
+  const path = join(dir, "ArdiaControl.sock");
+  const server = net.createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      for (const line of String(chunk).split("\n").filter(Boolean)) {
+        const { id, method } = JSON.parse(line);
+        if (method !== "silent") socket.write(`${JSON.stringify({ id, error: { code: "unknown_method", message: method } })}\n`);
+      }
+    });
+  });
+  await new Promise((done) => server.listen(path, done));
+  const client = await tryConnectUnix(path);
+  try {
+    await assert.rejects(client.request(1, "features.status", {}), { message: /features.status failed: unknown_method/, code: "unknown_method" });
+    await assert.rejects(client.request(2, "silent", {}, 20), { message: /timed out waiting for reply to silent/, code: "timeout" });
+    client.close();
+    await assert.rejects(client.request(3, "features.status", {}), { code: "closed" });
+  } finally {
+    client.close();
+    await new Promise((done) => server.close(done));
+  }
 });
 
 test("a launcher that dies leaves no child of its process group running", async (t) => {

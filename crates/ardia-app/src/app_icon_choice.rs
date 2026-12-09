@@ -413,7 +413,7 @@ mod platform {
     use super::{DEFAULTS_KEY, PREVIEW_PIXELS, VARIANTS};
     use crate::bundle_icon::{
         BundleIconWriter, BundleIdentity, IconDisk, IconIdentity, IconProbe, Pick, Planned,
-        Registration, WRITTEN_KEY,
+        Registration, Turn, WRITTEN_KEY,
     };
 
     fn defaults() -> Option<Retained<AnyObject>> {
@@ -723,10 +723,11 @@ mod platform {
             crate::bundle_icon::icon_identity(&self.path)
         }
 
-        fn set_icon(&self, id: Option<&str>, planned: &Planned) -> bool {
-            let _serial = WORKSPACE_ICON_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        fn exclusive(&self) -> Turn<'_> {
+            Turn::of(&WORKSPACE_ICON_LOCK)
+        }
+
+        fn set_icon(&self, _turn: &Turn<'_>, id: Option<&str>, planned: &Planned) -> bool {
             autoreleasepool(|_| {
                 if crate::bundle_icon::has_custom_icon(&self.path)
                     && !crate::bundle_icon::has_regular_custom_icon(&self.path)
@@ -1853,8 +1854,8 @@ mod tests {
             .join()
             .unwrap();
         let users_icon = platform::probe(&bundle);
-        let refused =
-            platform::test_disk(bundle.clone(), ours_key.clone()).set_icon(None, &planned);
+        let ours = platform::test_disk(bundle.clone(), ours_key.clone());
+        let refused = ours.set_icon(&ours.exclusive(), None, &planned);
         forget_defaults(&[users_key, ours_key, crate::bundle_icon::pick_key(&bundle)]);
         assert!(matches!(users_icon, IconProbe::Valid(_)));
         assert!(!refused);
@@ -1876,7 +1877,8 @@ mod tests {
         assert_eq!(planned.probe, IconProbe::BareFlag);
         std::fs::write(custom_icon_path(&bundle), []).unwrap();
         let key = format!("ACAppIconWritten.TestInstalling.{}", std::process::id());
-        let cleared = platform::test_disk(bundle.clone(), key).set_icon(None, &planned);
+        let disk = platform::test_disk(bundle.clone(), key);
+        let cleared = disk.set_icon(&disk.exclusive(), None, &planned);
         assert!(!cleared);
         assert!(custom_icon_path(&bundle).exists());
         assert!(crate::bundle_icon::has_custom_icon_flag(&bundle));

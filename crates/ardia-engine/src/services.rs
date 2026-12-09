@@ -522,6 +522,11 @@ impl<E: BrowserEngine + ?Sized> Extensions<'_, E> {
         self.0.call("ac_extensions_list", json!({}))
     }
 
+    pub fn active_grants(&self, ids: &[String]) -> Reply<Value> {
+        self.0
+            .call("ac_extension_grants_get", json!({ "ids": ids }))
+    }
+
     pub fn install(&self, path: &str) -> Reply<Value> {
         self.0
             .call("ac_extensions_install", json!({ "path": path }))
@@ -915,6 +920,8 @@ mod tests {
         );
         for known in [
             "ac_bookmarks_tree",
+            "ac_extension_grants_get",
+            "ac_extensions_list",
             "ac_history_query",
             "ac_passwords_reveal",
             "ac_tab_diagnostics",

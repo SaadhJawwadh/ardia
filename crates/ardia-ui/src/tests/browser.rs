@@ -520,6 +520,18 @@ fn suggestions_complete_inline_respect_scopes_and_navigate(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_typed_path_shows_and_opens_one_segment(cx: &mut TestAppContext) {
+    let b = H::open_gh(
+        cx,
+        &[("https://github.com/rust-lang/rust/issues", "Issues")],
+        "github.com/ru",
+    );
+    assert_eq!(b.panel_text(cx), "github.com/rust-lang/");
+    b.keys(cx, "enter");
+    assert_eq!(b.active_tab().url, "https://github.com/rust-lang/");
+}
+
+#[gpui::test]
 fn custom_site_search_tab_to_search_uses_site_url_while_keeping_google_default(
     cx: &mut TestAppContext,
 ) {

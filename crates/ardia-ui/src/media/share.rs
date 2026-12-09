@@ -29,6 +29,8 @@ pub const LIST_MAX_HEIGHT: f32 = 360.0;
 pub const SHARE_BAR_HEIGHT: f32 = 38.0;
 pub const SHARE_BAR_SLIDE_MS: f32 = 150.0;
 pub const TAB_PREFIX: &str = "tab:";
+pub const NATIVE_WINDOW_PICK: &str = "window:pick";
+pub const NATIVE_SCREEN_PICK: &str = "screen:pick";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceKind {
@@ -390,13 +392,16 @@ fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(Str
         return;
     };
     let request_info = host.display_request(tab);
-    ardia_telemetry::counts::count(match kind {
-        SourceKind::Tab => "shares_picked_tab",
-        SourceKind::Window => "shares_picked_window",
-        SourceKind::Screen => "shares_picked_screen",
-    });
-    if request_info.as_ref().is_some_and(|r| r.controller) {
-        ardia_telemetry::counts::count("shares_with_capture_controller");
+    let deferred_native = id == NATIVE_WINDOW_PICK || id == NATIVE_SCREEN_PICK;
+    if !deferred_native {
+        ardia_telemetry::counts::count(match kind {
+            SourceKind::Tab => "shares_picked_tab",
+            SourceKind::Window => "shares_picked_window",
+            SourceKind::Screen => "shares_picked_screen",
+        });
+        if request_info.as_ref().is_some_and(|r| r.controller) {
+            ardia_telemetry::counts::count("shares_with_capture_controller");
+        }
     }
     let offer = request_info.and_then(|r| r.audio);
     let audio = audio_offered(Some(kind), offer.as_ref())
@@ -483,7 +488,8 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     let (segment, picked, audio_state) = with_picker(tab, &request.id, |s| {
         (s.segment, s.picked.clone(), s.audio.clone())
     });
-    let allowed = segment == Segment::Tabs || c.host.screen_recording_allowed();
+    let native = segment != Segment::Tabs && c.host.native_display_picker(tab);
+    let allowed = segment == Segment::Tabs || native || c.host.screen_recording_allowed();
     if !allowed
         && MISSING_NOTED
             .with(|noted| noted.replace(Some(request.id.clone())))
@@ -492,12 +498,35 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     {
         ardia_telemetry::counts::count("share_picker_screen_recording_missing");
     }
-    let sources = if allowed && segment != Segment::Tabs {
+    let sources = if allowed && segment != Segment::Tabs && !native {
         c.host.display_sources()
     } else {
         Vec::new()
     };
     let cards: Vec<Card> = match segment {
+        Segment::Windows | Segment::Screen if native => {
+            let (id, title, kind) = if segment == Segment::Windows {
+                (
+                    NATIVE_WINDOW_PICK,
+                    crate::i18n::t("Choose a Window…"),
+                    SourceKind::Window,
+                )
+            } else {
+                (
+                    NATIVE_SCREEN_PICK,
+                    crate::i18n::t("Choose a Screen…"),
+                    SourceKind::Screen,
+                )
+            };
+            vec![Card {
+                id: id.into(),
+                title: title.into(),
+                tab: None,
+                badge: None,
+                kind,
+                pid: None,
+            }]
+        }
         Segment::Tabs => shareable_tabs(c, tab)
             .into_iter()
             .map(|t| Card {
@@ -563,7 +592,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
         audio_offered(Some(k), request.audio.as_ref())
             && audio_state.get(&k).copied().unwrap_or(false)
     });
-    let thumbs = if segment != Segment::Tabs && allowed {
+    let thumbs = if segment != Segment::Tabs && allowed && !native {
         let ids: Vec<String> = cards.iter().map(|card| card.id.clone()).collect();
         c.host.display_thumbnails(&ids, THUMB_WIDTH, &request.id)
     } else {
@@ -602,6 +631,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
             .child(
                 div()
                     .id("share-open-settings")
+                    .debug_selector(|| "share-open-settings".into())
                     .a11y_button("Open System Settings")
                     .text_size(px(TypeSize::Small.points()))
                     .font_weight(FontWeight::MEDIUM)
@@ -693,6 +723,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
         )
         .child(
             div()
+                .debug_selector(|| "share-segments".into())
                 .px(px(panel::INSET))
                 .mt(px(space::XS))
                 .mb(px(space::M))

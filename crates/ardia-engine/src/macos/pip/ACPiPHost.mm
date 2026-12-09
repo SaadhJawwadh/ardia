@@ -326,6 +326,7 @@ void TabChangedPictureInPicture(ArdiaCoreTab *tab, NSDictionary *state) {
   const BOOL document = [state[@"kind"] isEqual:@"document"];
   if (!active && !document && source.inPictureInPicture) [source holdAutoPictureInPictureAfterEnd:[state[@"closedBy"] isEqual:@"app"]];
   [source setInPictureInPicture:active];
+  source.showsDocument = active && document;
   NoteGesture(@"pip %@ kind=%@ by=%@ auto=%d appActive=%d seenByUser=%d", active ? @"opened" : @"closed", document ? @"document" : @"video",
               active ? @"-" : state[@"closedBy"] ?: @"unknown", [state[@"auto"] boolValue], NSApp.isActive, source.seenByUser);
   ACPiPStamp *stamp = source.requestStamp ?: ACPiPStamp.begin;
@@ -358,10 +359,10 @@ void EndPictureInPictureRequest(ArdiaCoreTab *tab, ACPiPStamp *stamp, BOOL await
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRequestEntryWait * NSEC_PER_SEC)), dispatch_get_main_queue(), forget);
 }
 
-BOOL TabRequestedActivationFor(ArdiaCoreTab *tab, BOOL *fromOtherApp) {
+BOOL TabRequestedActivationFor(ArdiaCoreTab *tab, BOOL chromePictureInPicture, BOOL *fromOtherApp) {
   *fromOtherApp = NO;
   ACPiPSource *source = [ACPiPSource existingForTab:tab];
-  return source ? TabRequestedActivation(source, fromOtherApp) : NO;
+  return source ? TabRequestedActivation(source, chromePictureInPicture, fromOtherApp) : NO;
 }
 
 }

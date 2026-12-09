@@ -543,16 +543,20 @@ impl Snapshot {
     }
 
     pub fn table_exists(&self, table: &str) -> bool {
+        self.try_table_exists(table).unwrap_or(false)
+    }
+
+    pub fn try_table_exists(&self, table: &str) -> Result<bool, String> {
         let mut found = false;
         let sql = format!(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='{}'",
             table.replace('\'', "''")
         );
-        let _ = self.query(&sql, |_| {
+        self.query(&sql, |_| {
             found = true;
             false
-        });
-        found
+        })?;
+        Ok(found)
     }
 
     pub fn query(&self, sql: &str, each: impl FnMut(&Row<'_>) -> bool) -> Result<(), String> {

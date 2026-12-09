@@ -1233,11 +1233,17 @@ mod tests {
         // the state under test.
         let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
         renderer.set_display_link_attached(true);
-        renderer.draw(&gpui::Scene::default());
+        assert!(
+            renderer.draw(&gpui::Scene::default()).is_none(),
+            "an attached renderer waits for the link's drawable"
+        );
 
         link.invalidate();
         renderer.set_display_link_attached(false);
-        renderer.draw(&gpui::Scene::default());
+        let frame = renderer
+            .draw(&gpui::Scene::default())
+            .expect("the detached renderer draws");
+        crate::renderer::wait_until_rendered(&frame).expect("the detached frame renders");
     }
 
     #[test]

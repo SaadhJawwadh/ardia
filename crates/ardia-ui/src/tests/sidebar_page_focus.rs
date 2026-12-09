@@ -1,12 +1,32 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ardia_state::TabId;
-use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use ardia_state::{Action, ProfileId, TabId};
+use gpui::{
+    AppContext as _, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext,
+    point, px,
+};
 
 use super::support::{Browser, CLICK_REACH};
 use crate::window::browser_window::{PAGE_FOCUS_RESTORE_WINDOW, PAGE_FOCUS_RETRY};
 
 const FRAME: Duration = Duration::from_micros(16_667);
+static NEXT_PAGE_VIEW: AtomicUsize = AtomicUsize::new(0x2000);
+
+fn attach_page(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
+    let raw = NEXT_PAGE_VIEW.fetch_add(0x10, Ordering::Relaxed);
+    browser.host.set_native_views(
+        tab.clone(),
+        Some(ardia_engine::NativeViewHandle(raw as *mut std::ffi::c_void)),
+        None,
+    );
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+}
+
+fn dot_selector(profile: &ProfileId) -> &'static str {
+    Box::leak(format!("profile-dot:{}", profile.as_str()).into_boxed_str())
+}
 
 fn frames(browser: &Browser, cx: &mut TestAppContext, count: usize) {
     for _ in 0..count {
@@ -208,4 +228,292 @@ fn a_press_away_from_a_rename_commits_it(cx: &mut TestAppContext) {
         "a press outside the rename field commits it, as the old OutsidePressArea did"
     );
     assert!(browser.bounds(cx, "rename-input").is_none());
+}
+
+#[gpui::test]
+fn clicking_a_profile_dot_keeps_keyboard_focus_on_the_shown_page(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let home = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    let home_tab = browser.new_tab(cx, "https://home.example/");
+    attach_page(&browser, cx, &home_tab);
+    browser.act(
+        cx,
+        Action::CreateProfile {
+            name: "Work".into(),
+            color: Some(ardia_theme::ProfileColor::Green),
+            icon: None,
+        },
+    );
+    let work = browser
+        .state()
+        .profile_order
+        .iter()
+        .find(|p| **p != home)
+        .cloned()
+        .expect("work profile");
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: work.clone(),
+        },
+    );
+    let work_tab = browser.new_tab(cx, "https://work.example/");
+    attach_page(&browser, cx, &work_tab);
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: home.clone(),
+        },
+    );
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    let retry = (PAGE_FOCUS_RETRY.as_micros() / FRAME.as_micros()) as usize + 4;
+    frames(&browser, cx, retry);
+    assert!(
+        page_holds_focus(&browser, cx, &home_tab),
+        "the first profile's page has keyboard focus before switching"
+    );
+
+    press(&browser, cx, dot_selector(&work), 6.0, MouseButton::Left);
+    frames(&browser, cx, retry);
+    assert_eq!(browser.active(), work_tab);
+    assert!(
+        page_holds_focus(&browser, cx, &work_tab),
+        "switching profiles via the sidebar footer leaves keyboard focus on the new profile's page"
+    );
+
+    drop_keys(&browser, cx);
+    press(&browser, cx, dot_selector(&home), 6.0, MouseButton::Left);
+    frames(&browser, cx, retry);
+    assert_eq!(browser.active(), home_tab);
+    assert!(
+        page_holds_focus(&browser, cx, &home_tab),
+        "switching profiles via the footer moves keyboard focus to the new page when nothing holds it"
+    );
+
+    open_tab_rename(&browser, cx, &home_tab);
+    browser.typed(cx, "Home Renamed");
+    frames(&browser, cx, 2);
+    press(&browser, cx, dot_selector(&work), 6.0, MouseButton::Left);
+    frames(&browser, cx, retry);
+    assert_eq!(browser.active(), work_tab);
+    assert_eq!(
+        browser
+            .state()
+            .tab(home_tab.as_str())
+            .and_then(|t| t.custom_title.as_deref()),
+        Some("Home Renamed"),
+        "switching profiles commits an in-progress tab rename"
+    );
+    assert!(
+        page_holds_focus(&browser, cx, &work_tab),
+        "switching profiles from an open tab rename hands keyboard focus to the new profile's page"
+    );
+}
+
+fn open_tab_rename(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    cx.executor().advance_clock(CLICK_REACH);
+    let row = browser
+        .bounds(cx, row_selector(tab))
+        .expect("the tab's row is on screen");
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    for click_count in 1..=2 {
+        visual.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position: row.center(),
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        visual.simulate_event(gpui::MouseUpEvent {
+            button: MouseButton::Left,
+            position: row.center(),
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+        visual.run_until_parked();
+    }
+    assert!(
+        browser.bounds(cx, "rename-input").is_some(),
+        "double-clicking a tab row opens its rename field"
+    );
+}
+
+fn run_command(browser: &Browser, cx: &mut TestAppContext, command: String) {
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(
+                crate::msg::Msg::Command(gpui::SharedString::from(command)),
+                window,
+                cx,
+            )
+        })
+        .expect("the window is open");
+    cx.run_until_parked();
+}
+
+fn drop_keys(browser: &Browser, cx: &mut TestAppContext) {
+    browser
+        .handle
+        .update(cx, |_, window, cx| window.blur(cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn profile_commands_and_outside_switches_give_keys_to_the_shown_profiles_page(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let home = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    let home_tab = browser.new_tab(cx, "https://home.example/");
+    attach_page(&browser, cx, &home_tab);
+    let create = |browser: &Browser, cx: &mut TestAppContext, name: &str| {
+        let known = browser.state().profile_order.clone();
+        browser.act(
+            cx,
+            Action::CreateProfile {
+                name: name.into(),
+                color: None,
+                icon: None,
+            },
+        );
+        browser
+            .state()
+            .profile_order
+            .iter()
+            .find(|p| !known.contains(p))
+            .cloned()
+            .expect("a new profile")
+    };
+    let work = create(&browser, cx, "Work");
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: work.clone(),
+        },
+    );
+    let work_tab = browser.new_tab(cx, "https://work.example/");
+    attach_page(&browser, cx, &work_tab);
+    let empty = create(&browser, cx, "Empty");
+    let retry = (PAGE_FOCUS_RETRY.as_micros() / FRAME.as_micros()) as usize + 4;
+
+    drop_keys(&browser, cx);
+    run_command(&browser, cx, format!("switchProfile:{}", home.as_str()));
+    frames(&browser, cx, retry);
+    assert_eq!(browser.active(), home_tab);
+    assert!(
+        page_holds_focus(&browser, cx, &home_tab),
+        "a profile shortcut or command hands keyboard focus to the new profile's page"
+    );
+
+    drop_keys(&browser, cx);
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: work.clone(),
+        },
+    );
+    frames(&browser, cx, retry);
+    assert_eq!(browser.active(), work_tab);
+    assert!(
+        page_holds_focus(&browser, cx, &work_tab),
+        "a profile switch from the app menu or a script hands keyboard focus to the new profile's page"
+    );
+
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: empty,
+        },
+    );
+    frames(&browser, cx, retry);
+    assert!(
+        !page_holds_focus(&browser, cx, &work_tab) && !page_holds_focus(&browser, cx, &home_tab),
+        "switching to a profile without pages takes keys away from the hidden profile's page"
+    );
+    let new_tab_has_keys = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.panel.input.focus_handle(cx).is_focused(window) || view.focus.is_focused(window)
+        })
+        .expect("the window is open");
+    assert!(
+        new_tab_has_keys,
+        "the new profile's blank tab or its window takes the keys"
+    );
+
+    run_command(&browser, cx, format!("switchProfile:{}", work.as_str()));
+    frames(&browser, cx, retry);
+    assert_eq!(browser.active(), work_tab);
+    assert!(
+        page_holds_focus(&browser, cx, &work_tab),
+        "switching back from a profile without pages hands keyboard focus to the shown page"
+    );
+
+    open_tab_rename(&browser, cx, &work_tab);
+    browser.typed(cx, "Work Renamed");
+    let renaming = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.rename_input.focus_handle(cx).is_focused(window)
+        })
+        .expect("the window is open");
+    assert!(
+        renaming,
+        "the rename field holds the keys before the shortcut"
+    );
+    run_command(&browser, cx, format!("switchProfile:{}", work.as_str()));
+    frames(&browser, cx, retry);
+    let still_renaming = browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.ui().rename.is_some() && view.rename_input.focus_handle(cx).is_focused(window)
+        })
+        .expect("the window is open");
+    assert!(
+        still_renaming,
+        "the shortcut for the profile already shown leaves the rename open with the keys"
+    );
+    assert_eq!(
+        browser
+            .state()
+            .tab(work_tab.as_str())
+            .and_then(|t| t.custom_title.as_deref()),
+        None,
+        "the shortcut for the profile already shown commits nothing"
+    );
+    run_command(&browser, cx, format!("switchProfile:{}", home.as_str()));
+    frames(&browser, cx, retry);
+    assert_eq!(browser.active(), home_tab);
+    assert_eq!(
+        browser
+            .state()
+            .tab(work_tab.as_str())
+            .and_then(|t| t.custom_title.as_deref()),
+        Some("Work Renamed"),
+        "a profile shortcut commits the rename it interrupts"
+    );
+    assert!(
+        page_holds_focus(&browser, cx, &home_tab),
+        "a profile shortcut from an open rename hands keyboard focus to the new profile's page"
+    );
 }

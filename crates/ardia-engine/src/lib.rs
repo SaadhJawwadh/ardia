@@ -89,6 +89,11 @@ pub trait BrowserEngine {
         Reply::err(EngineError::Unsupported("trace the engine"))
     }
 
+    fn pick_native_display_source(&self, window: bool) -> Reply<Option<String>> {
+        let _ = window;
+        Reply::err(EngineError::Unsupported("pick in macOS's share picker"))
+    }
+
     fn default_profile(&self) -> EngineResult<EngineProfileId>;
     fn load_profile(&self, directory_name: &str) -> Reply<EngineProfileId>;
     fn off_the_record_profile(&self, profile: EngineProfileId) -> Reply<EngineProfileId>;

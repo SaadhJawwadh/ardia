@@ -23,20 +23,28 @@ VERSION = re.compile(r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-[a-z]{1,16}\.[0-9]{1
 SHA = re.compile(r"^[0-9a-f]{64}$")
 FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 RELEASE = re.compile(r"^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/releases/download/[A-Za-z0-9._-]+$")
-ARTIFACTS = {"macos-arm64": "the plugin folder Ardia fetches on Install on macOS", "linux-x64": "the command's tarball Linux installs", "installer": "install.sh"}
+ARTIFACTS = {
+    "macos-arm64": "the plugin folder Ardia fetches on Install on macOS",
+    "linux-x64": "the plugin folder Ardia fetches on Install on Linux",
+    "linux-x64-standalone": "the standalone command's tarball the Linux package bundles",
+    "installer": "install.sh",
+}
+PLUGIN_FOLDERS = {"macos-arm64", "linux-x64"}
+STANDALONE = "linux-x64-standalone"
 LIMIT = 512 * 1024 * 1024
 KNOWN_LEGACY_ROOTS = {"Library/Application Support/Ardia/CLI"}
 COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ANCHOR = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,39}$")
 REGISTRY_VERSION = 1
 DESCRIPTION = """Reads and verifies the official plugins pinned in apps/browser/official-plugins.json. Ardia doesn't bundle them:
-Install fetches the pinned macos-arm64 artifact and checks it against the pin the app is signed with. Every byte a
-script takes from a release goes through fetch(), which refuses an artifact whose SHA-256 isn't the pinned one.
+Install fetches the pinned macos-arm64 or linux-x64 plugin folder and checks it against the pin the app is signed with.
+Every byte a script takes from a release goes through fetch(), which refuses an artifact whose SHA-256 isn't the pinned
+one, a plugin folder that isn't <name>/ with its plugin.json, and a standalone command that isn't ardia-cli-<version>/.
 
   check                         the pin file is well formed, and apps/cli/install.sh is the pinned installer
   published <name> <artifact>   exits 0 when that artifact has a pinned SHA-256, 1 while it isn't published yet
   describe                      one provenance line per pinned plugin: name, version and the macOS folder's SHA-256
-  fetch <name> <artifact> <out> one pinned artifact (macos-arm64, linux-x64 or installer), verified
+  fetch <name> <artifact> <out> one pinned artifact (macos-arm64, linux-x64, linux-x64-standalone or installer), verified
   fixtures <out dir>            every published macos-arm64 artifact, verified, under its own file name: the local
                                 copy the release smoke hands a hidden instance (ARDIA_INSTANCE officialPluginsFrom)
   signed-pin                    prints the pin as export-sign.sh puts it in Info.plist (ArdiaOfficialPlugins): the
@@ -49,7 +57,7 @@ script takes from a release goes through fetch(), which refuses an artifact whos
                                 JSON export-sign.sh puts in Info.plist as ArdiaProgramRegistry
   verify-registry <json>        checks a recorded registry against the pin
   pin <name> <version>          writes the SHA-256s of <version>'s artifacts into the pin file
-  linux-cli <app version> <out> the pinned linux-x64 ardia command, verified and renamed ardia-cli-<app version>, the
+  linux-cli <app version> <out> the pinned linux-x64-standalone ardia command, verified and renamed ardia-cli-<app version>, the
                                 name and top folder the Linux engine's installer expects (ac_linux_cli.cc)
 
 --from <dir> reads artifacts from a folder instead of the plugin's GitHub release (a dry run, or a local build)."""
@@ -192,8 +200,49 @@ def fetch(plugin, key, out, origin=None):
     if got != artifact["sha256"]:
         partial.unlink()
         fail(f"{artifact['file']} has SHA-256 {got}, not the pinned {artifact['sha256']}")
+    problem = layout_problem(plugin, key, partial)
+    if problem:
+        partial.unlink()
+        fail(f"{artifact['file']}, pinned as {plugin['name']}'s {key} ({ARTIFACTS[key]}), {problem}")
     os.replace(partial, out)
     return out
+
+
+def layout_problem(plugin, key, path):
+    if key in PLUGIN_FOLDERS:
+        top = plugin["name"]
+    elif key == STANDALONE:
+        top = f"ardia-cli-{plugin['version']}"
+    else:
+        return None
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            names = []
+            manifest = None
+            for member in archive:
+                names.append(member.name)
+                if key in PLUGIN_FOLDERS and member.name == f"{top}/plugin.json" and member.isfile():
+                    manifest = archive.extractfile(member).read(1 << 20)
+    except (OSError, tarfile.TarError) as error:
+        return f"isn't a gzipped tar ({error})"
+    outside = next((n for n in names if n.startswith("/") or ".." in n.split("/") or (n.rstrip("/") != top and not n.startswith(top + "/"))), None)
+    if outside is not None:
+        return f"has {outside!r} outside {top}/"
+    if key not in PLUGIN_FOLDERS:
+        return None
+    if manifest is None:
+        return f"has no {top}/plugin.json"
+    try:
+        declared = json.loads(manifest)
+    except ValueError:
+        return f"has a {top}/plugin.json that isn't JSON"
+    if not isinstance(declared, dict):
+        return f"has a {top}/plugin.json that isn't an object"
+    if plugin.get("manifest") == 3 and (declared.get("manifest") != 3 or "id" not in declared):
+        return f"has a {top}/plugin.json that isn't manifest 3 with an id, as the pin says"
+    if declared.get("id", declared.get("name")) != plugin["name"] or declared.get("version") != plugin["version"]:
+        return f"has a {top}/plugin.json that isn't {plugin['name']} {plugin['version']}"
+    return None
 
 
 def fixtures(pin, out, origin=None):
@@ -320,7 +369,7 @@ def linux_cli(pin, app_version, out, origin=None):
     plugin = plugin_of(pin, "cli")
     out = Path(out)
     with tempfile.TemporaryDirectory() as scratch:
-        fetched = fetch(plugin, "linux-x64", Path(scratch) / "pinned.tar.gz", origin)
+        fetched = fetch(plugin, STANDALONE, Path(scratch) / "pinned.tar.gz", origin)
         old, new = f"ardia-cli-{plugin['version']}", f"ardia-cli-{app_version}"
         renamed = lambda name: new + name[len(old):] if name == old or name.startswith(old + "/") else fail(f"{name!r} isn't inside {old}/")
         with tarfile.open(fetched, "r:gz") as source, tarfile.open(out, "w:gz") as target:

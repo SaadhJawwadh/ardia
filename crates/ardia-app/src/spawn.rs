@@ -14,7 +14,11 @@ const BUSY_WAITS: [Duration; 8] = [
 ];
 
 pub fn spawn(command: &mut Command) -> Result<Child> {
-    retry_busy(|| command.spawn(), std::thread::sleep)
+    spawn_pausing(command, std::thread::sleep)
+}
+
+pub fn spawn_pausing(command: &mut Command, pause: impl FnMut(Duration)) -> Result<Child> {
+    retry_busy(|| command.spawn(), pause)
 }
 
 fn retry_busy<T>(

@@ -1,6 +1,7 @@
 import type { ConnectResult, PhraseCheck, SendState, SyncedDevice, SyncedProfile, SyncedView, SyncPhase, SyncStatus } from "../../platform/sync.ts";
 import { copy } from "../../lib/platformCopy.ts";
 import { syncWords } from "../../lib/sharedWords.ts";
+import type { BrowserTab } from "../tabs/tabModels.ts";
 
 export const MAC_HINT = "On your Mac: Settings › General › Sync › Connect Another Device.";
 export const YOUR_MAC = "Your Mac";
@@ -164,7 +165,7 @@ export function launchSpace(view: SyncedView, status: Pick<SyncStatus, "isEnable
   return (picked !== null ? view.profiles.find((p) => p.syncId === picked) : undefined) ?? shownProfile(view, status);
 }
 
-export const pickAfterView = (picked: string | null, view: SyncedView) => (picked !== null && view.selectedProfileId === picked ? null : picked);
+export const pickAfterView = (picked: string | null, view: SyncedView) => (picked !== null && (view.shownProfileId ?? view.selectedProfileId) === picked ? null : picked);
 
 export const syncViewLoaded = (view: SyncedView, received: boolean) => received && view.cacheRead !== false;
 
@@ -321,6 +322,12 @@ export function pinAnnouncement(outcome: PinOutcome, inPageMenu: boolean, copy: 
   if (outcome === "failed") return { where: "toast", text: COULD_NOT_PIN_TOAST, icon: "warning" };
   return { where: "toast", text: outcome === "pinned" ? PINNED_TOAST : copy.alreadyPinnedToast, icon: "star" };
 }
+
+export const pinRequest = (tab: Pick<BrowserTab, "url" | "title" | "profileSyncId">, spaceInFront: string | null) => ({
+  url: tab.url,
+  title: tab.title,
+  profileSyncId: tab.profileSyncId ?? spaceInFront,
+});
 
 export function syncNowFeedback(phase: SyncPhase, hasOversized = false): "success" | "error" | null {
   if (phase === "updated") return hasOversized ? "error" : "success";

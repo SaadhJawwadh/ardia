@@ -773,10 +773,14 @@ impl MacWindowState {
         }
     }
 
-    fn glass_appearance(&self) -> Option<gpui::BackdropAppearance> {
-        self.backdrop_spec
+    fn glass_appearance(&self) -> gpui::BackdropAppearance {
+        let chosen = self
+            .backdrop_spec
             .filter(|_| self.background_appearance == WindowBackgroundAppearance::LiquidGlass)
-            .map(|spec| spec.appearance)
+            .map(|spec| spec.appearance);
+        liquid_glass::pinned_side(chosen, || {
+            liquid_glass::window_side(unsafe { &*self.native_window })
+        })
     }
 
     fn back_layers(&self) -> Vec<*const NSView> {
@@ -1099,6 +1103,22 @@ impl MacWindowState {
 
     fn unpark_drawables(&mut self) -> bool {
         drawable_parking::unpark_layer(&mut self.drawable_parking, &mut self.renderer)
+    }
+
+    fn update_can_draw(
+        &mut self,
+        drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
+    ) -> bool {
+        let texture = objc2_quartz_core::CAMetalDrawable::texture(drawable);
+        let drawable_size = size(
+            DevicePixels(objc2_metal::MTLTexture::width(&*texture) as i32),
+            DevicePixels(objc2_metal::MTLTexture::height(&*texture) as i32),
+        );
+        drawable_parking::update_can_draw(
+            &mut self.drawable_parking,
+            &mut self.renderer,
+            drawable_size,
+        )
     }
 
     fn note_frame_activity(&mut self) {
@@ -5083,8 +5103,7 @@ fn metal_frame(
         return;
     };
     let metal_frames = metal_frames.clone();
-    if lock.drawable_parking.is_idle_parked() {
-        lock.unpark_drawables();
+    if !lock.update_can_draw(&update.drawable()) {
         drop(lock);
         metal_frames.wake();
         return;

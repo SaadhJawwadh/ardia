@@ -641,6 +641,9 @@ impl AppCoordinator {
                     && self.internal_page_of(&t.id).is_none()
                     && (t.url.starts_with("http://") || t.url.starts_with("https://"))
             }),
+            "openInApp" => tab.is_some_and(|t| {
+                !t.profile_id.is_incognito() && self.installed_app_for(&t.id).is_some()
+            }),
             "capture" | "captureVisiblePage" | "captureFullPage" => tab.is_some_and(|t| {
                 crate::capture::captures_page(&t.url) && self.engine_tab(&t.id).is_some()
             }),
@@ -1051,6 +1054,18 @@ mod tests {
         assert!(
             app.run_page_command(&incognito_tab, ardia_ui::PageCommand::InstallPageAsApp)
                 .is_err()
+        );
+        assert!(!app.command_enabled_in(
+            &app.store().snapshot(),
+            Some(&incognito),
+            &marks,
+            "openInApp",
+            None,
+        ));
+        assert!(
+            app.run_page_command(&incognito_tab, ardia_ui::PageCommand::OpenInApp)
+                .is_err(),
+            "an incognito page never reaches the engine's reparent command"
         );
     }
 }

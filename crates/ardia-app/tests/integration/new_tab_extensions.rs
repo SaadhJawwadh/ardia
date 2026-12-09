@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ardia_app::{AppCoordinator, CoordinatorConfig};
+use ardia_app::{AppCoordinator, CoordinatorConfig, ShellEffect};
 use ardia_engine::{BrowserEngine, EngineEvent, EngineTabId, MockBrowserEngine, ServiceEvent};
 use ardia_state::actions::{Action, PageUpdate};
 use ardia_state::ids::IdGen;
@@ -619,9 +619,9 @@ fn the_launch_window_and_a_fresh_dock_window_follow_the_extension_page() {
         .dispatch_action(Action::ClearRecentlyClosed { window: None })
         .expect("forget");
     h.settle();
-    h.engine.emit(EngineEvent::DockReopen {
-        has_visible_windows: false,
-    });
+    h.engine.emit(EngineEvent::DockReopen);
+    h.pump_until(|h| h.app.take_effects().contains(&ShellEffect::DockReopened));
+    h.app.dock_clicked(false, || false);
     h.pump_until(|h| !h.app.store().snapshot().window_order.is_empty());
     let reopened = h
         .app

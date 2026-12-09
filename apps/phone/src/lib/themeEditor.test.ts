@@ -19,6 +19,13 @@ test("a touch picks the colour under it, within the knob's reach, else none", ()
   assert.equal(stopAt(blue, 228, 228, 232, 25), -1);
 });
 
+test("overlapping handles pick the closest colour stop", () => {
+  const theme = { ...blue, stops: blue.stops.slice(0, 2).map((stop, index) => ({ ...stop, x: 0.5 + index * 0.125, y: 0.5 })) };
+  assert.equal(stopAt(theme, 115, 92, 184, 25), 1);
+  assert.equal(stopAt(theme, 92, 92, 184, 25), 0);
+  assert.equal(stopAt(theme, 103.5, 92, 184, 25), 0);
+});
+
 test("the direction dial reads clockwise from up and snaps to each 45° notch within 4°", () => {
   assert.equal(dialAngle(0, -10, 4, 45), 0);
   assert.equal(dialAngle(10, 0, 4, 45), 90);

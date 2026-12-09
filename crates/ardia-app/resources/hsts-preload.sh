@@ -18,7 +18,7 @@ if ! installed; then
   if [ ! -f "$json" ] || ! echo "$HSTS_SHA256  $json" | shasum -a 256 -c - >/dev/null 2>&1; then
     url="https://chromium.googlesource.com/chromium/src/+/refs/tags/$CHROMIUM_TAG/net/http/transport_security_state_static.json?format=TEXT"
     echo "Downloading $url" >&2
-    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$json.b64" "$url"
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 -o "$json.b64" "$url"
     base64 -d -i "$json.b64" -o "$json.part"
     rm -f "$json.b64"
     if ! echo "$HSTS_SHA256  $json.part" | shasum -a 256 -c - >&2; then

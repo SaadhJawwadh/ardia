@@ -364,6 +364,16 @@
       ]
     },
     {
+      "id": "gpui-media:artwork",
+      "source": "page",
+      "guard": "crates/ardia-app/src/media_artwork.rs: a page's Media Session artwork or video poster address is only fetched when it is plain http(s) under 2048 bytes (favicons::is_remote), through the engine's credential-less image fetch capped at 2 MiB; decode_artwork refuses empty, oversized and SVG bytes and decodes only through web_image::thumbnail (4096 px source limit, 256 px out) on a worker thread; at most 4 fetches run, at most 32 images are kept in all (keyed by profile and address, oldest dropped first), and a failed address waits 2 minutes before another try",
+      "detected": false,
+      "checks": [
+        "crates/ardia-app/src/media_artwork.rs#fn hostile_artwork_bytes_are_refused",
+        "crates/ardia-app/src/media_artwork.rs#fn the_cache_and_its_fetches_stay_bounded"
+      ]
+    },
+    {
       "id": "gpui-page-script-listener:fullscreenerror",
       "source": "page",
       "guard": "crates/ardia-engine/src/page_script.js: trusted events only; sends one boolean, read through Document.prototype.hasFocus saved before page code runs",
@@ -877,6 +887,17 @@
       "detected": false
     },
     {
+      "id": "setting-value:sidebarTextSize",
+      "source": "socket",
+      "guard": "sidebarTextSize reaches the sidebar's layout only as SidebarTextSize, a whole point size from 11 to 20: its Deserialize takes default, large or larger by exact name, or a number through of_points, which refuses NaN, infinities, fractions and anything outside 11 to 20, so settings.set, the config file and Settings alike either store a valid size or reject the value and keep the one before (Settings::assign through parse_value). The Settings slider, menu and keys pass through nearest and at_fraction, which clamp to the same range and turn a non-finite input into 13 pt",
+      "checks": [
+        "crates/ardia-theme/src/layout.rs#of_points",
+        "crates/ardia-theme/src/layout.rs#sidebar_text_size_keeps_preset_names_and_takes_whole_points_from_11_to_20",
+        "crates/ardia-state/src/settings.rs#sidebar_text_size_loads_presets_and_custom_points_and_refuses_the_rest"
+      ],
+      "detected": false
+    },
+    {
       "id": "socket-family:devtools-sessions",
       "source": "socket",
       "guard": "devtools.attach, send, batch and detach open a full DevTools client of one tab over the control socket for the owner's connection only (plugin sessions are refused by accessProblem; D3: any same-user process the socket let in is the owner, the same trust as control.devtoolsEndpoint's token). Params are checked against the method's schema, the tab through tabOf (private tabs never), the method name against METHOD_NAME, a child sessionId against CHILD_SESSION, params must be an object and a batch holds at most MAX_BATCH commands with only method, params and sessionId, runs at most MAX_PARALLEL_BATCH (8) of them at once, and the results it keeps add up to at most BATCH_REPLY_BYTES (1 MiB less room for the reply envelope and one over_budget entry per command), so the serialized reply always fits on one 1 MiB socket line; that bounds the reply and the results a batch keeps, not peak memory, since a result that arrives is held whole until it is measured and the engine already refuses a single DevTools reply over 900 KiB. A result that doesn't fit, or one the engine refused as too large for a line (devtools_send's {refused: reply_too_large}), is replaced by an over_budget error and no further command is sent; commands already running in parallel still finish, and every command that was sent keeps its outcome at its own index (BatchBudget in devToolsBatch.ts and devtools.rs). devtools.send answers the engine's refusal with the error code reply_too_large instead of a result. Every engine session is an untrusted DevTools client (IsTrusted false, so Chromium gives it auto-attach only: no Target.getTargets, attachToTarget or createTarget), never attaches to a WebUI or chrome:// page (MayAttachToURL) or to any frame of an off-the-record profile (MayAttachToRenderFrameHost), so it can only reach its own tab and that tab's iframes and workers; at most 4000 events wait in the engine (the rest counted as dropped) and an event over the cap is cut from its prefix before it is parsed. A session belongs to its connection (ownedSession) and the engine checks the owner again (SessionFor); the engine refuses private tabs (CliTabRefusal), needs the RemoteDebuggingAllowed policy at open and at every command (revoking it ends every session at once) and IsInspectionAllowed for the tab, caps sessions (kMaxSessions, kMaxSessionsPerOwner), takes only ValidMethodName names, an inspect session only kInspectionMethods, and passes an event over 900 KiB as cut. Sessions end when their tab closes, the connection closes (closeEngineCliFor, CancelCliOps) or control goes off (CloseAllCliDevToolsSessions)",
@@ -1243,6 +1264,34 @@
         "crates/ardia-app/src/launch_open.rs#fn launch_window_target",
         "crates/ardia-app/src/launch_open.rs#a_launch_window_refuses_scripts_and_bad_params_without_opening_anything",
         "crates/ardia-app/src/launch_open.rs#a_launch_window_opens_the_links_it_admits_and_counts_them"
+      ],
+      "detected": false
+    },
+    {
+      "id": "linux-control-socket:peerIdentity",
+      "source": "other-app",
+      "guard": "Linux GPUI app: a control-socket peer that isn't admitted launch-only is identified for the doorbell by the file it runs. After SO_PEERCRED and its start time (the peer token), control_peer::resolve opens /proc/<pid>/exe itself (the inode the process runs, not a path that can be swapped), requires a regular file with at least one link and at most 512 MiB, hashes that open file with SHA-256 in 64 KiB reads, and keeps the hash only when the file's device, inode, size, mtime and ctime didn't change while it was read, every byte up to its size was read, /proc/<pid>/exe still names the same absolute path afterwards and that path is still the same device and inode (so a process that exec'd, a file replaced or renamed over, or a path swapped meanwhile gets none), and the peer token is still alive after all of it (so a reused pid is an unknown program). That hash is the peer's cdhash, so the approval key is code:<sha256>:<path> and the doorbell offers Allow for 30 Minutes and Always Allow, saved in ArdiaControlApprovals.json as on macOS; a changed file hashes differently and is asked about again. A deleted, replaced or memfd executable, one this user can't open (unreadable or a non-dumpable process), a special or oversized file, the app's own install (launched_from_own_install, admitted launch-only by path and never read) and a program that runs code it is given (runs_code_it_is_given: a shell, env, busybox, an interpreter such as python, node, bun, perl, ruby, php or java whatever its version or ABI suffix, so python3.13t, python3.12m and python3.12-dbg too, a debugger with a script engine such as gdb, gdb-multiarch or lldb (lldb-18 too), the dynamic loader ld-* or ld.so, qemu-*), whose hash says nothing about what it runs, are checked by name before anything is opened and have no cdhash, so they can only be allowed once. After hashing, a renamed copy or hard link of a runner installed under a runner's name on PATH or in /usr/local/sbin, /usr/local/bin, /usr/sbin, /usr/bin, /sbin or /bin is refused the same way (copies_a_runner: only same-size files are compared, by device and inode, then by SHA-256); a runner Ardia can't find there is keyed like any other program. That scan reads folders named by PATH, which may sit on a stalled network mount, so it runs on its own thread (within) and admission waits for it at most 2 s; with 16 scans already running (a stuck one keeps its slot) none is started, so stalled folders can't pile up threads, and a peer whose scan didn't finish in time is left unkeyed (Allow Once) and counted like an unreadable one. Only a peer whose file couldn't be read, named or hashed is counted as unhashed, deleted executables included, not one left unkeyed on purpose. Not stopped, as spec/automation.md says: Linux keeps no exec generation for a socket peer, so a process of the user's that connects and then execs an allowed program (or hands it the socket) is keyed as that program, and LD_PRELOAD or ptrace run code inside an allowed one; none of that reaches further than writing ArdiaControlApprovals.json, which the user's processes already can. Each such live peer adds one consent-gated count (control_linux_peer_unhashed) with no path, name or pid.",
+      "checks": [
+        "crates/ardia-app/src/control_peer.rs#pub(super) fn executable_digest(",
+        "crates/ardia-app/src/control_peer.rs#fn fingerprint(",
+        "crates/ardia-app/src/control_peer.rs#pub fn runs_code_it_is_given(",
+        "crates/ardia-app/src/control_peer.rs#a_program_that_runs_code_it_is_given_is_never_remembered",
+        "crates/ardia-app/src/control_peer.rs#pub(super) fn copies_a_runner(",
+        "crates/ardia-app/src/control_peer.rs#a_debugger_run_directly_or_as_a_renamed_copy_is_never_remembered",
+        "crates/ardia-app/src/control_peer.rs#pub(super) fn within<",
+        "crates/ardia-app/src/control_peer.rs#a_runner_scan_that_hangs_runs_out_of_time_and_leaves_the_peer_unkeyed",
+        "crates/ardia-app/src/control_peer.rs#a_runner_scan_answers_whether_a_program_is_keyed",
+        "crates/ardia-app/src/control_peer.rs#scripts_run_by_a_renamed_copy_of_an_installed_shell_never_share_an_approval",
+        "crates/ardia-app/src/control_peer.rs#a_live_peer_whose_file_is_gone_is_counted_but_a_runner_left_unkeyed_on_purpose_is_not",
+        "crates/ardia-app/src/control_peer.rs#a_linux_program_is_keyed_by_the_hash_of_the_file_it_runs",
+        "crates/ardia-app/src/control_peer.rs#a_changed_linux_program_is_not_let_in_by_the_old_programs_approval",
+        "crates/ardia-app/src/control_peer.rs#a_linux_program_whose_file_is_gone_or_replaced_can_only_be_allowed_once",
+        "crates/ardia-app/src/control_peer.rs#an_unreadable_linux_program_can_only_be_allowed_once",
+        "crates/ardia-app/src/control_peer.rs#a_reused_linux_pid_is_never_keyed_as_the_new_process",
+        "crates/ardia-app/src/control_peer.rs#hashing_refuses_special_unlinked_and_oversized_files",
+        "crates/ardia-app/src/control_peer.rs#linux_names_its_own_executable_by_path_without_reading_it",
+        "crates/ardia-app/src/control_doorbell.rs#a_linux_program_can_be_remembered_and_its_changed_file_is_asked_about_again",
+        "crates/ardia-app/src/control_doorbell.rs#a_deleted_linux_program_is_only_offered_allow_once_and_nothing_is_saved"
       ],
       "detected": false
     },
@@ -3009,7 +3058,7 @@
     {
       "id": "programmable-plugin:host-calls",
       "source": "plugin",
-      "guard": "Every ardia/* host call from a plugin's QuickJS VM arrives as JSON already capped at MAX_HOST_ARGS_BYTES (4 MiB) and is type-checked by text_arg/number_arg/options_arg before use. ardia/process refuses to spawn unless the Subprocesses grant is on, caps 32 live processes, 1024 args of 128 KiB total, 256 env entries with no = or NUL, and holds every process in its own process group (watchdog plus PR_SET_PDEATHSIG on Linux) or a KILL_ON_JOB_CLOSE job object on Windows, all killed on disable, reload and app exit. ardia/net caps 64 open connections and 32 MB bodies, refuses header values with line breaks and only takes http(s) or ws(s) URLs. ardia/storage caps keys at 256 bytes and the store at 4 MB, ardia/secrets keeps secrets under a v3- namespace (an in-memory store in hidden and scratch instances), ardia/worker caps 8 workers and 1 MB messages, and blocking work runs on at most 16 I/O threads per plugin",
+      "guard": "Every ardia/* host call from a plugin's QuickJS VM arrives as JSON already capped at MAX_HOST_ARGS_BYTES (16 MiB + 64 KiB) and is type-checked by text_arg/number_arg/options_arg before use. ardia/process refuses to spawn unless the Subprocesses grant is on, caps 32 live processes, 1024 args of 128 KiB total, 256 env entries with no = or NUL, and holds every process in its own process group (watchdog plus PR_SET_PDEATHSIG on Linux) or a KILL_ON_JOB_CLOSE job object on Windows, all killed on disable, reload and app exit. ardia/net caps 64 open connections and 32 MB bodies, refuses header values with line breaks and only takes http(s) or ws(s) URLs. ardia/storage caps keys at 256 bytes and each store at 64 MB with private file permissions and automatic per-profile wipe on profile deletion, ardia/secrets keeps secrets under a v3- namespace (an in-memory store in hidden and scratch instances), ardia/worker caps 8 workers and 16 MB messages, ardia/fs refuses Ardia data/config paths unless ArdiaData is explicitly granted and always protects PluginsV3, Plugins, <config>/plugins, PluginExtensions, ProgramsV3, OfficialPlugins, and other plugins' PluginStorage, ardia/engine requires an explicit Engine grant, and blocking work runs on at most 16 I/O threads per plugin",
       "checks": [
         "crates/ardia-shell/src/host_module.rs#MAX_HOST_ARGS_BYTES",
         "crates/ardia-app/src/plugins/v3/host/mod.rs#pub fn text_arg(",

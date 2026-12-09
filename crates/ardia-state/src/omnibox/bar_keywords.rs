@@ -100,6 +100,7 @@ pub const BAR_KEYWORDS: &[(&str, &[&str])] = &[
     ("viewSource", &["page source"]),
     ("savePage", &["save as"]),
     ("installPageAsApp", &["install app", "install page"]),
+    ("openInApp", &["open in app", "open app"]),
     ("cast", &["cast tab"]),
     (
         "toggleTabLayout",

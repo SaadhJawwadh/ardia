@@ -8,7 +8,7 @@ import { dropThemeDraft, editCustomTheme, editedChoice, startingCustomTheme, sto
 import { popSettings } from "../../state/settings/nav";
 import { useCustomTheme } from "../../state/settings/themeDraft";
 import { capsule, CustomLookBackdrop, font, press, settingsLayout, slotAround, space, Symbol, themeEditorLayout as L, useProfileLook, useTheme } from "../ui";
-import { ButtonRow, Group, PickerRow, SettingsHostedContext, SettingsPage } from "./SettingsKit";
+import { ButtonRow, Divider, Group, PickerRow, SettingsHostedContext, SettingsPage } from "./SettingsKit";
 import { themeStepperLayout } from "./settingsTokens";
 import { ColorPad, DirectionDial, LightnessBar, ThemeSlider, type BlockedScroll } from "./ThemeControls";
 import { usePreferences } from "../../state/settings/hooks";
@@ -100,60 +100,70 @@ function ThemeEditor({ stored, target, look, onStopMatching }: { stored: Profile
   const live = (field: "intensity" | "translucency" | "grain") => (value: number, settle: boolean) => change({ ...theme, [field]: value }, settle);
   const kept = keptReadable(theme, dark);
   const body = (
-    <LegacyScrollView ref={scroll} bounces alwaysBounceVertical={false} overScrollMode="auto" style={styles.fill} contentContainerStyle={styles.content}>
-      <Group footer={locked ? FOLLOWING_MAC : null}>
-        <CustomLookBackdrop testID="themePreview" look={preview} dark={dark} style={styles.preview} />
-      </Group>
-      {locked ? (
-        <Group>
-          <ButtonRow title={STOP_MATCHING} onPress={onStopMatching} />
-        </Group>
-      ) : null}
-      <View collapsable={false} pointerEvents={locked ? "none" : "auto"} accessibilityElementsHidden={locked} importantForAccessibility={locked ? "no-hide-descendants" : "auto"} style={locked ? styles.locked : null}>
-        <Group header="Colors" footer={editsDark === null ? null : `Separate light and dark looks. Editing keeps the ${editsDark ? "dark" : "light"} one.`}>
-          <View style={styles.colors}>
-            <ColorPad theme={theme} selected={index} onSelect={setSelected} onChange={change} onCancel={cancel} blocks={blocks} />
-            <LightnessBar theme={theme} index={index} onChange={change} onCancel={cancel} blocks={blocks} />
-            <View style={styles.count}>
-              <Text style={[font.body, styles.fill, { color: ui.secondaryLabel }]}>
-                {theme.stops.length} of {MAX_THEME_STOPS} colors
-              </Text>
-              <Stepper
-                icon="minus"
-                label="Remove Color"
-                enabled={!locked && theme.stops.length > 1}
-                onPress={() => {
-                  change(withoutStop(theme, index), true);
-                  setSelected(Math.max(0, index - 1));
-                }}
-              />
-              <Stepper
-                icon="plus"
-                label="Add Color"
-                enabled={!locked && theme.stops.length < MAX_THEME_STOPS}
-                onPress={() => {
-                  change(withAddedStop(theme), true);
-                  setSelected(theme.stops.length);
-                }}
-              />
-            </View>
-          </View>
-        </Group>
-        <Group>
-          <ThemeSlider title="Intensity" value={theme.intensity} onChange={live("intensity")} onCancel={cancel} blocks={blocks} />
-          <ThemeSlider title="Pass-Through Blur" value={theme.translucency} onChange={live("translucency")} onCancel={cancel} blocks={blocks} />
-          <ThemeSlider title="Noise" value={theme.grain} onChange={live("grain")} onCancel={cancel} blocks={blocks} />
-          <PickerRow<ThemeTexture> title="Texture" options={THEME_TEXTURES.map((id) => ({ id, title: TEXTURE_NAMES[id] }))} selected={theme.texture} divider onSelect={(texture) => change(withTexture(theme, texture), true)} />
-          <Row title="Direction">
-            <Text style={[font.body, styles.degrees, { color: ui.secondaryLabel }]}>{Math.round(lookAngle(theme))}°</Text>
-            <DirectionDial angle={lookAngle(theme)} onChange={(angle, settle) => change(withAngle(theme, angle), settle)} onCancel={cancel} blocks={blocks} />
-          </Row>
-        </Group>
-        <Group footer={kept ? `Kept ${dark ? "dark" : "light"} so text stays readable.` : null}>
-          <PickerRow<ThemeMode> title="Appearance" options={[...THEME_MODES]} selected={theme.mode} onSelect={(mode) => set({ mode })} />
+    <View style={styles.fill}>
+      <View style={styles.pinnedPreview}>
+        <Group header="Preview" footer={locked ? FOLLOWING_MAC : null}>
+          <CustomLookBackdrop testID="themePreview" look={preview} dark={dark} style={styles.preview} />
         </Group>
       </View>
-    </LegacyScrollView>
+      <LegacyScrollView ref={scroll} bounces alwaysBounceVertical={false} overScrollMode="auto" style={styles.fill} contentContainerStyle={styles.content}>
+        {locked ? (
+          <Group>
+            <ButtonRow title={STOP_MATCHING} onPress={onStopMatching} />
+          </Group>
+        ) : null}
+        <View collapsable={false} pointerEvents={locked ? "none" : "auto"} accessibilityElementsHidden={locked} importantForAccessibility={locked ? "no-hide-descendants" : "auto"} style={[styles.sections, locked && styles.locked]}>
+          <Group header="Colors" footer={editsDark === null ? null : `Separate light and dark looks. Editing keeps the ${editsDark ? "dark" : "light"} one.`}>
+            <View style={styles.colors}>
+              <ColorPad theme={theme} selected={index} onSelect={setSelected} onChange={change} onCancel={cancel} blocks={blocks} />
+              <View>
+                <Text style={[font.body, { color: ui.label }]}>Brightness</Text>
+                <LightnessBar theme={theme} index={index} onChange={change} onCancel={cancel} blocks={blocks} />
+              </View>
+              <View style={styles.count}>
+                <Text style={[font.body, styles.fill, { color: ui.secondaryLabel }]}>
+                  {theme.stops.length} of {MAX_THEME_STOPS} colors
+                </Text>
+                <Stepper
+                  icon="minus"
+                  label="Remove Color"
+                  enabled={!locked && theme.stops.length > 1}
+                  onPress={() => {
+                    change(withoutStop(theme, index), true);
+                    setSelected(Math.max(0, index - 1));
+                  }}
+                />
+                <Stepper
+                  icon="plus"
+                  label="Add Color"
+                  enabled={!locked && theme.stops.length < MAX_THEME_STOPS}
+                  onPress={() => {
+                    change(withAddedStop(theme), true);
+                    setSelected(theme.stops.length);
+                  }}
+                />
+              </View>
+            </View>
+            <Divider />
+            <Row title="Direction">
+              <Text style={[font.body, styles.degrees, { color: ui.secondaryLabel }]}>{Math.round(lookAngle(theme))}°</Text>
+              <DirectionDial angle={lookAngle(theme)} onChange={(angle, settle) => change(withAngle(theme, angle), settle)} onCancel={cancel} blocks={blocks} />
+            </Row>
+          </Group>
+          <Group header="Effects">
+            <View style={styles.effects}>
+              <ThemeSlider title="Intensity" value={theme.intensity} valueText={percentage(theme.intensity)} onChange={live("intensity")} onCancel={cancel} blocks={blocks} />
+              <ThemeSlider title="Pass-Through Blur" value={theme.translucency} valueText={percentage(theme.translucency)} onChange={live("translucency")} onCancel={cancel} blocks={blocks} />
+              <ThemeSlider title="Noise" value={theme.grain} valueText={percentage(theme.grain)} onChange={live("grain")} onCancel={cancel} blocks={blocks} />
+            </View>
+            <PickerRow<ThemeTexture> title="Texture" options={THEME_TEXTURES.map((id) => ({ id, title: TEXTURE_NAMES[id] }))} selected={theme.texture} divider onSelect={(texture) => change(withTexture(theme, texture), true)} />
+          </Group>
+          <Group header="Appearance" footer={kept ? `Kept ${dark ? "dark" : "light"} so text stays readable.` : null}>
+            <PickerRow<ThemeMode> title="Mode" options={[...THEME_MODES]} selected={theme.mode} onSelect={(mode) => set({ mode })} />
+          </Group>
+        </View>
+      </LegacyScrollView>
+    </View>
   );
   return (
     <SettingsPage title="Theme" onBack={popSettings} scroll={false}>
@@ -161,6 +171,8 @@ function ThemeEditor({ stored, target, look, onStopMatching }: { stored: Profile
     </SettingsPage>
   );
 }
+
+const percentage = (value: number) => `${Math.round(value * 100)}%`;
 
 function Row({ title, children }: { title: string; children: ReactNode }) {
   const ui = useTheme();
@@ -196,9 +208,12 @@ function Stepper({ icon, label, enabled, onPress }: { icon: "minus" | "plus"; la
 const styles = StyleSheet.create({
   locked: { opacity: press.disabledOpacity },
   fill: { flex: 1 },
-  content: { paddingTop: space.m, paddingBottom: space.huge, gap: space.xxl },
+  pinnedPreview: { paddingTop: space.m, paddingBottom: space.s },
+  content: { paddingTop: space.s, paddingBottom: space.huge, gap: space.l },
+  sections: { gap: space.l },
   preview: { height: L.preview },
-  colors: { paddingHorizontal: settingsLayout.rowInset, paddingVertical: space.l, gap: space.l },
+  colors: { paddingHorizontal: settingsLayout.rowInset, paddingVertical: space.m, gap: space.m },
+  effects: { paddingBottom: space.xs },
   count: { flexDirection: "row", alignItems: "center", gap: space.s },
   stepperSlot: slotAround(L.stepper),
   stepper: { width: L.stepper, height: L.stepper, borderRadius: capsule(L.stepper), alignItems: "center", justifyContent: "center" },

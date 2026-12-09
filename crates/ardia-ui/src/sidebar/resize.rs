@@ -116,7 +116,7 @@ pub fn resize_handle(emit: &Emit, spec: HandleSpec) -> AnyElement {
                     Msg::Store(ardia_state::Action::UpdateSettings {
                         patch: ardia_state::settings::SettingsPatch::new().set(
                             "sidebarWidth",
-                            f64::from(ardia_theme::layout::DEFAULT_SIDEBAR_WIDTH),
+                            f64::from(ardia_theme::theme_look::home_sidebar_width()),
                         ),
                         from_sync: false,
                     }),

@@ -140,32 +140,84 @@ pub fn concentric_radius(outer_radius: f32, gap: f32) -> f32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SidebarTextSize {
-    #[default]
-    Default,
-    Large,
-    Larger,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SidebarTextSize(u8);
+
+impl Default for SidebarTextSize {
+    fn default() -> Self {
+        SidebarTextSize::DEFAULT
+    }
 }
 
 impl SidebarTextSize {
-    pub const ALL: [SidebarTextSize; 3] = [
-        SidebarTextSize::Default,
-        SidebarTextSize::Large,
-        SidebarTextSize::Larger,
+    pub const MIN_POINTS: u8 = 11;
+    pub const MAX_POINTS: u8 = 20;
+    pub const DEFAULT: SidebarTextSize = SidebarTextSize(13);
+    pub const LARGE: SidebarTextSize = SidebarTextSize(15);
+    pub const LARGER: SidebarTextSize = SidebarTextSize(17);
+    pub const PRESETS: [(SidebarTextSize, &'static str); 3] = [
+        (SidebarTextSize::DEFAULT, "default"),
+        (SidebarTextSize::LARGE, "large"),
+        (SidebarTextSize::LARGER, "larger"),
     ];
 
-    pub const fn scale(self) -> f32 {
-        match self {
-            SidebarTextSize::Default => 1.0,
-            SidebarTextSize::Large => 15.0 / 13.0,
-            SidebarTextSize::Larger => 17.0 / 13.0,
+    pub fn of_points(points: f64) -> Option<SidebarTextSize> {
+        let range = f64::from(Self::MIN_POINTS)..=f64::from(Self::MAX_POINTS);
+        (points.is_finite() && points.fract() == 0.0 && range.contains(&points))
+            .then_some(SidebarTextSize(points as u8))
+    }
+
+    pub fn nearest(points: f64) -> SidebarTextSize {
+        if !points.is_finite() {
+            return SidebarTextSize::DEFAULT;
         }
+        let clamped = points
+            .round()
+            .clamp(f64::from(Self::MIN_POINTS), f64::from(Self::MAX_POINTS));
+        SidebarTextSize(clamped as u8)
+    }
+
+    pub fn of_name(name: &str) -> Option<SidebarTextSize> {
+        Self::PRESETS
+            .iter()
+            .find(|(_, preset)| *preset == name)
+            .map(|(size, _)| *size)
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        Self::PRESETS
+            .iter()
+            .find(|(size, _)| *size == self)
+            .map(|(_, name)| *name)
+    }
+
+    pub fn all() -> impl Iterator<Item = SidebarTextSize> {
+        (Self::MIN_POINTS..=Self::MAX_POINTS).map(SidebarTextSize)
+    }
+
+    pub const fn pt(self) -> u8 {
+        self.0
+    }
+
+    pub fn stepped(self, by: i32) -> SidebarTextSize {
+        Self::nearest(f64::from(self.0) + f64::from(by))
+    }
+
+    pub fn fraction(self) -> f32 {
+        f32::from(self.0 - Self::MIN_POINTS) / f32::from(Self::MAX_POINTS - Self::MIN_POINTS)
+    }
+
+    pub fn at_fraction(fraction: f32) -> SidebarTextSize {
+        let span = f64::from(Self::MAX_POINTS - Self::MIN_POINTS);
+        Self::nearest(f64::from(Self::MIN_POINTS) + f64::from(fraction.clamp(0.0, 1.0)) * span)
+    }
+
+    pub fn scale(self) -> f32 {
+        f32::from(self.0) / f32::from(Self::DEFAULT.0)
     }
 
     pub fn points(self, value: f32) -> f32 {
-        if self == SidebarTextSize::Default {
+        if self == SidebarTextSize::DEFAULT {
             value
         } else {
             (value * self.scale()).round()
@@ -173,19 +225,45 @@ impl SidebarTextSize {
     }
 
     pub fn icon_points(self, value: f32) -> f32 {
-        if self == SidebarTextSize::Default {
+        if self == SidebarTextSize::DEFAULT {
             value
         } else {
             (value * self.scale() / 2.0).round() * 2.0
         }
     }
 
-    pub const fn clear_divider_height(self) -> f32 {
-        match self {
-            SidebarTextSize::Default => 21.0,
-            SidebarTextSize::Large => 23.0,
-            SidebarTextSize::Larger => 25.0,
+    pub fn clear_divider_height(self) -> f32 {
+        21.0 + f32::from(self.0) - f32::from(Self::DEFAULT.0)
+    }
+}
+
+impl Serialize for SidebarTextSize {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.name() {
+            Some(name) => serializer.serialize_str(name),
+            None => serializer.serialize_u8(self.0),
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SidebarTextSizeWire {
+    Name(String),
+    Points(f64),
+}
+
+impl<'de> Deserialize<'de> for SidebarTextSize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let size = match SidebarTextSizeWire::deserialize(deserializer)? {
+            SidebarTextSizeWire::Name(name) => SidebarTextSize::of_name(&name),
+            SidebarTextSizeWire::Points(points) => SidebarTextSize::of_points(points),
+        };
+        size.ok_or_else(|| {
+            serde::de::Error::custom(
+                "sidebar text size must be default, large, larger or a whole number of points from 11 to 20",
+            )
+        })
     }
 }
 
@@ -734,15 +812,15 @@ mod tests {
             row_gap: 3.0,
             pinned_height: 41.0,
         });
-        let plain = RowMetrics::of_with(themed, false, SidebarTextSize::Default);
+        let plain = RowMetrics::of_with(themed, false, SidebarTextSize::DEFAULT);
         assert_eq!((plain.row_height, plain.row_gap), (30.0, 3.0));
-        let minimal = RowMetrics::of_with(themed, true, SidebarTextSize::Default);
+        let minimal = RowMetrics::of_with(themed, true, SidebarTextSize::DEFAULT);
         assert_eq!(
             (minimal.row_height, minimal.row_gap, minimal.pinned_height),
             (30.0, 2.0, 34.0),
             "a themed value wins over minimalism, an untouched one takes minimalism's"
         );
-        let larger = RowMetrics::of_with(themed, false, SidebarTextSize::Larger);
+        let larger = RowMetrics::of_with(themed, false, SidebarTextSize::LARGER);
         assert_eq!(larger.row_height, (30.0_f32 * 17.0 / 13.0).round());
     }
 
@@ -753,20 +831,158 @@ mod tests {
             let r = RowMetrics::of(min, size);
             (r.row_height, r.row_gap, r.pinned_height)
         };
-        assert_eq!(m(false, SidebarTextSize::Default), (34.0, 3.0, 41.0));
-        assert_eq!(m(false, SidebarTextSize::Large), (39.0, 3.0, 47.0));
-        assert_eq!(m(false, SidebarTextSize::Larger), (44.0, 4.0, 54.0));
-        assert_eq!(m(true, SidebarTextSize::Default), (28.0, 2.0, 34.0));
-        assert_eq!(m(true, SidebarTextSize::Large), (32.0, 2.0, 39.0));
-        assert_eq!(m(true, SidebarTextSize::Larger), (37.0, 3.0, 44.0));
+        assert_eq!(m(false, SidebarTextSize::DEFAULT), (34.0, 3.0, 41.0));
+        assert_eq!(m(false, SidebarTextSize::LARGE), (39.0, 3.0, 47.0));
+        assert_eq!(m(false, SidebarTextSize::LARGER), (44.0, 4.0, 54.0));
+        assert_eq!(m(true, SidebarTextSize::DEFAULT), (28.0, 2.0, 34.0));
+        assert_eq!(m(true, SidebarTextSize::LARGE), (32.0, 2.0, 39.0));
+        assert_eq!(m(true, SidebarTextSize::LARGER), (37.0, 3.0, 44.0));
         assert!(sidebar::set_row_metrics(RowMetrics::of(
             true,
-            SidebarTextSize::Default
+            SidebarTextSize::DEFAULT
         )));
         assert_eq!(sidebar::row_pitch(), 30.0);
         assert!(!sidebar::set_row_metrics(RowMetrics::MINIMALISM));
         sidebar::set_row_metrics(RowMetrics::BASE);
         assert_eq!(sidebar::row_height(), sidebar::ROW_HEIGHT);
+    }
+
+    #[test]
+    fn sidebar_text_size_keeps_preset_names_and_takes_whole_points_from_11_to_20() {
+        use serde_json::{Value, from_value, json, to_value};
+        for (size, name, points) in [
+            (SidebarTextSize::DEFAULT, "default", 13),
+            (SidebarTextSize::LARGE, "large", 15),
+            (SidebarTextSize::LARGER, "larger", 17),
+        ] {
+            assert_eq!(size.pt(), points);
+            assert_eq!(to_value(size).ok(), Some(json!(name)));
+            assert_eq!(from_value::<SidebarTextSize>(json!(name)).ok(), Some(size));
+            assert_eq!(
+                from_value::<SidebarTextSize>(json!(points)).ok(),
+                Some(size)
+            );
+        }
+        for points in [11, 12, 14, 16, 18, 19, 20] {
+            let size = from_value::<SidebarTextSize>(json!(points)).expect("whole points");
+            assert_eq!((size.pt(), size.name()), (points, None));
+            assert_eq!(to_value(size).ok(), Some(json!(points)));
+            assert_eq!(
+                from_value::<SidebarTextSize>(json!(f64::from(points))).ok(),
+                Some(size)
+            );
+        }
+        for bad in [
+            json!(10),
+            json!(21),
+            json!(0),
+            json!(-13),
+            json!(14.5),
+            json!(1e300),
+            json!("huge"),
+            json!("Default"),
+            json!("14"),
+            json!(""),
+            json!(null),
+            json!(true),
+            json!([13]),
+            json!({"pt": 13}),
+        ] {
+            assert!(from_value::<SidebarTextSize>(bad.clone()).is_err(), "{bad}");
+        }
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.5,
+            10.999,
+            20.001,
+        ] {
+            assert_eq!(SidebarTextSize::of_points(bad), None, "{bad}");
+        }
+        assert_eq!(SidebarTextSize::default(), SidebarTextSize::DEFAULT);
+        assert_eq!(
+            to_value(SidebarTextSize::default()).ok(),
+            Some(Value::from("default"))
+        );
+    }
+
+    #[test]
+    fn sidebar_text_size_clamps_steps_and_maps_the_slider_track() {
+        let nearest = SidebarTextSize::nearest;
+        assert_eq!(nearest(f64::NAN), SidebarTextSize::DEFAULT);
+        assert_eq!(nearest(f64::INFINITY), SidebarTextSize::DEFAULT);
+        assert_eq!(nearest(-40.0).pt(), 11);
+        assert_eq!(nearest(400.0).pt(), 20);
+        assert_eq!(nearest(14.4).pt(), 14);
+        assert_eq!(SidebarTextSize::DEFAULT.stepped(1).pt(), 14);
+        assert_eq!(SidebarTextSize::DEFAULT.stepped(-5).pt(), 11);
+        assert_eq!(SidebarTextSize::LARGER.stepped(9).pt(), 20);
+        let all: Vec<u8> = SidebarTextSize::all().map(SidebarTextSize::pt).collect();
+        assert_eq!(all, (11..=20).collect::<Vec<u8>>());
+        for size in SidebarTextSize::all() {
+            assert_eq!(SidebarTextSize::at_fraction(size.fraction()), size);
+        }
+        assert_eq!(
+            SidebarTextSize::at_fraction(f32::NAN),
+            SidebarTextSize::DEFAULT
+        );
+        assert_eq!(SidebarTextSize::at_fraction(-1.0).pt(), 11);
+        assert_eq!(SidebarTextSize::at_fraction(2.0).pt(), 20);
+    }
+
+    #[test]
+    fn every_sidebar_text_size_scales_rows_icons_and_titles_without_clipping() {
+        use sidebar::RowMetrics;
+        let mut last: Option<(f32, f32, f32, f32)> = None;
+        for size in SidebarTextSize::all() {
+            let title = size.points(13.0);
+            let icon = size.icon_points(sidebar::ROW_FAVICON);
+            let plain = RowMetrics::of_with(None, false, size);
+            let minimal = RowMetrics::of_with(None, true, size);
+            assert_eq!(title, f32::from(size.pt()), "{size:?}");
+            assert_eq!(
+                icon % 2.0,
+                0.0,
+                "{size:?} icon lands on whole device pixels"
+            );
+            assert!(
+                plain.row_height >= title * 2.0 + 2.0,
+                "{size:?} rows hold a title with room"
+            );
+            assert!(
+                minimal.row_height >= (title * 1.25 + 6.0).max(icon + 6.0),
+                "{size:?} minimalism rows hold a title line and its favicon"
+            );
+            assert!(
+                plain.row_height - icon >= 12.0,
+                "{size:?} favicon fits its row"
+            );
+            assert!(plain.pinned_height > plain.row_height, "{size:?}");
+            assert!(plain.row_gap >= 2.0 && minimal.row_gap >= 2.0, "{size:?}");
+            assert!(size.clear_divider_height() >= title + 6.0, "{size:?}");
+            let shown = (title, icon, plain.row_height, size.clear_divider_height());
+            if let Some(before) = last {
+                assert!(shown.0 > before.0 && shown.1 >= before.1, "{size:?}");
+                assert!(shown.2 > before.2 && shown.3 > before.3, "{size:?}");
+            }
+            last = Some(shown);
+        }
+        let m = |size: SidebarTextSize| {
+            let r = RowMetrics::of_with(None, false, size);
+            (
+                r.row_height,
+                r.row_gap,
+                r.pinned_height,
+                size.icon_points(16.0),
+            )
+        };
+        assert_eq!(m(SidebarTextSize::nearest(11.0)), (29.0, 3.0, 35.0, 14.0));
+        assert_eq!(m(SidebarTextSize::DEFAULT), (34.0, 3.0, 41.0, 16.0));
+        assert_eq!(m(SidebarTextSize::nearest(14.0)), (37.0, 3.0, 44.0, 18.0));
+        assert_eq!(m(SidebarTextSize::nearest(20.0)), (52.0, 5.0, 63.0, 24.0));
+        assert_eq!(SidebarTextSize::nearest(11.0).clear_divider_height(), 19.0);
+        assert_eq!(SidebarTextSize::nearest(20.0).clear_divider_height(), 28.0);
     }
 
     #[test]
@@ -781,9 +997,9 @@ mod tests {
         assert_eq!(sidebar::header_of(false, 30.0), 46.0);
         assert_eq!(sidebar::header_of(false, 21.0), 37.0);
         assert_eq!(sidebar::first_row_top(false, 30.0), 54.0);
-        assert_eq!(SidebarTextSize::Large.clear_divider_height(), 23.0);
-        assert_eq!(SidebarTextSize::Larger.points(13.0), 17.0);
-        assert_eq!(SidebarTextSize::Large.icon_points(16.0), 18.0);
+        assert_eq!(SidebarTextSize::LARGE.clear_divider_height(), 23.0);
+        assert_eq!(SidebarTextSize::LARGER.points(13.0), 17.0);
+        assert_eq!(SidebarTextSize::LARGE.icon_points(16.0), 18.0);
     }
 
     #[test]

@@ -28,6 +28,7 @@ on:
       - ".github/actions/rust-env/**"
       - ".github/actions/rust-cache-save/**"
       - "scripts/gpui-checks.sh"
+      - "scripts/lib/runtime-shaders.sh"
       - "scripts/lint-patterns.sh"
       - "sgconfig.yml"
       - "tools/lint-rules/**"
@@ -363,11 +364,15 @@ jobs:
           main_scope: ${{ steps.env.outputs.main_scope }}
 
   windows:
-    name: GPUI Windows (x64)
+    name: GPUI Windows (x64) shard ${{ matrix.shard }}
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
@@ -393,29 +398,38 @@ jobs:
       - name: Tests and harnesses
         env:
           GPUI_ATTACHED_CAPTURE_DIR: ${{ runner.temp }}/gpui-attached-captures
-        run: python -I scripts/ci/gpui-tests.py windows "$RUNNER_TEMP/windows.json" --crates "$GPUI_CRATES" --harnesses
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          REPORT: ${{ runner.temp }}/windows-${{ matrix.shard }}.json
+        run: python -I scripts/ci/gpui-tests.py windows "$REPORT" --crates "$GPUI_CRATES" --harnesses --shard "$SHARD"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpui-windows-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/windows-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
       - name: Windows window icon
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
         run: |
           cargo test --locked -p gpui_windows --lib window_icon:: 2>&1 | tee "$RUNNER_TEMP/window-icon.log"
           grep -q "test result: ok. 7 passed" "$RUNNER_TEMP/window-icon.log"
       - name: Windows foreign window shade
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
         run: |
           cargo test --locked -p gpui_windows --lib foreign_window_shade:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/foreign-window-shade.log"
           grep -q "test result: ok. 11 passed" "$RUNNER_TEMP/foreign-window-shade.log"
       - name: Windows window frame
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
         run: |
           cargo test --locked -p gpui_windows --lib window_frame:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/window-frame.log"
           grep -q "test result: ok. 6 passed" "$RUNNER_TEMP/window-frame.log"
       - name: Windows file dialogs
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
         run: |
           cargo test --locked -p gpui_windows --lib dialog::tests:: -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/file-dialogs.log"
           grep -q "test result: ok. 13 passed" "$RUNNER_TEMP/file-dialogs.log"
       - name: Windows shadow knockout
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
         run: |
           cargo test --locked -p gpui_windows --lib fast::layers::tests::a_knocked_out_shadow 2>&1 | tee "$RUNNER_TEMP/shadow-knockout.log"
           grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/shadow-knockout.log"
@@ -430,8 +444,32 @@ jobs:
         with:
           key_prefix: ${{ steps.env.outputs.key_prefix }}
           lock: ${{ steps.env.outputs.lock }}
-          save: ${{ steps.env.outputs.save }}
+          save: ${{ steps.env.outputs.save == 'true' && matrix.shard == 1 }}
           main_scope: ${{ steps.env.outputs.main_scope }}
+
+  windows-shards:
+    name: GPUI Windows shards
+    needs: [plan, windows]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Every shard succeeded
+        env:
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: |
+          [ "$WINDOWS_RESULT" = success ] || { echo "::error::GPUI Windows shards ended $WINDOWS_RESULT"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: gpui-windows-report-*
+          path: ${{ runner.temp }}/gpui-windows-reports
+          merge-multiple: true
+      - name: Every listed test passed on exactly one shard
+        run: python3 -I scripts/ci/gpui-tests.py verify-windows "$RUNNER_TEMP"/gpui-windows-reports/windows-*.json
 
   coverage:
     name: GPUI crates

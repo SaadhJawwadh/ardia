@@ -10,11 +10,13 @@ use ardia_ui::PageCommand;
 
 use crate::coordinator::AppCoordinator;
 use crate::menu_bridge::{
-    IDC_BASIC_PRINT, IDC_INSTALL_PWA, IDC_PRINT, IDC_SAVE_PAGE, IDC_VIEW_SOURCE, focused_window,
+    IDC_BASIC_PRINT, IDC_INSTALL_PWA, IDC_OPEN_IN_PWA_WINDOW, IDC_PRINT, IDC_SAVE_PAGE,
+    IDC_VIEW_SOURCE, focused_window,
 };
 use crate::webkit::page_file;
 
 pub const MAX_FILES_OPENED_AT_ONCE: usize = 20;
+pub const OPEN_IN_APP_FAILED: &str = "This page couldn't open in its app";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavePageFailure {
@@ -82,6 +84,7 @@ pub fn chrome_command_for(command: PageCommand) -> i32 {
         PageCommand::PrintWithSystemDialog => IDC_BASIC_PRINT,
         PageCommand::SavePage => IDC_SAVE_PAGE,
         PageCommand::InstallPageAsApp => IDC_INSTALL_PWA,
+        PageCommand::OpenInApp => IDC_OPEN_IN_PWA_WINDOW,
         PageCommand::ViewSource => IDC_VIEW_SOURCE,
     }
 }
@@ -105,6 +108,28 @@ impl AppCoordinator {
             {
                 return Err("incognito pages can't be installed as apps".into());
             }
+        }
+        if command == PageCommand::OpenInApp {
+            ardia_telemetry::counts::count("open_in_app");
+            if self
+                .store
+                .snapshot()
+                .tab(tab.as_str())
+                .is_none_or(|t| t.profile_id.is_incognito())
+            {
+                return Err("only an open, non-incognito page can open in its app".into());
+            }
+            if self.internal_page_of(tab).is_some() {
+                return Err("Ardia's own pages don't support this command".into());
+            }
+            if self.runs_in_webkit(tab) {
+                return self.run_webkit_page_command(tab, command);
+            }
+            let opened = self.open_in_app(tab);
+            if opened.is_err() {
+                self.show_page_command_toast(tab, OPEN_IN_APP_FAILED, ToastKind::Error);
+            }
+            return opened;
         }
         if self.internal_page_of(tab).is_some() {
             return Err("Ardia's own pages don't support this command".into());
@@ -130,6 +155,38 @@ impl AppCoordinator {
         }
     }
 
+    fn open_in_app(&self, tab: &TabId) -> Result<(), String> {
+        let reparented = match (self.engine(), self.engine_tab(tab)) {
+            (Some(engine), Some(engine_tab)) => {
+                self.bridge.lock().reparenting_tabs.insert(engine_tab);
+                let answer = engine.tab_action(
+                    engine_tab,
+                    TabAction::ExecuteChromeCommand {
+                        command: IDC_OPEN_IN_PWA_WINDOW,
+                    },
+                );
+                if !matches!(answer, Ok(true)) {
+                    self.bridge.lock().reparenting_tabs.remove(&engine_tab);
+                }
+                answer
+            }
+            _ => Ok(false),
+        };
+        match reparented {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(EngineError::Unsupported(_)) => {}
+            Err(problem) => log::debug!("open in app wasn't reparented: {problem}"),
+        }
+        let app = self
+            .installed_app_for(tab)
+            .ok_or("the page isn't an installed app")?;
+        if self.open_installed_app(&app) {
+            Ok(())
+        } else {
+            Err(format!("{} didn't open", app.name))
+        }
+    }
+
     pub(crate) fn runs_in_webkit(&self, tab: &TabId) -> bool {
         self.page_engine_of(&self.store.snapshot(), tab) == PageEngine::Webkit
     }
@@ -139,10 +196,14 @@ impl AppCoordinator {
             PageCommand::ViewSource => return self.open_source_url(tab),
             PageCommand::Print | PageCommand::PrintWithSystemDialog => page_file::print(tab),
             PageCommand::SavePage => self.save_webkit_page(tab)?,
-            PageCommand::InstallPageAsApp => {
+            PageCommand::OpenInApp | PageCommand::InstallPageAsApp => {
                 self.show_page_command_toast(
                     tab,
-                    "This page can't be installed as an app",
+                    if command == PageCommand::OpenInApp {
+                        "This page can't open in an app"
+                    } else {
+                        "This page can't be installed as an app"
+                    },
                     ToastKind::Error,
                 );
                 return Ok(());
@@ -560,6 +621,22 @@ mod tests {
             app.store().snapshot().windows[&window].chrome.toasts.len(),
             toasts_before
         );
+    }
+
+    #[test]
+    fn open_in_app_that_finds_no_app_says_so() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let (app, window, tab) = save_test_app("open-in-app-no-app");
+        let toasts_before = app.store().snapshot().windows[&window].chrome.toasts.len();
+
+        assert!(app.run_page_command(&tab, PageCommand::OpenInApp).is_err());
+
+        let state = app.store().snapshot();
+        let toasts = &state.windows[&window].chrome.toasts;
+        assert_eq!(toasts.len(), toasts_before + 1);
+        let toast = toasts.back().expect("an open in app failure toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(toast.message, OPEN_IN_APP_FAILED);
     }
 
     #[cfg(target_os = "macos")]

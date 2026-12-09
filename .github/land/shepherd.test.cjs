@@ -544,7 +544,7 @@ test("the board judges the closing issue as the gate does: a PR that closes none
   assert.match(entry.gateReasons.join("\n"), /#78: Closes no issue/);
 });
 
-test("the board judges visual proof as the gate does: a UI PR without screenshots or a video is red, also beside a green head outside the read", async () => {
+test("the board judges visual proof as the gate does: a UI PR without screenshots or a video is red, even with a visual-proof-waived label, also beside a green head outside the read", async () => {
   const ui = ["crates/ardia-ui/src/sidebar/row.rs"];
   const pages = [[node({ number: 1, files: ui }), node({ number: 2, files: ui, bodyHTML: "<p>Closes #12</p><p><a href=\"https://github.com/user-attachments/assets/1f0c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f\">video</a></p>" }), node({ number: 4, files: ui, labels: ["vouch:trusted", "land", "visual-proof-waived"] })]];
   const board = await shepherd.run({ github: fakeGithub({ pages }), context, core, now: NOW, appToken: "", dryRun: true });
@@ -552,14 +552,15 @@ test("the board judges visual proof as the gate does: a UI PR without screenshot
   assert.equal(entry(1).gate, "failure");
   assert.match(entry(1).gateReasons.join("\n"), /Missing before\/after visual proof for UI changes/);
   assert.equal(entry(2).gate, "success");
-  assert.equal(entry(4).gate, "success");
+  assert.equal(entry(4).gate, "failure");
+  assert.match(entry(4).gateReasons.join("\n"), /Missing before\/after visual proof for UI changes/);
   const shown = node({ number: 3 });
   const outside = { ...node({ number: 79, files: ui }), headRefOid: shown.headRefOid };
   const shared = await shepherd.run({ github: fakeGithub({ pages: [[shown]], siblings: { [shown.headRefOid]: [outside] } }), context, core, now: NOW, appToken: "", dryRun: true });
   assert.match(shared.prs.find((item) => item.number === 3).gateReasons.join("\n"), /#79: Missing before\/after visual proof/);
 });
 
-test("a PR whose checks span pages has its changed files paged once per read, and a waived one never", async () => {
+test("a PR whose checks span pages has its changed files paged once per read, and a visual-proof-waived label never skips the paging", async () => {
   const ui = ["crates/ardia-ui/src/sidebar/row.rs"];
   const first = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true });
   const rest = node({ number: 1, files: ["scripts/a.sh"], moreFiles: true });
@@ -569,10 +570,11 @@ test("a PR whose checks span pages has its changed files paged once per read, an
   assert.deepEqual(github.queries.filter(({ query }) => query.includes("pullRequest(number") && !query.includes("headRefOid baseRefOid files(")).map(({ variables }) => variables.after), [null, "c"]);
   assert.equal(github.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 1);
   assert.match(board.prs[0].gateReasons.join("\n"), /Missing before\/after visual proof/);
-  const waived = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true, labels: ["vouch:trusted", "land", "visual-proof-waived"] });
-  const quiet = fakeGithub({ pages: [[waived]], singles: { 1: waived }, contextPages: { 1: { ...waived, commits: rest.commits } } });
-  await shepherd.run({ github: quiet, context, core, now: NOW, appToken: "", dryRun: true });
-  assert.equal(quiet.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 0);
+  const labelled = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true, labels: ["vouch:trusted", "land", "visual-proof-waived"] });
+  const paged = fakeGithub({ pages: [[labelled]], singles: { 1: labelled }, contextPages: { 1: { ...labelled, commits: rest.commits } }, filePages: { 1: { f1: filePage } } });
+  const labelledBoard = await shepherd.run({ github: paged, context, core, now: NOW, appToken: "", dryRun: true });
+  assert.equal(paged.queries.filter(({ query }) => query.includes("headRefOid baseRefOid files(")).length, 1);
+  assert.match(labelledBoard.prs[0].gateReasons.join("\n"), /Missing before\/after visual proof/);
   const movedBase = node({ number: 1, hasNextPage: true, files: ["scripts/a.sh"], moreFiles: true });
   const shifted = { ...rest, baseRefOid: "f".repeat(40) };
   const shiftedBoard = await shepherd.run({ github: fakeGithub({ pages: [[movedBase]], singles: { 1: shifted }, contextPages: { 1: shifted } }), context, core, now: NOW, appToken: "", dryRun: true });

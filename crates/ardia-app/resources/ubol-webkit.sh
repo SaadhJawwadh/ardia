@@ -19,7 +19,7 @@ fetch() {
   if [ ! -f "$zip" ]; then
     local url="https://github.com/uBlockOrigin/uBOL-home/releases/download/$UBOL_VERSION/uBOLite_$UBOL_VERSION.$1.zip"
     echo "Downloading $url" >&2
-    curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$zip.part" "$url" || return 1
+    curl -fL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 -o "$zip.part" "$url" || return 1
     mv "$zip.part" "$zip" || return 1
   fi
   if ! echo "$2  $zip" | shasum -a 256 -c - >&2; then

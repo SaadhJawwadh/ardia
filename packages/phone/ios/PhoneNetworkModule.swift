@@ -1,3 +1,4 @@
+import ArdiaBrowser
 import ExpoModulesCore
 import Foundation
 import Network
@@ -8,7 +9,7 @@ final class PhoneNetwork: @unchecked Sendable {
 
   private let monitor = NWPathMonitor()
   private let queue = DispatchQueue(label: "ardia.phone.network")
-  private let state = OSAllocatedUnfairLock<(online: Bool?, lostSinceWatch: Bool, listener: (@Sendable (Bool) -> Void)?)>(initialState: (nil, false, nil))
+  private let state = OSAllocatedUnfairLock<(watch: NetworkWatchState, listener: (@Sendable (NetworkWatchState.Event) -> Void)?)>(initialState: (NetworkWatchState(), nil))
 
   private init() {
     monitor.pathUpdateHandler = { [weak self] path in self?.changed(path.status == .satisfied) }
@@ -16,35 +17,33 @@ final class PhoneNetwork: @unchecked Sendable {
   }
 
   var isOnline: Bool {
-    state.withLock { $0.online } ?? (monitor.currentPath.status == .satisfied)
+    state.withLock { $0.watch.online } ?? (monitor.currentPath.status == .satisfied)
   }
 
-  func watch(_ listener: @escaping @Sendable (Bool) -> Void) {
-    let online = isOnline
+  @discardableResult
+  func watch(legacy: Bool = false, _ listener: @escaping @Sendable (NetworkWatchState.Event) -> Void) -> String {
     state.withLock {
       $0.listener = listener
-      $0.lostSinceWatch = !online
+      return $0.watch.watch(legacy: legacy)
     }
   }
 
-  func unwatch() {
-    state.withLock { $0.listener = nil }
+  func unwatch(_ watchId: String? = nil, legacy: Bool = false) {
+    state.withLock {
+      $0.watch.unwatch(watchId, legacy: legacy)
+      if !$0.watch.isWatching { $0.listener = nil }
+    }
   }
 
   private func changed(_ online: Bool) {
-    let send: (@Sendable (Bool) -> Void, Bool)? = state.withLock { current in
-      let before = current.online
-      current.online = online
-      guard let listener = current.listener, before != online else { return nil }
-      if !online {
-        current.lostSinceWatch = true
-        return (listener, false)
-      }
-      guard current.lostSinceWatch else { return nil }
-      current.lostSinceWatch = false
-      return (listener, true)
+    let send: (@Sendable (NetworkWatchState.Event) -> Void, [NetworkWatchState.Event])? = state.withLock { current in
+      let events = current.watch.changed(online)
+      guard let listener = current.listener else { return nil }
+      return (listener, events)
     }
-    if let send { send.0(send.1) }
+    if let send {
+      for event in send.1 { send.0(event) }
+    }
   }
 }
 
@@ -58,18 +57,29 @@ public final class PhoneNetworkModule: Module {
       PhoneNetwork.shared.isOnline
     }
 
-    OnStartObserving {
-      PhoneNetwork.shared.watch { [weak self] online in
-        self?.sendEvent("onNetwork", ["online": online])
-      }
+    Function("watch") { () -> String in
+      self.watch()
     }
 
+    Function("unwatch") { (watchId: String) in
+      PhoneNetwork.shared.unwatch(watchId)
+    }
+
+    OnStartObserving { self.watch(legacy: true) }
+
     OnStopObserving {
-      PhoneNetwork.shared.unwatch()
+      PhoneNetwork.shared.unwatch(legacy: true)
     }
 
     OnDestroy {
       PhoneNetwork.shared.unwatch()
+    }
+  }
+
+  @discardableResult
+  private func watch(legacy: Bool = false) -> String {
+    PhoneNetwork.shared.watch(legacy: legacy) { [weak self] event in
+      self?.sendEvent("onNetwork", ["online": event.online, "watchId": event.watchId])
     }
   }
 }

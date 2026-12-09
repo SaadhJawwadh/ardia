@@ -192,6 +192,8 @@ mod tests {
         "library_actions.rs DOWNLOAD_FLOWS",
         "link_sources.rs SENDERS",
         "meadow.rs EVENTS",
+        "os_secrets/secret_service.rs RETIRED_SERVICES",
+        "plugins/official.rs TREE_HASHES",
         "plugins/official.rs VERIFIED_STAMPS",
         "telemetry_events.rs TOOLBAR_SHOWN",
         "webkit/autofill.rs BOOK",

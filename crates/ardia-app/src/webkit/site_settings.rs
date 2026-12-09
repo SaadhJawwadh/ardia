@@ -478,7 +478,14 @@ mod mac {
         WAITING.with(|w| w.borrow().len())
     }
 
-    fn finish_waiting(id: u64) {
+    pub fn drain_on_exit() {
+        let waiting: Vec<Waiting> = WAITING
+            .try_with(|w| std::mem::take(&mut *w.borrow_mut()).into_values().collect())
+            .unwrap_or_default();
+        drop(waiting);
+    }
+
+    pub fn finish_waiting(id: u64) {
         let Some(waiting) = WAITING.with(|w| w.borrow_mut().remove(&id)) else {
             return;
         };
@@ -489,6 +496,32 @@ mod mac {
             &waiting.url,
             waiting.then,
         );
+    }
+
+    pub fn park(
+        web: &WKWebView,
+        preferences: &WKWebpagePreferences,
+        profile: &str,
+        url: &str,
+        then: Applied,
+    ) -> u64 {
+        let id = NEXT_WAITING.with(|next| {
+            next.set(next.get() + 1);
+            next.get()
+        });
+        WAITING.with(|w| {
+            w.borrow_mut().insert(
+                id,
+                Waiting {
+                    web: web.retain(),
+                    preferences: preferences.retain(),
+                    profile: profile.to_owned(),
+                    url: url.to_owned(),
+                    then,
+                },
+            )
+        });
+        id
     }
 
     pub fn apply(
@@ -507,22 +540,7 @@ mod mac {
         let Some(coordinator) = coordinator else {
             return configure(web, preferences, profile, url, then);
         };
-        let id = NEXT_WAITING.with(|next| {
-            next.set(next.get() + 1);
-            next.get()
-        });
-        WAITING.with(|w| {
-            w.borrow_mut().insert(
-                id,
-                Waiting {
-                    web: web.retain(),
-                    preferences: preferences.retain(),
-                    profile: profile.to_owned(),
-                    url: url.to_owned(),
-                    then,
-                },
-            )
-        });
+        let id = park(web, preferences, profile, url, then);
         let profile = profile.to_owned();
         coordinator
             .post(move |c| c.load_webkit_policy(&profile, &origin, move || finish_waiting(id)));
@@ -581,7 +599,7 @@ mod mac {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{apply, waiting_count};
+pub use mac::{apply, drain_on_exit, finish_waiting, park, waiting_count};
 
 impl crate::coordinator::AppCoordinator {
     pub(crate) fn load_webkit_policies(&self) {

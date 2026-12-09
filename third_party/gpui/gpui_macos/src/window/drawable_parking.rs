@@ -114,14 +114,9 @@ pub(super) fn park_layer(
     renderer: &mut Renderer,
     instance_buffer_pool: &renderer::Context,
 ) {
-    let Some(layer) = renderer.layer() else {
+    let Some(current) = layer_drawable_size(renderer) else {
         return;
     };
-    let current = layer.drawableSize();
-    let current = size(
-        DevicePixels(current.width.round() as i32),
-        DevicePixels(current.height.round() as i32),
-    );
     if let Some(parked_size) = parking.park(current) {
         renderer.update_drawable_size(parked_size);
         parking.release_pool(instance_buffer_pool);
@@ -133,14 +128,9 @@ pub(super) fn park_layer_idle(
     renderer: &mut Renderer,
     instance_buffer_pool: &renderer::Context,
 ) -> bool {
-    let Some(layer) = renderer.layer() else {
+    let Some(current) = layer_drawable_size(renderer) else {
         return false;
     };
-    let current = layer.drawableSize();
-    let current = size(
-        DevicePixels(current.width.round() as i32),
-        DevicePixels(current.height.round() as i32),
-    );
     if let Some(parked_size) = parking.park_idle(current) {
         renderer.update_drawable_size(parked_size);
         parking.release_pool(instance_buffer_pool);
@@ -160,6 +150,29 @@ pub(super) fn unpark_layer(parking: &mut DrawableParking, renderer: &mut Rendere
         }
         None => false,
     }
+}
+
+pub(super) fn update_can_draw(
+    parking: &mut DrawableParking,
+    renderer: &mut Renderer,
+    drawable: Size<DevicePixels>,
+) -> bool {
+    if parking.is_idle_parked() {
+        unpark_layer(parking, renderer);
+        return false;
+    }
+    if parking.is_parked() || area(drawable) > area(PARKED_DRAWABLE_SIZE) {
+        return true;
+    }
+    layer_drawable_size(renderer).is_none_or(|layer| area(layer) <= area(PARKED_DRAWABLE_SIZE))
+}
+
+fn layer_drawable_size(renderer: &Renderer) -> Option<Size<DevicePixels>> {
+    let drawable_size = renderer.layer()?.drawableSize();
+    Some(size(
+        DevicePixels(drawable_size.width.round() as i32),
+        DevicePixels(drawable_size.height.round() as i32),
+    ))
 }
 
 fn area(size: Size<DevicePixels>) -> i64 {
@@ -254,6 +267,62 @@ mod tests {
             "the first frame after unparking gets a full-size drawable"
         );
         assert!(!unpark_layer(&mut parking, &mut renderer));
+    }
+
+    fn texture_size(
+        drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
+    ) -> Size<DevicePixels> {
+        let texture = objc2_quartz_core::CAMetalDrawable::texture(drawable);
+        device_size(
+            objc2_metal::MTLTexture::width(&*texture) as i32,
+            objc2_metal::MTLTexture::height(&*texture) as i32,
+        )
+    }
+
+    #[test]
+    fn a_display_link_update_never_draws_into_a_drawable_taken_while_parked() {
+        let pool = renderer::Context::default();
+        let mut renderer = renderer::new_renderer(pool.clone(), false, false, false).unwrap();
+        renderer.update_drawable_size(device_size(640, 400));
+        let mut parking = DrawableParking::default();
+        assert!(park_layer_idle(&mut parking, &mut renderer, &pool));
+
+        let waking = renderer.layer().unwrap().nextDrawable().unwrap();
+        let queued = renderer.layer().unwrap().nextDrawable().unwrap();
+        assert_eq!(texture_size(&waking), PARKED_DRAWABLE_SIZE);
+        assert_eq!(texture_size(&queued), PARKED_DRAWABLE_SIZE);
+
+        assert!(
+            !update_can_draw(&mut parking, &mut renderer, texture_size(&waking)),
+            "the update that wakes an idle window only unparks it"
+        );
+        assert!(!parking.is_parked());
+        assert_eq!(layer_size(&renderer), device_size(640, 400));
+        assert!(
+            !update_can_draw(&mut parking, &mut renderer, texture_size(&queued)),
+            "a drawable the link took before unparking would stretch one pixel over the window"
+        );
+
+        let fresh = renderer.layer().unwrap().nextDrawable().unwrap();
+        assert_eq!(texture_size(&fresh), device_size(640, 400));
+        assert!(update_can_draw(
+            &mut parking,
+            &mut renderer,
+            texture_size(&fresh)
+        ));
+    }
+
+    #[test]
+    fn a_window_sized_like_a_parked_layer_still_draws() {
+        let pool = renderer::Context::default();
+        let mut renderer = renderer::new_renderer(pool.clone(), false, false, false).unwrap();
+        renderer.update_drawable_size(PARKED_DRAWABLE_SIZE);
+        let mut parking = DrawableParking::default();
+        assert!(update_can_draw(
+            &mut parking,
+            &mut renderer,
+            PARKED_DRAWABLE_SIZE
+        ));
     }
 
     #[test]

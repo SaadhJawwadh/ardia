@@ -632,3 +632,84 @@ fn widget_state_taken_while_materializing_follows_its_keyed_row(app: &mut TestAp
         "state a widget takes before layout stays with its row key: {a:?} {b:?}"
     );
 }
+
+const TIMER_APP: &str = r#"
+export default function App(props: {}, cx: any) {
+  const [stage, setStage] = cx.useState("init");
+  const started = cx.useRef(false);
+  if (!started.current) {
+    started.current = true;
+    const cancelled = setTimeout(() => setStage("wrong"), 5);
+    clearTimeout(cancelled);
+    setTimeout((label: string) => {
+      requestAnimationFrame((ts: number) => {
+        if (ts >= 0 && performance.now() >= 0) {
+          setStage(label);
+        }
+      });
+    }, 10, "animated");
+  }
+  return <text>{stage}</text>;
+}
+"#;
+
+#[gpui::test]
+fn timers_and_request_animation_frame_re_render_views(app: &mut TestAppContext) {
+    let runtime = spawn(config(&[("timer.tsx", TIMER_APP)]));
+    let (view, mut cx) = open(app, &runtime, MountSpec::new("timer.tsx"));
+    wait_for(&view, &mut cx, "timer and rAF update the view", |view| {
+        view.snapshot()
+            .is_some_and(|snapshot| texts(snapshot).contains(&"animated".to_owned()))
+    });
+}
+
+struct ChildHolderWidget;
+
+impl NativeWidget for ChildHolderWidget {
+    fn accepts_children(&self) -> bool {
+        true
+    }
+
+    fn render(&self, cx: WidgetContext<'_>, _: &mut Window, _: &mut App) -> AnyElement {
+        let count = cx.children.len();
+        gpui::div()
+            .debug_selector(move || format!("child-holder-{count}"))
+            .children(cx.children)
+            .into_any_element()
+    }
+}
+
+const WIDGET_CHILDREN_APP: &str = r#"
+import { ChildHolder } from "ardia/widgets";
+export default function App() {
+  return <ChildHolder><text>inside-animated</text></ChildHolder>;
+}
+"#;
+
+#[gpui::test]
+fn native_widgets_receive_materialized_children(app: &mut TestAppContext) {
+    let mut cfg = config(&[("children.tsx", WIDGET_CHILDREN_APP)]);
+    let mut registry = NativeWidgetRegistry::new();
+    registry
+        .register("ChildHolder", Arc::new(ChildHolderWidget))
+        .unwrap();
+    cfg = cfg.widgets(Arc::new(registry));
+    let runtime = spawn(cfg);
+    let (view, mut cx) = open(app, &runtime, MountSpec::new("children.tsx"));
+    wait_for(&view, &mut cx, "widget renders with child", |view| {
+        view.snapshot()
+            .is_some_and(|snapshot| texts(snapshot).contains(&"inside-animated".to_owned()))
+    });
+    cx.update(|window, app| {
+        let _ = window;
+        let _ = app;
+    });
+    assert_eq!(
+        view.read_with(&cx, |view, _| view.snapshot().map(|snap| snap
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Widget(_)))
+            .count())),
+        Some(1)
+    );
+}

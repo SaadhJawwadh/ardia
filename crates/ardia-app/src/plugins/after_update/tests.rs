@@ -22,11 +22,6 @@ fn shell(runs: &Runs, body: &str) -> Child {
 }
 
 #[cfg(unix)]
-fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-#[cfg(unix)]
 fn read_pid(path: &Path) -> i32 {
     assert!(until(Duration::from_secs(5), || std::fs::read_to_string(
         path
@@ -65,7 +60,7 @@ fn a_command_gives_its_exit_code_and_what_it_left_running_is_ended() {
     );
     let orphan = read_pid(&left);
     assert!(
-        until(Duration::from_secs(2), || !alive(orphan)),
+        crate::plugins::test_processes::pid_gone_within(orphan, Duration::from_secs(2)),
         "the group is ended"
     );
     assert!(started.elapsed() < Duration::from_secs(3));
@@ -352,7 +347,7 @@ fn quitting_ends_what_a_leader_left_behind_after_it_exits_on_term() {
     );
     assert_eq!(waiter.join().unwrap(), Ended::Interrupted);
     assert!(
-        until(Duration::from_secs(2), || !alive(orphan)),
+        crate::plugins::test_processes::pid_gone_within(orphan, Duration::from_secs(2)),
         "the child is killed too"
     );
     assert_eq!(runs.running(), 0);

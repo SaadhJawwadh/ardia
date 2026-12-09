@@ -441,6 +441,27 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
   ardiacore::SetPagesPickDisplayMedia(pagesPick);
 }
 
++ (BOOL)nativeDisplayPicker {
+  return ardiacore::IsNativeDisplayPickerAvailable();
+}
+
++ (void)pickNativeDisplaySource:(BOOL)window
+                     completion:(void (^)(NSString* _Nullable sourceId))completion {
+  ardiacore::PickNativeDisplaySource(
+      window, base::BindOnce(
+                  [](void (^completion)(NSString*), std::string source) {
+                    completion(source.empty() ? nil : base::SysUTF8ToNSString(source));
+                  },
+                  completion));
+}
+
++ (void)closeNativeDisplaySource:(NSString*)sourceId {
+  if (!sourceId.length) {
+    return;
+  }
+  ardiacore::CloseNativeDisplaySource(base::SysNSStringToUTF8(sourceId));
+}
+
 + (NSDictionary<NSString*, NSNumber*>*)desktopCaptureAudio {
   return @{
     @"system" : @(ardiacore::IsDesktopCaptureSystemAudioSupported()),

@@ -12,6 +12,7 @@ use ardia_state::settings::SettingsPatch;
 use serde_json::{Map, Value, json};
 
 use crate::coordinator::AppCoordinator;
+use crate::webkit::tabs::{OPENER_GIVE_UP, OPENER_RETRY};
 
 use super::{
     Broken, Invariant, Lab, LabOptions, Scenario, expect_only, explore, set_offers_webkit,
@@ -690,6 +691,7 @@ fn opener_counts(counts: &Map<String, Value>) -> [u64; 4] {
 fn site_moves_a_tab_a_page_opened_moves_to_webkit_once_no_opener_holds_it_and_one_its_opener_can_reach_stays()
  {
     let (_offered, lab, opener, answers) = streaming_lab(json!({}));
+    let time = lab.hold_time();
     let _ = counts();
     let film = opened_tab(
         &lab,
@@ -698,6 +700,7 @@ fn site_moves_a_tab_a_page_opened_moves_to_webkit_once_no_opener_holds_it_and_on
         &answers,
         &[Opener::NotReady, Opener::Gone],
     );
+    time.advance(&lab, OPENER_RETRY);
     assert!(
         wait_for(&lab, Duration::from_secs(3), |lab| engine_of(lab, &film)
             == PageEngine::Webkit),
@@ -883,7 +886,9 @@ fn site_moves_a_chromium_rule_added_while_the_opener_check_waits_keeps_the_tab_i
 #[test]
 fn site_moves_an_opener_check_the_page_never_answers_counts_dropped_not_kept_for_its_opener() {
     let (_offered, lab, opener, answers) = streaming_lab(json!({}));
+    let time = lab.hold_time();
     let _ = counts();
+    hold_opener_checks(&lab);
     let silent = opened_tab(
         &lab,
         &opener,
@@ -891,6 +896,12 @@ fn site_moves_an_opener_check_the_page_never_answers_counts_dropped_not_kept_for
         &answers,
         &[Opener::NotReady],
     );
+    assert!(
+        !lab.held_replies().is_empty(),
+        "the opener check started on the held clock"
+    );
+    lab.engine.gate().stop_holding();
+    lab.drain();
     let seen = parking_lot::Mutex::new([0u64; 4]);
     let tally = |_: &Lab| {
         let mut seen = seen.lock();
@@ -899,7 +910,13 @@ fn site_moves_an_opener_check_the_page_never_answers_counts_dropped_not_kept_for
         }
         seen[3] > 0
     };
-    assert!(wait_for(&lab, Duration::from_secs(6), tally));
+    time.advance(&lab, OPENER_GIVE_UP - OPENER_RETRY * 2);
+    assert!(
+        !tally(&lab),
+        "the opener check keeps asking while its time isn't up"
+    );
+    time.advance(&lab, OPENER_RETRY * 2);
+    lab.settle_until("the opener check gives up", tally);
     assert_eq!(engine_of(&lab, &silent), PageEngine::Chromium);
     let seen = *seen.lock();
     assert_eq!([seen[2], seen[3]], [0, 1]);

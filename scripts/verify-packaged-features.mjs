@@ -26,7 +26,9 @@ features.md and a screenshot of any page check that failed to --out:
 A check named in KNOWN_GAPS for the platform (an open issue) that fails while the probe got an answer is reported
 as XFAIL and doesn't fail the run; a probe that got no answer (a closed socket, a timeout, no DevTools) is a FAIL
 even then. A known gap that passes is XPASS and fails the run until it leaves KNOWN_GAPS, so a fix can't go
-unnoticed. Every probe shares one deadline (--timeout-seconds) and retries transient DevTools errors within it.
+unnoticed. Every probe shares one deadline (--timeout-seconds) and retries transient DevTools and control errors
+within it; a control error that can't change (unknown_method, bad_request, refused, a closed connection) ends the
+probe at once.
 
 Launch mode starts a hidden scratch instance of --app (ARDIA_BACKGROUND=1, a scratch ARDIA_DATA_DIR, and on Linux a
 scratch HOME and XDG folders so no launcher can open the real profile; the debugging port is ARDIA_REMOTE_DEBUGGING_PORT
@@ -298,8 +300,14 @@ export function fixturePage() {
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-export async function pollUntil(read, { timeoutMs, everyMs = 250, settled = (value) => Boolean(value) }) {
-  const deadline = Date.now() + timeoutMs;
+const PERMANENT_CONTROL_ERRORS = new Set(["unknown_method", "bad_request", "refused", "closed"]);
+
+export const permanentControlError = (error) => PERMANENT_CONTROL_ERRORS.has(error?.code);
+
+const codedError = (message, code) => Object.assign(new Error(message), { code });
+
+export async function pollUntil(read, { timeoutMs, everyMs = 250, settled = (value) => Boolean(value), fatal = () => false, now = Date.now, wait = sleep }) {
+  const deadline = now() + timeoutMs;
   let last;
   let error;
   for (;;) {
@@ -309,10 +317,11 @@ export async function pollUntil(read, { timeoutMs, everyMs = 250, settled = (val
       if (settled(last)) return { value: last, settled: true };
     } catch (problem) {
       last = undefined;
-      error = problem;
+      if (fatal(problem)) return { value: last, settled: false, error: problem };
+      if (!(error && problem?.code === "timeout")) error = problem;
     }
-    if (Date.now() + everyMs > deadline) return { value: last, settled: false, error };
-    await sleep(everyMs);
+    if (now() + everyMs > deadline) return { value: last, settled: false, error };
+    await wait(everyMs);
   }
 }
 
@@ -345,6 +354,7 @@ export function connectControl(path, { connectTimeoutMs = 10_000 } = {}) {
     }, connectTimeoutMs);
     let buffer = "";
     let nextId = 1;
+    let closed = false;
     const pending = new Map();
     socket.setEncoding("utf8");
     socket.on("data", (chunk) => {
@@ -367,6 +377,7 @@ export function connectControl(path, { connectTimeoutMs = 10_000 } = {}) {
       }
     });
     socket.on("close", () => {
+      closed = true;
       for (const waiter of pending.values()) waiter({ error: { code: "closed", message: "the control connection closed" } });
       pending.clear();
     });
@@ -377,22 +388,29 @@ export function connectControl(path, { connectTimeoutMs = 10_000 } = {}) {
     socket.once("connect", () => {
       clearTimeout(timer);
       const call = (method, params = {}, timeoutMs = 20_000) => {
+        if (closed) return Promise.reject(codedError(`${method}: closed - the control connection closed`, "closed"));
         const id = nextId;
         nextId += 1;
         return new Promise((done, fail) => {
           const expiry = setTimeout(() => {
             pending.delete(id);
-            fail(new Error(`${method} got no answer within ${timeoutMs / 1000} s`));
+            fail(codedError(`${method} got no answer within ${timeoutMs / 1000} s`, "timeout"));
           }, timeoutMs);
           pending.set(id, (reply) => {
             clearTimeout(expiry);
-            if (reply.error) fail(new Error(`${method}: ${reply.error.code} - ${reply.error.message}`));
+            if (reply.error) fail(codedError(`${method}: ${reply.error.code} - ${reply.error.message}`, reply.error.code));
             else done(reply.result);
           });
           socket.write(`${JSON.stringify({ id, method, params })}\n`);
         });
       };
-      resolveClient({ call, close: () => socket.destroy() });
+      resolveClient({
+        call,
+        close: () => {
+          closed = true;
+          socket.destroy();
+        },
+      });
     });
   });
 }
@@ -632,7 +650,7 @@ async function checkExtensionsListed({ control, cdpPort, deadline }) {
     const list = await control.call("extensions.list", {}, left(deadline, 30_000));
     const targets = await cdpTargets(cdpPort, deadline).catch(() => null);
     return { list, targets };
-  }, { timeoutMs: left(deadline), everyMs: 1000, settled: (value) => value.targets !== null && judgeExtensionsList(value.list, value.targets).ok });
+  }, { timeoutMs: left(deadline), everyMs: 1000, settled: (value) => value.targets !== null && judgeExtensionsList(value.list, value.targets).ok, fatal: permanentControlError });
   if (!seen.value) return unanswered(`extensions.list didn't answer: ${seen.error?.message ?? "no reply"}`);
   if (seen.value.targets === null) return unanswered(`DevTools' target list didn't answer with a list, so the extensions on the instance couldn't be confirmed (${judgeExtensionsList(seen.value.list, []).detail})`);
   return judgeExtensionsList(seen.value.list, seen.value.targets);
@@ -658,7 +676,7 @@ export async function runFeatureChecks({ control, cdpPort, platform, out, app = 
   try {
     const statusIds = ["adblock.settings", "updates.configured", "copy.platform"];
     const status = statusIds.some(wanted)
-      ? pollUntil(() => control.call("features.status", {}, left(deadline, 20_000)), { timeoutMs: left(deadline), everyMs: 500, settled: statusSettled }).then((settings) => {
+      ? pollUntil(() => control.call("features.status", {}, left(deadline, 20_000)), { timeoutMs: left(deadline), everyMs: 500, settled: statusSettled, fatal: permanentControlError }).then((settings) => {
         if (settings.value) writeFileSync(join(out, "features-status.json"), `${JSON.stringify(settings.value, null, 2)}\n`);
         return settings;
       })
@@ -886,15 +904,15 @@ async function launchScratch(options, scratch) {
     if (exited) throw new Error(`${launcher} exited before opening its control endpoint (${exited.error?.message ?? `code ${exited.code}, signal ${exited.signal}`})`);
     const found = controlEndpoints({ platform: options.platform, attachData: dataDir });
     return options.platform === "windows" ? (found.length ? found : null) : (existsSync(found[0]) ? found : null);
-  }, { timeoutMs: 90_000, everyMs: 250 });
+  }, { timeoutMs: 90_000, everyMs: 250, fatal: () => Boolean(exited) });
   if (!endpoints.settled) throw new Error(endpoints.error?.message ?? `${launcher} opened no control endpoint within 90 s`);
   return endpoints.value;
 }
 
 async function waitStarted(control) {
   await control.call("hello", { protocol: CONTROL_PROTOCOL });
-  const started = await pollUntil(() => control.call("status", {}), { timeoutMs: 60_000, everyMs: 250, settled: (status) => status?.started && status.windows >= 1 });
-  if (!started.settled) throw new Error(`Ardia never reported a started window: ${JSON.stringify(started.value)}`);
+  const started = await pollUntil(() => control.call("status", {}), { timeoutMs: 60_000, everyMs: 250, settled: (status) => status?.started && status.windows >= 1, fatal: permanentControlError });
+  if (!started.settled) throw new Error(`Ardia never reported a started window: ${started.error?.message ?? JSON.stringify(started.value)}`);
 }
 
 export async function main(argv = process.argv.slice(2)) {

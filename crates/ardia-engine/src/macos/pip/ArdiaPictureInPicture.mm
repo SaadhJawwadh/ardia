@@ -333,7 +333,7 @@ BOOL FollowsPinchesFromOtherApps() { return gOtherAppPinchMonitor != nil; }
 
 NSWindow *GrabbedWindow() { return gDragged.window; }
 
-BOOL TabRequestedActivation(ACPiPSource *view, BOOL *fromOtherApp) {
+BOOL TabRequestedActivation(ACPiPSource *view, BOOL chromePictureInPicture, BOOL *fromOtherApp) {
   *fromOtherApp = NO;
   for (NSWindow *window in NSApp.windows)
     if ([ArdiaPiPController forWindow:window].view == view && window.visible) {
@@ -343,7 +343,10 @@ BOOL TabRequestedActivation(ACPiPSource *view, BOOL *fromOtherApp) {
       *fromOtherApp = ActivateApp(@"Back to Tab (Chrome's button)");
       return YES;
     }
-  return NO;
+  if (!chromePictureInPicture || !view.showsDocument) return NO;
+  NoteGesture(@"Back to Tab from the document window");
+  *fromOtherApp = ActivateApp(@"Back to Tab (document window)");
+  return YES;
 }
 
 namespace {
@@ -369,6 +372,7 @@ void LookForDocumentWindow(__weak ACPiPSource *weakView, NSUInteger session, ACP
   if (strongView && found) {
     NoteGesture(@"document window=%ld size=%.0fx%.0f", (long)found.windowNumber, NSWidth(found.frame), NSHeight(found.frame));
     JoinFullScreenSpaces(found);
+    PreventActivation(found);
     InstallZoomMonitor();
     [strongView emit:@"pictureInPicture" payload:[stamp onto:@{@"kind" : @"document", @"active" : @YES, @"fullScreenSpaces" : @(JoinsFullScreenSpaces(found)), @"leftApp" : @(strongView.leftAppInPictureInPicture), @"leftTab" : @(!strongView.seenByUser)}]];
   }

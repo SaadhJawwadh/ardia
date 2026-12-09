@@ -35,7 +35,7 @@ use objc2_metal::{
     MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBufferStatus, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction};
 use parking_lot::{Condvar, Mutex};
 
@@ -498,6 +498,19 @@ pub struct MetalRenderer {
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     frame_tap: Option<frame_tap::FrameTap>,
+}
+
+#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+pub fn wait_until_rendered(frame: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+    frame.waitUntilCompleted();
+    let status = frame.status();
+    if status != MTLCommandBufferStatus::Completed {
+        anyhow::bail!(
+            "the GPU did not render the frame: {status:?}, {:?}",
+            frame.error()
+        );
+    }
+    Ok(())
 }
 
 impl MetalRenderer {
@@ -1348,7 +1361,7 @@ impl MetalRenderer {
         }
 
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        wait_until_rendered(&command_buffer).context("rendering the offscreen frame")?;
 
         Ok(target_texture)
     }
@@ -2944,7 +2957,12 @@ mod tests {
         kCVPixelFormatType_32BGRA,
     };
     use objc2_foundation::{NSObject, NSObjectProtocol};
-    use objc2_metal::MTLCommandBufferStatus;
+
+    fn finished(frame: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>) -> Result<bool> {
+        frame.map_or(Ok(false), |frame| {
+            wait_until_rendered(&frame).map(|()| true)
+        })
+    }
 
     fn scaled_bounds(x: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -3004,7 +3022,8 @@ mod tests {
         renderer.set_deep_color(false)?;
         renderer
             .draw(&scene)
-            .context("the supplied drawable draws")?;
+            .context("the supplied drawable draws")
+            .and_then(|frame| wait_until_rendered(&frame))?;
         assert!(
             renderer.presented_stale_format(),
             "the glow's last deep color drawable still showed after the switch to 8-bit"
@@ -3015,7 +3034,8 @@ mod tests {
         renderer.set_frame_drawable(Some(replacement));
         renderer
             .draw(&scene)
-            .context("the 8-bit replacement drawable draws")?;
+            .context("the 8-bit replacement drawable draws")
+            .and_then(|frame| wait_until_rendered(&frame))?;
         assert!(!renderer.presented_stale_format());
         Ok(())
     }
@@ -3208,7 +3228,7 @@ mod tests {
             .context("allocating a deep color target")?;
         let command_buffer = renderer.encode_scene_into(&scene, &drawn_before_the_switch)?;
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        wait_until_rendered(&command_buffer)?;
         assert_eq!(
             renderer.drawable_format(),
             drawable_pixel_format(false),
@@ -3852,8 +3872,7 @@ mod tests {
         }
         blit.endEncoding();
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
-        assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
+        wait_until_rendered(&command_buffer)?;
 
         let bytes = unsafe {
             slice::from_raw_parts(readback.contents().as_ptr().cast::<u8>(), bytes_per_row * 8)
@@ -4105,8 +4124,8 @@ mod tests {
         scene.finish();
         renderer
             .draw(&scene)
-            .context("the swatch frame")?
-            .waitUntilCompleted();
+            .context("the swatch frame")
+            .and_then(|frame| wait_until_rendered(&frame))?;
 
         let descriptor = MTLTextureDescriptor::new();
         unsafe {
@@ -4153,7 +4172,7 @@ mod tests {
             .commandBuffer()
             .context("a command buffer")?;
         done.commit();
-        done.waitUntilCompleted();
+        wait_until_rendered(&done)?;
         let pixels = read_texture_to_float_image(&target)?;
         let [red, green, blue, _] = pixels.get_pixel(4, 4).0;
         Ok([red, green, blue])
@@ -4222,7 +4241,7 @@ mod tests {
     fn draw_reports_whether_it_submitted_a_frame() -> Result<()> {
         let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
         renderer.update_drawable_size(size(DevicePixels(16), DevicePixels(16)));
-        assert!(renderer.draw(&Scene::default()).is_some());
+        assert!(finished(renderer.draw(&Scene::default()))?);
 
         let bounds = scaled_bounds(0., 16., 16.);
         let mut scene = Scene::default();
@@ -4265,7 +4284,7 @@ mod tests {
             triangle: None,
         });
         glass.finish();
-        assert!(renderer.draw(&glass).is_some());
+        assert!(finished(renderer.draw(&glass))?);
         let is_opaque = |renderer: &MetalRenderer| renderer.layer().unwrap().isOpaque();
         assert!(!is_opaque(&renderer), "glass shows through the layer");
 
@@ -4283,7 +4302,7 @@ mod tests {
             "the glass frame is still on screen, so the layer stays translucent"
         );
 
-        assert!(renderer.draw(&Scene::default()).is_some());
+        assert!(finished(renderer.draw(&Scene::default()))?);
         assert!(
             is_opaque(&renderer),
             "the frame without glass made it opaque"
@@ -4403,7 +4422,7 @@ mod tests {
         assert_eq!(renderer.transaction_presents_handed_off(), 1);
         let rendered = rendered.context("the frame was submitted")?;
         releaser.join().unwrap();
-        rendered.waitUntilCompleted();
+        wait_until_rendered(&rendered)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while presents.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
@@ -4455,7 +4474,7 @@ mod tests {
         assert!(renderer.take_deferred_present().is_none());
         assert!(!deferred.is_ready());
         stall.release();
-        rendered.waitUntilCompleted();
+        wait_until_rendered(&rendered)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while readied.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
@@ -4505,7 +4524,7 @@ mod tests {
             renderer.display_link_mode,
             DisplayLinkMode::Attached { drawable: Some(_) }
         ));
-        renderer.draw(&Scene::default());
+        assert!(finished(renderer.draw(&Scene::default()))?);
         assert!(matches!(
             renderer.display_link_mode,
             DisplayLinkMode::Attached { drawable: None }
@@ -4631,8 +4650,7 @@ mod tests {
         drop(scene);
         drop(renderer);
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
-        assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
+        wait_until_rendered(&command_buffer).unwrap();
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
     }
 

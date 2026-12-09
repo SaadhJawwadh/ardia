@@ -9,6 +9,7 @@ import { withAlpha } from "../../lib/color";
 import { clampedProgress, trayDragDismisses, trayDragOffset, trayExpansionTarget } from "../../lib/trayMotion";
 import { useReduceMotion } from "./contrast";
 import { useCoverFocus } from "./coverFocus";
+import { FabricCatchUp } from "./FabricCatchUp";
 import { MATERIAL_STATE } from "./materialRoles";
 import { useMaterialTheme } from "./materialTheme";
 import { materialBottomBar, materialDuration, materialMotion, materialMove, materialShape, materialSize, materialType } from "./materialTokens";
@@ -339,6 +340,10 @@ export function MaterialSheet({ open, onDismiss, onTapAway, onBack, onHidden, ex
     const lift = liveSheetHeight.value - dockedBarBottom - materialBottomBar.field - dockInset;
     return { transform: [{ translateY: drag.value - lift * shown.value }] };
   });
+  const sheetMotionNow = () => {
+    "worklet";
+    return shown.value + drag.value + expansion.value + liveSheetHeight.value;
+  };
   const grip = (
     <View testID="materialSheetGrip" collapsable={false}>
       <DragHandle onPress={onDismiss} />
@@ -363,6 +368,7 @@ export function MaterialSheet({ open, onDismiss, onTapAway, onBack, onHidden, ex
   const dockedBarFill = dockedBarReserved ? (dockedBarColor ?? (searching ? scheme.surfaceContainerHighest : undefined)) : undefined;
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents={open ? "box-none" : "none"} collapsable={false} importantForAccessibility={open ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!open}>
+      {open ? <FabricCatchUp motion={sheetMotionNow} testID="materialSheetFabricCatchUp" /> : null}
       <Animated.View testID="materialScrim" style={[StyleSheet.absoluteFill, scrim]}>
         <Pressable accessibilityLabel={searching ? "Close Search" : dismissWords.close} style={[StyleSheet.absoluteFill, { backgroundColor: withAlpha(scheme.scrim, MATERIAL_STATE.scrim) }]} onPress={() => {
             onTapAway?.();
@@ -399,8 +405,13 @@ export function MaterialDialog({ title, message, buttons, onDismiss, children }:
   }, []);
   const scrim = useAnimatedStyle(() => ({ opacity: shown.value }));
   const panel = useAnimatedStyle(() => ({ opacity: shown.value, transform: [{ scale: 0.9 + 0.1 * shown.value }] }));
+  const dialogMotionNow = () => {
+    "worklet";
+    return shown.value;
+  };
   return (
     <Portal>
+      <FabricCatchUp motion={dialogMotionNow} testID="materialDialogFabricCatchUp" />
       <Animated.View testID="materialDialogScrim" style={[StyleSheet.absoluteFill, scrim]}>
         <Pressable accessibilityLabel="Dismiss" style={[StyleSheet.absoluteFill, { backgroundColor: withAlpha(scheme.scrim, MATERIAL_STATE.scrim) }]} onPress={onDismiss} />
       </Animated.View>

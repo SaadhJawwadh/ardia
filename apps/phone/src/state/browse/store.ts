@@ -64,13 +64,13 @@ import {
 import { labTrace, traceSlice } from "../../platform/lab";
 import { pictureCaptured, pictureLanded } from "../tabs/pictures";
 import { noteViewMoved, noteWarmPicture } from "../tabs/warmPictures";
-import { deckOrder, findTab, isPrivateOnScreen, isPrivateTab, selectedTab, tabBefore } from "../tabs/tabsState";
+import { deckOrder, findTab, isLastClosed, isPrivateOnScreen, isPrivateTab, selectedTab, tabBefore, type ClosedBy } from "../tabs/tabsState";
 import { setHidesFromRecents } from "../../platform/links";
 import { copyText, pasteForGo } from "../../platform/system";
 import { canCompleteCurrentTabPaste, pasteTap } from "../search/pasteRow";
 import { anyPicturePainted, noteSnapshotPageTop, noteSnapshotShown, pictureKey, picturePainted, whenPicturePainted } from "../../lib/shownSnapshots";
 import { DECK_PULL } from "../../lib/deckPull";
-import { tabWords } from "../../lib/sharedWords";
+import { actionWords, tabWords } from "../../lib/sharedWords";
 import { runOnJS, runOnUI } from "react-native-reanimated";
 import { showToast } from "../toasts/store";
 import { PRIVATE_PAGES_UNAVAILABLE, refuseIncognito } from "../tabs/privatePages";
@@ -83,7 +83,7 @@ import { dropEarlyStandby } from "../search/standbyReveal";
 import { beginInteraction, cutInteraction, INTERACTION_WINDOW_MS, markNextUiFrame, markTiming } from "../app/interactionPerf";
 import { refreshHiddenDeck, wantDeckStandby } from "./deckStandby";
 import { sendDeckCommand } from "./deckCommands";
-import { countUsage, reportLaunchPage } from "../telemetry/telemetry";
+import { countTabUndo, countUsage, reportLaunchPage } from "../telemetry/telemetry";
 import { startBrowseForMe } from "../browseForMe/store";
 import { rememberPageTones, restorePageTones } from "../pages/toneMemory";
 import { followColorInWidgets } from "../settings/widgetColor";
@@ -1106,8 +1106,34 @@ export function stayIncognito() {
 }
 
 export function closeAllFromDeck() {
-  closeEveryTab();
+  const space = currentTabs().spaces.current;
+  const closed = closeEveryTab();
   leaveDeckIfEmpty();
+  if (closed) offerUndoCloseAll(closed, space);
+}
+
+function offerUndoCloseAll(closed: ClosedBy, space: string | null) {
+  showToast({
+    key: "closedAll",
+    title: tabWords.closedTabs(closed.count),
+    icon: "checkmark",
+    action: { label: actionWords.undo, run: () => undoCloseAll(closed.id, space) },
+  });
+}
+
+function undoCloseAll(closed: number, space: string | null) {
+  if (!isLastClosed(currentTabs(), closed)) return;
+  const incognito = useTabs.getState().incognito;
+  if (space !== null && currentTabs().spaces.current !== space) pickSpace(space);
+  const tab = reopenClosedTab(closed);
+  if (!tab) return;
+  countTabUndo("close_all", incognito);
+  if (useBrowse.getState().surface === "browsing") openTab(tab.id);
+  else {
+    setIncognito(false);
+    useBrowse.setState({ sheet: null });
+    void showDeck();
+  }
 }
 
 export const leaveIncognito = () => closePrivateTabs();

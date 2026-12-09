@@ -12,6 +12,14 @@ pub struct Capabilities {
     pub net: Option<Vec<String>>,
     pub tabs: bool,
     pub browser: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub state: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub engine: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ardia_data: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_access: bool,
     pub cdp: bool,
     pub secrets: bool,
     pub clipboard: bool,
@@ -92,6 +100,10 @@ pub(super) fn read_capabilities(value: Option<&Value>, problems: &mut Vec<String
         "net",
         "tabs",
         "browser",
+        "state",
+        "engine",
+        "ardiaData",
+        "fullAccess",
         "cdp",
         "storage",
         "theme",
@@ -132,27 +144,46 @@ pub(super) fn read_capabilities(value: Option<&Value>, problems: &mut Vec<String
             })
             .collect(),
     };
+    let full_access = flag(caps, "fullAccess", problems);
+    let mut process = caps
+        .get("process")
+        .and_then(|value| details(value, "process", problems));
+    let mut fs = caps
+        .get("fs")
+        .and_then(|value| details(value, "fs", problems));
+    let mut net = caps
+        .get("net")
+        .and_then(|value| details(value, "net", problems));
+    if full_access {
+        if process.is_none() {
+            process = Some(Vec::new());
+        }
+        if fs.is_none() {
+            fs = Some(Vec::new());
+        }
+        if net.is_none() {
+            net = Some(Vec::new());
+        }
+    }
     Capabilities {
-        process: caps
-            .get("process")
-            .and_then(|value| details(value, "process", problems)),
-        fs: caps
-            .get("fs")
-            .and_then(|value| details(value, "fs", problems)),
-        net: caps
-            .get("net")
-            .and_then(|value| details(value, "net", problems)),
-        tabs: flag(caps, "tabs", problems),
-        browser: flag(caps, "browser", problems),
-        cdp: flag(caps, "cdp", problems),
-        secrets: flag(caps, "secrets", problems),
-        clipboard: flag(caps, "clipboard", problems),
-        worker: flag(caps, "worker", problems),
-        shortcuts: flag(caps, "shortcuts", problems),
-        chrome: flag(caps, "chrome", problems),
-        ui_overrides: flag(caps, "uiOverrides", problems),
-        window_root: flag(caps, "windowRoot", problems),
-        tab_viewport: flag(caps, "tabViewport", problems),
+        process,
+        fs,
+        net,
+        tabs: full_access || flag(caps, "tabs", problems),
+        browser: full_access || flag(caps, "browser", problems),
+        state: full_access || flag(caps, "state", problems),
+        engine: full_access || flag(caps, "engine", problems),
+        ardia_data: full_access || flag(caps, "ardiaData", problems),
+        full_access,
+        cdp: full_access || flag(caps, "cdp", problems),
+        secrets: full_access || flag(caps, "secrets", problems),
+        clipboard: full_access || flag(caps, "clipboard", problems),
+        worker: full_access || flag(caps, "worker", problems),
+        shortcuts: full_access || flag(caps, "shortcuts", problems),
+        chrome: full_access || flag(caps, "chrome", problems),
+        ui_overrides: full_access || flag(caps, "uiOverrides", problems),
+        window_root: full_access || flag(caps, "windowRoot", problems),
+        tab_viewport: full_access || flag(caps, "tabViewport", problems),
         webview,
         private_windows: flag(caps, "privateWindows", problems),
         extensions: flag(caps, "extensions", problems),

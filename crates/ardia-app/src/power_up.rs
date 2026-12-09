@@ -263,9 +263,9 @@ mod metal {
     use objc2::runtime::ProtocolObject;
     use objc2_foundation::NSString;
     use objc2_metal::{
-        MTLBlendFactor, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-        MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin,
-        MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+        MTLBlendFactor, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+        MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction,
+        MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
         MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSize,
         MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
     };
@@ -274,6 +274,26 @@ mod metal {
     type Queue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
     type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
     type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+
+    static DRAWING: Mutex<()> = Mutex::new(());
+    static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    const EXIT_WAIT: Duration = Duration::from_secs(2);
+
+    pub(super) fn last_frame_drawn() -> Option<parking_lot::MutexGuard<'static, ()>> {
+        DRAWING.try_lock_for(EXIT_WAIT)
+    }
+
+    pub(super) extern "C" fn stop_drawing_once_the_gpu_is_done() {
+        EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(last_frame_drawn());
+    }
+
+    fn finish_the_gpu_frame_before_exit() {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| unsafe {
+            libc::atexit(stop_drawing_once_the_gpu_is_done);
+        });
+    }
 
     pub(super) const OLD_DRAWABLE: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
     const WORKING: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
@@ -327,6 +347,7 @@ mod metal {
 
     impl Renderer {
         pub(super) fn new() -> Option<Self> {
+            finish_the_gpu_frame_before_exit();
             let device = MTLCreateSystemDefaultDevice()?;
             let queue = device.newCommandQueue()?;
             let library = device
@@ -385,9 +406,13 @@ mod metal {
                 )
             };
             encoder.endEncoding();
+            let _drawing = DRAWING.lock();
+            if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
             buffer.commit();
             buffer.waitUntilCompleted();
-            Some(())
+            (buffer.status() == MTLCommandBufferStatus::Completed).then_some(())
         }
     }
 
@@ -1458,6 +1483,60 @@ mod glow_timing {
         rendered_ahead(key);
         drop(one);
         intruder.join().expect("the window test's frame returns");
+    }
+
+    #[test]
+    fn a_pass_waits_while_an_exit_waits_out_the_frame_on_the_gpu() {
+        let request = request("glow-exit");
+        let unheld = Instant::now();
+        assert!(metal::delivered_page_image(&request, 0.5).is_some());
+        let held_back = (unheld.elapsed() * 4).max(Duration::from_millis(500));
+
+        let exiting = metal::last_frame_drawn().expect("the frame on the GPU finished");
+        let (drew, drawn) = std::sync::mpsc::channel();
+        let renderer = std::thread::spawn(move || {
+            let _ = drew.send(metal::delivered_page_image(&request, 0.5).is_some());
+        });
+        assert!(
+            drawn.recv_timeout(held_back).is_err(),
+            "a frame reached the GPU while the process was exiting"
+        );
+        drop(exiting);
+        assert_eq!(drawn.recv_timeout(RENDER_DEADLINE), Ok(true));
+        renderer.join().expect("the held back frame draws");
+    }
+
+    const AFTER_EXIT: &str = "ARDIA_POWER_UP_AFTER_EXIT";
+
+    #[test]
+    fn no_glow_pass_reaches_the_gpu_once_the_exit_hook_ran() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "power_up::glow_timing::after_exit_case",
+                "--test-threads=1",
+            ])
+            .env(AFTER_EXIT, "1")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&ran.stdout).into_owned()
+            + &String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{report}");
+        assert!(report.contains("1 passed"), "{report}");
+    }
+
+    #[test]
+    fn after_exit_case() {
+        if std::env::var_os(AFTER_EXIT).is_none() {
+            return;
+        }
+        let request = request("glow-after-exit");
+        assert!(metal::delivered_page_image(&request, 0.5).is_some());
+        metal::stop_drawing_once_the_gpu_is_done();
+        assert!(
+            metal::delivered_page_image(&request, 0.5).is_none(),
+            "a glow pass reached the GPU after the exit hook ran"
+        );
     }
 
     #[test]

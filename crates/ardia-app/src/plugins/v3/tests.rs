@@ -57,6 +57,19 @@ impl V3Env for StoreEnv {
         Some(Box::new(subscription))
     }
 
+    fn watch_updates(&self, changed: super::env::UpdateWatcher) -> Option<Guard> {
+        let subscription = self.store.subscribe(
+            ardia_state::Interest::Topics(ardia_state::Topics::ALL),
+            move |update| {
+                changed(super::env::StateUpdate {
+                    state: Arc::clone(&update.state),
+                    history_deleted_profiles: update.changes.history_deleted_profiles.clone(),
+                });
+            },
+        );
+        Some(Box::new(subscription))
+    }
+
     fn dispatch(&self, action: Action) -> Result<Option<TabId>, String> {
         self.store
             .dispatch(action)
@@ -248,14 +261,7 @@ fn manifest(id: &str, caps: Value) -> Value {
 
 #[cfg(unix)]
 fn group_gone(pgid: i32) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if unsafe { libc::killpg(pgid, 0) } != 0 {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    false
+    crate::plugins::test_processes::group_gone_within(pgid, Duration::from_secs(10))
 }
 
 #[test]
@@ -1588,4 +1594,280 @@ fn bundled_extension_permissions_are_reviewed_and_page_access_is_revocable() {
     world.manager.discover();
     assert_ne!(world.shown("page-access"), reviewed);
     assert!(!world.manager.disclosures()[0].is_on(AccessToggle::Enabled));
+}
+
+#[test]
+fn full_access_exposes_state_engine_storage_workers_data_dir_and_live_audit() {
+    let world = World::new();
+    world
+        .env
+        .store
+        .dispatch(Action::CreateProfileAs {
+            id: ardia_state::ProfileId::new("p1"),
+            name: "P1".into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap();
+    let sample_data = world.data.path().join("SessionBackup.json");
+    std::fs::write(&sample_data, r#"{"saved":true}"#).unwrap();
+    let grants_file = world
+        .data
+        .path()
+        .join(super::grants::GRANTS_FOLDER)
+        .join(super::grants::GRANTS_FILE);
+    std::fs::create_dir_all(grants_file.parent().unwrap()).unwrap();
+    std::fs::write(&grants_file, "{}").unwrap();
+
+    world.plugin(
+        "power-plugin",
+        manifest("power-plugin", json!({ "fullAccess": true })),
+        &[
+            (
+                "worker.ts",
+                r#"
+import { message, post } from "ardia/worker/self";
+import { snapshot, changed } from "ardia/state";
+import { append, readFile } from "ardia/storage";
+let sawStateEvent = false;
+changed.on(() => {
+  if (!sawStateEvent) {
+    sawStateEvent = true;
+    post({ stateEvent: true });
+  }
+});
+message.on(async (msg: any) => {
+  if (msg?.run) {
+    const snap: any = snapshot({ include: ["windows", "tabs"] });
+    await append("journal.log", "tick-1\n", { profile: "p1" });
+    const text = await readFile("journal.log", { profile: "p1" });
+    post({
+      hasWindows: typeof snap.windows === "object",
+      journal: text,
+    });
+  }
+});
+"#,
+            ),
+            (
+                "main.ts",
+                r#"
+import { snapshot, windowLayout } from "ardia/state";
+import { methods } from "ardia/browser";
+import { open } from "ardia/tabs";
+import { paths, readText } from "ardia/fs";
+import { set, get, listFiles } from "ardia/storage";
+import { start, post, message } from "ardia/worker";
+
+async function run() {
+  const snap: any = snapshot({ include: ["windows", "tabs", "settings"] });
+  const layout: any = windowLayout();
+  const catalog = methods();
+  const hasSplits = catalog.some((m: any) => m.name === "splits.list");
+  const hasSettings = catalog.some((m: any) => m.name === "settings.get");
+  const dirs = paths();
+  let backupOk = false;
+  let grantsBlocked = false;
+  if (dirs.dataDir) {
+    const backup = await readText(`${dirs.dataDir}/SessionBackup.json`);
+    backupOk = backup.includes("saved");
+    try {
+      await readText(`${dirs.dataDir}/PluginsV3/grants.json`);
+    } catch {
+      grantsBlocked = true;
+    }
+  }
+  await set("scoped", "ok", { profile: "p1" });
+  const scoped = await get("scoped", { profile: "p1" });
+  let unknownProfileBlocked = false;
+  try {
+    await set("bad", "nope", { profile: "ghost-profile" });
+  } catch {
+    unknownProfileBlocked = true;
+  }
+  const worker = await start("worker.ts");
+  let workerRunOk = false;
+  let workerEventOk = false;
+  async function maybeFinish() {
+    if (!workerRunOk || !workerEventOk) return;
+    const files = await listFiles({ profile: "p1" });
+    await set("result", {
+      hasWindows: Object.keys(snap.windows || {}).length > 0,
+      hasLayoutTabs: Array.isArray(layout.tabs),
+      hasSplits,
+      hasSettings,
+      backupOk,
+      grantsBlocked,
+      scoped,
+      unknownProfileBlocked,
+      workerOk: workerRunOk && workerEventOk,
+      files,
+    });
+  }
+  message.on(async (ev: any) => {
+    if (ev?.data?.stateEvent) {
+      workerEventOk = true;
+      await maybeFinish();
+      return;
+    }
+    if (ev?.data?.hasWindows === true && ev?.data?.journal === "tick-1\n") {
+      workerRunOk = true;
+      await open("https://example.com");
+      await maybeFinish();
+    }
+  });
+  post(worker.id, { run: true });
+}
+void run();
+"#,
+            ),
+        ],
+    );
+
+    let card = world.manager.disclosures().remove(0);
+    assert!(
+        card.items
+            .iter()
+            .any(|item| item.blast == ardia_ui::plugins::disclosure::Blast::Engine)
+    );
+    assert!(card.toggle(AccessToggle::ArdiaData).is_some_and(|t| !t.on));
+    assert!(card.toggle(AccessToggle::Engine).is_some_and(|t| !t.on));
+
+    world.approve("power-plugin");
+    assert_eq!(
+        world
+            .manager
+            .set_grant("power-plugin", AccessToggle::ArdiaData, true),
+        Ok(true)
+    );
+    assert_eq!(
+        world
+            .manager
+            .set_grant("power-plugin", AccessToggle::Engine, true),
+        Ok(true)
+    );
+    world.manager.reconcile("power-plugin").unwrap();
+
+    let result = world.wait_for_storage("power-plugin", "result");
+    assert_eq!(
+        result,
+        json!({
+            "hasWindows": true,
+            "hasLayoutTabs": true,
+            "hasSplits": true,
+            "hasSettings": true,
+            "backupOk": true,
+            "grantsBlocked": true,
+            "scoped": "ok",
+            "unknownProfileBlocked": true,
+            "workerOk": true,
+            "files": ["journal.log"],
+        })
+    );
+
+    let mut meter = super::inspector::proc_stats::CpuMeter::default();
+    let app_report = super::inspector::report::report(&world.manager, &mut meter, Instant::now());
+    let plugin_report = app_report
+        .plugins
+        .iter()
+        .find(|row| row.id == "power-plugin")
+        .expect("power-plugin report");
+    for domain in ["state", "browser", "fs"] {
+        assert!(
+            plugin_report
+                .access_counts
+                .iter()
+                .any(|row| row.domain == domain && row.calls > 0),
+            "expected live audit counts for {domain}: {:?}",
+            plugin_report.access_counts
+        );
+    }
+    assert!(!plugin_report.access_log.is_empty());
+    world.manager.shutdown();
+}
+
+#[test]
+fn durable_event_journal_catches_up_after_downtime_and_wipes_deleted_profile_storage() {
+    let world = World::new();
+    let extra_profile = ardia_state::ProfileId::new("work-temp");
+    world
+        .env
+        .store
+        .dispatch(Action::CreateProfileAs {
+            id: extra_profile.clone(),
+            name: "Work Temp".into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap();
+    world
+        .env
+        .store
+        .dispatch(Action::NewTab {
+            window: world.window.clone(),
+            tab: NewTab {
+                url: Some("https://missed-while-offline.example/page".into()),
+                ..NewTab::default()
+            },
+        })
+        .unwrap();
+
+    world.plugin(
+        "catchup-plugin",
+        manifest("catchup-plugin", json!({ "state": true })),
+        &[(
+            "main.ts",
+            r#"
+import { eventsSince, latestCursor, apiVersion } from "ardia/state";
+import { set } from "ardia/storage";
+
+async function run() {
+  const missed: any = eventsSince(0, { types: ["navigation"] });
+  const urls = (missed.events || []).map((e: any) => e?.payload?.url);
+  await set("secret", "to-be-wiped", { profile: "work-temp" });
+  await set("caughtUp", {
+    apiVersion: apiVersion(),
+    latestCursor: latestCursor(),
+    sawOfflineNav: urls.includes("https://missed-while-offline.example/page"),
+  });
+}
+void run();
+"#,
+        )],
+    );
+
+    let card = world.manager.disclosures().remove(0);
+    assert!(
+        card.items
+            .iter()
+            .any(|item| item.detail.contains("per-profile plugin storage is wiped")),
+        "disclosure must explain local history copy and profile wipe: {:?}",
+        card.items
+    );
+    world.approve("catchup-plugin");
+    world.manager.enable("catchup-plugin").unwrap();
+
+    let caught = world.wait_for_storage("catchup-plugin", "caughtUp");
+    assert_eq!(caught["apiVersion"], json!(1));
+    assert_eq!(caught["sawOfflineNav"], json!(true));
+    assert!(caught["latestCursor"].as_u64().unwrap_or(0) >= 1);
+
+    let profile_dir = super::host::storage::storage_dir(world.data.path(), "catchup-plugin")
+        .join("profiles")
+        .join("work-temp");
+    assert!(profile_dir.is_dir(), "per-profile storage should exist");
+
+    world
+        .env
+        .store
+        .dispatch(Action::DeleteProfile {
+            profile: extra_profile,
+        })
+        .unwrap();
+    world.manager.flush_journal();
+    assert!(
+        !profile_dir.exists(),
+        "host must automatically wipe per-profile plugin storage when a profile is deleted"
+    );
+    world.manager.shutdown();
 }

@@ -269,9 +269,7 @@ pub fn decode_bridge_value(event: &Value) -> Option<EngineEvent> {
         "continueActivity" => EngineEvent::ContinuedActivity {
             url: Some(text(event, "url")).filter(|url| !url.is_empty())?,
         },
-        "reopen" => EngineEvent::DockReopen {
-            has_visible_windows: flag(event, "visible"),
-        },
+        "reopen" => EngineEvent::DockReopen,
         "openWindow" => EngineEvent::WindowRequested,
         "menuCommand" => EngineEvent::MenuCommand {
             command: text(event, "command"),

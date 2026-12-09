@@ -55,9 +55,11 @@ over a config folder with the same id. The id must equal the folder name.
 ## Access Disclosure Card and grants
 
 Settings › Plugins › Plugin Access shows one card per manifest 3 plugin, grouped by blast radius
-(Subprocesses, Filesystem, Network, CDP DevTools, Browser & Tabs, Chrome & Window Overrides,
-WebView Origins, Secrets & Clipboard), with toggles: Enabled, Private Windows, Subprocesses,
-UI Overrides, Replace the Whole Window, Show Tabs in Its Panels, Show Its Web Pages.
+(Subprocesses, Filesystem, Network, CDP DevTools, Engine & Browser State, Browser & Tabs, Chrome &
+Window Overrides, Extensions & Page Scripts, WebView Origins, Secrets & Clipboard), with toggles:
+Enabled, Private Windows, Subprocesses, Ardia Data & Config, Engine Services, UI Overrides, Replace
+the Whole Window, Show Tabs in Its Panels, Show Its Web Pages, Chrome Extensions, Page Scripts and
+Styles.
 
 - Nothing runs until the user turns **Enabled** on. Approval records a hash of the plugin's id,
   name, description and declared capabilities; when a new version asks for more or renames itself,
@@ -68,27 +70,83 @@ UI Overrides, Replace the Whole Window, Show Tabs in Its Panels, Show Its Web Pa
   change at a time, so a quick off and on never leaves an enabled plugin stopped. A grant that
   can't be saved is shown on the card and never kept; turning off still stops the plugin and says
   the change won't last past a restart.
-- Subprocesses and UI Overrides start on with approval when declared. Window Root, Tab Viewport,
-  WebView Origins and Private Windows need their own explicit grant, and only exist when declared.
-- Grants live in `<data>/PluginsV3/grants.json`.
+- `capabilities.fullAccess: true` is a shorthand that requests full browser access across state,
+  engine, browser, tabs, filesystem, Ardia data/config, network, subprocesses, CDP, secrets,
+  clipboard, workers, shortcuts, chrome, UI overrides, windowRoot, and tabViewport. High-blast-radius
+  toggles (Subprocesses, Ardia Data & Config, Engine Services, Window Root, Tab Viewport, WebView
+  Origins, Private Windows) always require their own explicit grant.
+- Grants live in `<data>/PluginsV3/grants.json` (the grant ledger stays write-protected from plugins
+  even when Ardia Data & Config is granted).
 
 ## Host modules
 
 | Module | What it does |
 | --- | --- |
 | `ardia/process` | `spawn(command, args, { cwd, env, pty, cols, rows })`, `write`, `closeStdin`, `kill`, `resize`, `list`; events `output`, `exit`. Login `PATH`. Process groups + watchdog (macOS, Linux; plus `PR_SET_PDEATHSIG` on Linux), `KILL_ON_JOB_CLOSE` job objects (Windows). PTY on macOS and Linux. |
-| `ardia/fs` | `readText`, `readBase64`, `writeText`, `writeBase64`, `stat`, `exists`, `readDir`, `mkdir`, `remove`, `rename`, `watch`/`unwatch` (event `changed`). Relative paths resolve inside the plugin's storage folder. |
-| `ardia/net` | Streaming `fetch` (events `chunk`, `end`), `websocket` (events `message`, `close`), `connect` to TCP or Unix sockets (events `data`, `closed`), `send`, `close`. |
-| `ardia/storage` | `get`, `set`, `remove`, `keys`, `clear` in `<data>/PluginStorage/<id>/kv.json` (4 MB). |
+| `ardia/fs` | `paths`, `readText`, `readBase64`, `writeText`, `writeBase64`, `stat`, `exists`, `readDir`, `mkdir`, `remove`, `rename`, `watch`/`unwatch` (event `changed`). Relative paths resolve inside the plugin's storage folder. With `capabilities.ardiaData` granted, reaches `<data>` and `<config>` while keeping `PluginsV3`, `Plugins`, `<config>/plugins`, `PluginExtensions`, `ProgramsV3`, `OfficialPlugins`, and other plugins' `PluginStorage` protected. |
+| `ardia/net` | Streaming `fetch` (events `chunk`, `end`), `websocket` (events `message`, `closed`), `connect` to TCP or Unix sockets (events `data`, `closed`), `send`, `close`. |
+| `ardia/storage` | Per-profile (validated against existing browser profiles) or global KV (`get`, `set`, `remove`, `keys`, `clear`, up to 64 MB per store) plus private file and append-log APIs (`readFile`, `writeFile`, `append`, `listFiles`, `removeFile`, `path`, up to 256 MB per scope, 512 MB total per plugin) under `<data>/PluginStorage/<id>/` with private permissions. When a profile is deleted, Ardia automatically wipes `<data>/PluginStorage/<id>/profiles/<profile>/` for every plugin. Local-only and excluded from Ardia Sync by default. |
 | `ardia/secrets` | `get`, `set`, `remove`, `keys` in the system keychain under `v3.<id>`, a name no manifest 2 plugin can take; in memory for hidden and scratch instances. |
 | `ardia/clipboard` | `readText`, `writeText`; a private clipboard for hidden and scratch instances. |
-| `ardia/worker` | `start(module)`, `post`, `terminate`; event `message`. Inside a worker: `ardia/worker/self` `post` and event `message`. |
-| `ardia/tabs` | `active`, `list`, `open`, `activate`, `close`, `navigate`; events `activeChanged`, `opened`, `updated`, `closed`, diffed from each store commit. Private windows only with the Private Windows grant, which also lets the plugin's docks and shortcuts work there; without it a private window shows none of its panels and its shortcuts pass through. |
-| `ardia/browser` | `call(method, params)` over an allow-list of control methods, `windows()`. `tabs.snapshot` and `tabs.waitSettled` read page contents, so they also need `cdp`, which the card discloses as page contents. |
-| `ardia/cdp` | `attach(tabId)`, `send`, `detach`; events `event`, `detached`. Never private tabs, and never local files: sessions open with `localFiles: false`, and file-reaching methods (`DOM.setFileInputFiles`, download behavior, `FileSystem.*`, loading `file:` URLs) are refused. |
+| `ardia/worker` | `start(module)`, `post`, `terminate`; event `message`. Workers run with a 512 MB heap, 10 s turn budget, and 16 MB messages, and can import `ardia/worker/self`, `ardia/storage`, `ardia/process`, `ardia/fs`, `ardia/net`, `ardia/secrets`, `ardia/clipboard`, `ardia/tabs`, `ardia/browser`, `ardia/state`, and `ardia/engine` (each gated by the plugin's declared capabilities; `ardia/cdp`, `ardia/theme`, `ardia/shortcuts`, and `ardia/chrome` run on the main plugin VM). |
+| `ardia/state` | `snapshot({ include })`, `windowLayout(windowId?)`, `eventsSince(cursor?, { limit, types })`, `latestCursor()`, `apiVersion()`; events `changed`, `historyDeleted`, `profileDeleted`. Exposes full browser state (windows, tabs, groups, folders, splits, profiles, settings, bookmarks, history, downloads, closed tabs) filtered by the Private Windows grant, plus a durable host-maintained event journal (`<data>/PluginsV3/event-journal.jsonl`, non-private windows only) for catch-up across plugin restarts, crashes, hot reloads, and Safe Mode. Clearing a profile's history or deleting a profile purges prior `navigation` entries for that profile from the journal. |
+| `ardia/engine` | `call(service, args, { profile })`, `profiles()`. Calls allow-listed Chromium and WebKit engine services when the Engine Services grant is on (`ac_extension*` services also require `extensions`, private profiles require `privateWindows`, and `ac_cli_*` page/DevTools services, download-folder overrides, password, autofill, cookie, local-storage, site-permission, and file services are refused — use `ardia/cdp` and `ardia/browser` for page access). |
+| `ardia/tabs` | `active`, `list`, `open`, `activate`, `close`, `navigate`, `restoreLayout`; events `activeChanged`, `opened`, `updated`, `closed`, with full tab metadata (pin kind, home URL, group, split, order, favicon, audio, mute, discard, back/forward, unread count). |
+| `ardia/browser` | `call(method, params)` across Ardia's control catalog, `methods()`, `windows()`. Page-reading/driving methods (`tabs.snapshot`, `tabs.pageDelta`, `tabs.networkDelta`, `tabs.act`, `tabs.waitSettled`, `tabs.hitTest`, `tabs.click`, `tabs.screenshot`, `tabs.diagnostics`, `tabs.input`, `tabs.setInterceptors`, `tabs.getInterceptors`, `tabs.answerDialog`, `offscreen`) require `cdp`, `extensions.*` requires `extensions`, `downloads.open`/`downloads.reveal` require `process`, and `files.*`, `passwords.*`, `autofill.*`, `permissions.*`, `sites.set`/`sites.reset`, `downloads.setSettings`/`downloads.keep`, `devtools.*` (use `ardia/cdp`), and `test.*` are excluded. |
+| `ardia/cdp` | `attach(tabId)`, `send`, `detach`; events `event`, `detached`. |
 | `ardia/theme` | `current`, `isDark`; event `changed`. |
 | `ardia/shortcuts` | `register(command, keys, { when })`, `unregister`; event `fired`. Chords must start with Cmd, Ctrl, Alt or a function key. |
 | `ardia/chrome` | `registerSlot`, `registerDock`, `unregister`, `commands`, `notify`; event `command`. |
+
+## Chrome slots that render
+
+A slot entry must name its `slot`; `mode` defaults to `append`. These slots are composed into a
+window today:
+
+- `window.root`, `content.overlay`, and `dock.left`, `dock.right`, `dock.top`, `dock.bottom`.
+- `sidebar.tabRow`, once per tab row in the vertical sidebar.
+- `sidebar.footer`, at the bottom of the vertical sidebar, docked or floating, with or without the
+  Arc address field. While a contribution is shown, the footer grows by one 41 pt band and the tab
+  list shrinks to match. `prepend` and `append` views sit above or below the profile switcher,
+  `wrap` and `replace` get the stock footer as their inner element, and anything taller than the
+  footer is clipped: a view cannot paint outside the footer, while the profile switcher's name
+  tooltips still draw whole above it. With no contribution the footer is unchanged.
+- `sidebar.root` and `tabStrip.root`, as `NativeSlot` portals inside a replaced `window.root`.
+
+The other declared slots are accepted but not rendered yet (#8079).
+
+## Runtime, timers, media and widgets
+
+- Main VMs run with a 256 MB heap and 500 ms turn budget; workers run with 512 MB and 10 s.
+- `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, `requestAnimationFrame`,
+  `cancelAnimationFrame`, and `performance.now()` are built into the JS runtime and wake the worker
+  thread cleanly without polling when idle.
+- `<img src="..." />` accepts bundled relative paths, `data:<mime>;base64,...` inline images up to
+  4 MiB (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `image/svg+xml`,
+  `image/bmp`, `image/x-icon`, `image/vnd.microsoft.icon`, `image/ico`), `http(s)://` URLs (gated
+  by `capabilities.net` and any declared host allow-list, bounded to 16 MiB with same-host
+  redirects only and a 30 s deadline), and `file://` / local paths (gated by `capabilities.fs` or
+  `ardiaData` and the protected-path guard, opened once and read with a 16 MiB cap). All plugin
+  images are checked to at most 8192×8192 / 16 MP decoded and share a 128 MiB per-plugin decoded
+  raster budget.
+- Standard native widgets in `ardia/widgets`: `TextInput`, `LiquidGlass`, `VirtualList`, `Markdown`,
+  `TabViewport`, `NativeSlot`, `DockArea`, `WebView`, `Canvas`, `Favicon`, `Modal`, and `Animated`.
+- `<Animated>` interpolates `x`, `y`, `width`, `height`, `opacity`, and `radius` (`linear`,
+  `ease-out`, `ease-in-out`, or `spring`) directly on GPUI's render thread at native frame rate
+  around its children without per-frame JS turns.
+
+## Versioning, deletion guarantees, and sync
+
+- **API versioning:** `plugin.json` accepts `"apiVersion": 1` (default `1`), matching
+  `state.apiVersion()`. Additive methods and properties ship under `apiVersion: 1`; breaking changes
+  require a major bump and clear manifest error rather than silent runtime breakage.
+- **Deletion guarantees:** Plugins with state/browser/tab access carry a disclosure notice that they
+  may keep their own local copy of browser data they read. Clearing history emits `historyDeleted`
+  and purges prior `navigation` entries for that profile from the host event journal; deleting a
+  profile emits `profileDeleted`, purges the journal, and causes the host to immediately delete
+  `<data>/PluginStorage/<id>/profiles/<profile>/` across all plugins.
+- **Sync policy:** Plugin storage (`<data>/PluginStorage/`) and the plugin event journal
+  (`<data>/PluginsV3/event-journal.jsonl`) are local-only and excluded from Ardia Sync by default.
 
 ## Bundled extensions and page scripts
 
@@ -124,6 +182,8 @@ every 500 ms and shows, for each manifest 3 plugin:
 - **Slots & docks**: every slot contribution and dock panel it owns. Hovering a row outlines that
   contribution in the live chrome; **Mute** hides that one contribution without stopping the plugin.
 - **Extensions**, matched **userscripts and userstyles**, and the number of live bridge clients.
+- **Access activity**: live per-domain call counts (`state`, `browser`, `engine`, `tabs`, `fs`,
+  `net`, `process`, `cdp`) and the newest 128 observed calls with timestamps.
 - **Console**: the newest 200 `console.*` lines (2 KB each) and **view render time**: last, average
   and peak milliseconds per view, measured where the shell materializes it.
 - **Reload** (with the last reload's duration), **Disable**, and **Safe Mode** / **Exit Safe Mode**.

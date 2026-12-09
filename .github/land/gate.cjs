@@ -11,14 +11,12 @@ const GREPTILE_CHECK = "Greptile Review";
 const HOLD = "hold";
 const LAND = "land";
 const GREPTILE_WAIVED = "greptile-waived";
-const VISUAL_PROOF_WAIVED = "visual-proof-waived";
 const UNVOUCHED = "vouch:unvouched";
 const DENOUNCED = "vouch:denounced";
 const LABEL_SPECS = [
   { name: LAND, color: "0e8a16", description: "The author says this PR is done: the Land gate may pass and auto-merge may land it" },
   { name: HOLD, color: "d93f0b", description: "Don't merge yet: the Land gate fails while this label is on" },
   { name: GREPTILE_WAIVED, color: "ededed", description: "Land without a Greptile review of the head" },
-  { name: VISUAL_PROOF_WAIVED, color: "ededed", description: "Land a change to UI files without before/after screenshots or a video" },
 ];
 const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"]);
 const FAILED_STATES = new Set(["FAILURE", "ERROR"]);
@@ -52,6 +50,9 @@ const UI_AREAS = [
   { prefix: "apps/phone/assets/", kinds: /\.(?:png|jpe?g|webp|gif|svg|ttf|otf)$/ },
   { prefix: "apps/phone/ios/", kinds: /\.(?:swift|storyboard|xib|png|jpe?g|webp|svg)$/ },
   { prefix: "apps/phone/android/", kinds: /\.(?:kt|java|png|jpe?g|webp|svg)$|\/res(?:-system)?\/(?:layout|drawable|values|color|anim|menu|navigation|mipmap|font)[^/]*\/[^/]+\.xml$/ },
+  { prefix: "packages/shaders/src/", kinds: /\.[cm]?[jt]sx?$/, skip: /^packages\/shaders\/src\/generated\// },
+  { prefix: "packages/shaders/assets/", kinds: /\.(?:html|png|jpe?g|webp|gif|avif|svg)$/ },
+  { prefix: "packages/shaders/windows/", kinds: /\.(?:[cm]?[jt]sx?|html|png|jpe?g|webp|gif|avif|svg)$/ },
   { prefix: "apps/site/src/", kinds: /\.(?:astro|[cm]?[jt]sx?|css|svg|png|jpe?g|webp|gif|avif|woff2?|ttf|otf)$/, skip: /^apps\/site\/src\/(?:content\/release-notes\/|pages\/.*\.(?:txt|xml)\.ts$)/ },
 ];
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__|__snapshots__|androidTest)\/|(?:^|\/)tests\.rs$|\.(?:test|spec)\.[^/]+$|_tests?\.rs$|Tests?\.(?:swift|kt|java)$/;
@@ -576,7 +577,6 @@ function isVisualExempt(node) {
 
 function visualFacts(node) {
   if (isVisualExempt(node)) return { state: "exempt" };
-  if (labelNames(node).includes(VISUAL_PROOF_WAIVED)) return { state: "waived" };
   if (!node || typeof node.bodyHTML !== "string") return { state: "unknown", detail: "its rendered description wasn't read" };
   const repoName = (node.baseRepository && node.baseRepository.nameWithOwner) || "";
   const proof = visualProof(node.bodyHTML, repoName);
@@ -618,7 +618,6 @@ function storeVisual(cache, key, entry) {
 async function resolveVisual(github, repo, pull, visualCache) {
   if (!pull || !pull.visual || pull.visual.state !== "lookup") return pull;
   if (isVisualExempt(pull)) return { ...pull, visual: { state: "exempt" } };
-  if (labelNames(pull).includes(VISUAL_PROOF_WAIVED)) return { ...pull, visual: { state: "waived" } };
   if (!shouldPageVisual(pull)) return { ...pull, visual: { state: "unknown", detail: "its changed files past the first page wait until it is vouched and ready to land" } };
   const { proof } = pull.visual;
   const baseOid = pull.baseOid || pull.baseRefOid || "";
@@ -675,17 +674,16 @@ function safeCode(text) {
   return `\`${String(text).replace(/[\r\n\t\x00-\x1f\x7f`]/g, " ")}\``;
 }
 
-function visualReason(visual, waived) {
-  if (waived || (visual && ["shown", "unneeded", "exempt", "waived"].includes(visual.state))) return {};
-  const waiver = `add \`${VISUAL_PROOF_WAIVED}\``;
+function visualReason(visual) {
+  if (visual && ["shown", "unneeded", "exempt"].includes(visual.state)) return {};
   if (!visual || visual.state === "unknown" || visual.state === "lookup") {
     const detail = visual && visual.state === "unknown" ? visual.detail : "its changed files past the first page weren't read";
-    return { wait: `${PROOF_UNCHECKED}: ${detail} (attach a video/screenshots in the PR body, or ${waiver})` };
+    return { wait: `${PROOF_UNCHECKED}: ${detail} (attach a before/after video or screenshots in the PR body)` };
   }
   const named = (visual.files || []).map(safeCode).join(", ");
   const changes = named ? `: it changes ${named}${visual.more ? " and more" : ""}` : "";
-  if (visual.state === "single") return { fail: `${ONE_SIDE}: show before and after with a second screenshot, a video, or Before/After labels in the PR body, or ${waiver}${changes}` };
-  return { fail: `${NO_PROOF} (attach a video/screenshots in the PR body or ${waiver})${changes}` };
+  if (visual.state === "single") return { fail: `${ONE_SIDE}: show before and after with a second screenshot, a video, or Before/After labels in the PR body${changes}` };
+  return { fail: `${NO_PROOF} (attach a before/after video or screenshots in the PR body)${changes}` };
 }
 
 function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], complete = true, labelsComplete = true, suitesComplete = true, issue = null, visual = null }) {
@@ -695,7 +693,7 @@ function evaluate({ isDraft = false, labels = [], contexts = [], suites = [], co
   const closes = issueReason(issue);
   if (closes.fail) failures.push(closes.fail);
   if (closes.wait) waits.push(closes.wait);
-  const shows = visualReason(visual, names.has(VISUAL_PROOF_WAIVED));
+  const shows = visualReason(visual);
   if (shows.fail) failures.push(shows.fail);
   if (shows.wait) waits.push(shows.wait);
   if (names.has(HOLD)) failures.push(`On hold: remove the \`${HOLD}\` label to land`);
@@ -1044,7 +1042,6 @@ module.exports = {
   HOLD,
   LAND,
   GREPTILE_WAIVED,
-  VISUAL_PROOF_WAIVED,
   LABEL_SPECS,
   SWEEP_DAYS,
   CONTEXT_FIELDS,

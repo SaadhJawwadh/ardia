@@ -448,6 +448,7 @@ fn run_fetch(
         return responder.reject(problem);
     }
     let kept = Arc::clone(open);
+    ctx.audit.record("net", &format!("{} {url}", init.method));
     let started = ctx.spawn_thread("fetch", move |ctx| {
         let mut responder = Some(responder);
         let outcome = (|| -> Result<(), String> {
@@ -1195,7 +1196,7 @@ fn open_socket(ctx: &Arc<PluginCtx>, open: &Arc<Open>, args: &[Value], responder
         let closed = pump_socket(&ctx, id, socket, &rx, &queued, &control, &still_open);
         kept.remove(id);
         cut(&control);
-        ctx.emit_waiting(MODULE, "close", &closed, &|| true);
+        ctx.emit_waiting(MODULE, "closed", &closed, &|| true);
     });
     if !started {
         open.remove(id);
@@ -1742,12 +1743,11 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
         .event("chunk", "{ id: number; data: string }")
         .event("end", "{ id: number; error: string | null }")
         .event("message", "{ id: number; data: string; binary: boolean }")
+        .event("data", "{ id: number; data: string }")
         .event(
-            "close",
+            "closed",
             "{ id: number; code?: number; reason?: string; error?: string }",
         )
-        .event("data", "{ id: number; data: string }")
-        .event("closed", "{ id: number }")
 }
 
 #[cfg(test)]

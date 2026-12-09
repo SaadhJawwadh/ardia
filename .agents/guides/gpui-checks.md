@@ -97,7 +97,8 @@ The formatting step remembers its last run in `$CARGO_TARGET_DIR/check-fast/` (d
 checks only files changed since then plus the files that failed last time; `--all-files` checks everything.
 
 `check-fast.sh` runs clippy with `-D warnings` on every crate that builds on macOS; `ardia-update-verify` needs its own
-host.
+host. On a Mac without a Metal compiler it adds the same `--features <dep>/runtime_shaders` as `gpui-checks.sh` (the
+Metal Toolchain entry in [gpui.md](gpui.md)).
 
 ## 3. Strict mode (debug builds)
 

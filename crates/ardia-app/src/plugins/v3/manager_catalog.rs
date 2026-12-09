@@ -14,8 +14,21 @@ use super::super::official::{self, Receipt, TAMPERED_OFFICIAL};
 use super::super::programs::{LinkState, Linker, Request};
 use super::Manager;
 use crate::plugins::folders::PinEntry;
-use crate::plugins::official::Download;
+use crate::plugins::official::{Download, Pinned};
 use crate::plugins::programs::Places;
+
+pub struct LaunchPin {
+    dir: PathBuf,
+    stamp: official::TreeStamp,
+    pinned: Arc<Pinned>,
+}
+
+impl LaunchPin {
+    fn still_current(self, dir: &Path) -> Option<Arc<Pinned>> {
+        (self.dir == dir && official::tree_stamp(dir).as_ref() == Some(&self.stamp))
+            .then_some(self.pinned)
+    }
+}
 
 impl Manager {
     pub fn programs(&self) -> &Arc<Linker> {
@@ -64,7 +77,11 @@ impl Manager {
         claims || official::read_receipts(&self.config.data_dir).contains_key(id)
     }
 
-    pub(super) fn link_programs(&self, id: &str) -> Option<LinkState> {
+    pub(super) fn link_programs(
+        &self,
+        id: &str,
+        launch_pin: Option<LaunchPin>,
+    ) -> Option<LinkState> {
         let manifest = self.manifest(id)?;
         if manifest.contributions.programs.is_empty() {
             self.programs.unlink(id, false);
@@ -73,13 +90,30 @@ impl Manager {
         let dir = self.folder(id)?;
         let official = self.pins(id, manifest.official);
         let approved_hash = self.book.lock().get(id)?.approved.clone();
-        self.programs.link(Request {
+        let request = Request {
             id: id.to_owned(),
             dir,
             manifest,
             official,
             approved_hash,
-        })
+        };
+        match launch_pin.and_then(|pin| pin.still_current(&request.dir)) {
+            Some(pinned) => self.programs.link_verified(request, Some(pinned)),
+            None => self.programs.link(request),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn link_programs_after_launch_check(
+        &self,
+        id: &str,
+        between: impl FnOnce(),
+    ) -> Option<LinkState> {
+        let dir = self.folder(id)?;
+        let manifest = self.manifest(id)?;
+        let (_, launch_pin) = self.runtime_manifest(id, &dir, manifest).ok()?;
+        between();
+        self.link_programs(id, launch_pin)
     }
 
     pub(super) fn runtime_manifest(
@@ -87,30 +121,38 @@ impl Manager {
         id: &str,
         dir: &Path,
         manifest: ManifestV3,
-    ) -> Result<ManifestV3, String> {
+    ) -> Result<(ManifestV3, Option<LaunchPin>), String> {
         if !self.pins(id, manifest.official) {
-            return Ok(manifest);
+            return Ok((manifest, None));
         }
         let receipts = official::read_receipts(&self.config.data_dir);
         let before = (dir == self.official_root().join(id))
             .then(|| official::tree_stamp(dir))
             .flatten();
         let verified = (dir == self.official_root().join(id))
-            .then(|| official::verified_manifest(&self.official_catalog(), &receipts, id, dir))
+            .then(|| official::verified_copy(&self.official_catalog(), &receipts, id, dir))
             .flatten();
-        if verified.is_some()
-            && let Some(receipt) = receipts.get(id)
-        {
-            match before.filter(|stamp| official::tree_stamp(dir).as_ref() == Some(stamp)) {
-                Some(stamp) => self.record_intact(id, receipt.digest.clone(), stamp, true),
-                None => self.invalidate_intact(id),
-            }
-        }
-        verified.ok_or_else(|| {
+        let Some((manifest, pinned)) = verified else {
             self.invalidate_intact(id);
             self.unlink_programs(id, false);
-            TAMPERED_OFFICIAL.to_owned()
-        })
+            return Err(TAMPERED_OFFICIAL.to_owned());
+        };
+        let settled = before.filter(|stamp| official::tree_stamp(dir).as_ref() == Some(stamp));
+        match (settled, receipts.get(id)) {
+            (Some(stamp), Some(receipt)) => {
+                self.record_intact(id, receipt.digest.clone(), stamp.clone(), true);
+                let launch_pin = LaunchPin {
+                    dir: dir.to_path_buf(),
+                    stamp,
+                    pinned,
+                };
+                Ok((manifest, Some(launch_pin)))
+            }
+            _ => {
+                self.invalidate_intact(id);
+                Ok((manifest, None))
+            }
+        }
     }
 
     pub(super) fn reconcile_programs_at_start(&self) {
@@ -132,7 +174,10 @@ impl Manager {
     pub(super) fn migrate_at_start(self: &Arc<Self>) {
         let receipts = official::read_receipts(&self.config.data_dir);
         for id in self.ids() {
-            if !receipts.contains_key(&id) || self.book.lock().get(&id).is_some() {
+            if !receipts.contains_key(&id)
+                || self.book.lock().get(&id).is_some()
+                || !migrate::legacy_enabled(&self.config.data_dir, &id)
+            {
                 continue;
             }
             match self.migrate_official_v2(&id) {
@@ -212,18 +257,21 @@ impl Manager {
     }
 
     pub(super) fn warm_intact_cache(&self) {
+        self.warm_intact_cache_except(&BTreeSet::new());
+    }
+
+    pub(super) fn warm_intact_cache_except(&self, verified_by_launch: &BTreeSet<String>) {
         let receipts = official::read_receipts(&self.config.data_dir);
         for (name, receipt) in &receipts {
-            let _ = self.intact_cached(name, receipt);
+            if !verified_by_launch.contains(name) {
+                let _ = self.intact_cached(name, receipt);
+            }
         }
     }
 
     pub(super) fn intact_verified(&self, name: &str, receipt: &Receipt) -> bool {
         let dir = self.official_root().join(name);
         let before = official::tree_stamp(&dir);
-        #[cfg(test)]
-        self.intact_hash_passes
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let intact = official::intact_receipt(receipt, name, &dir);
         match before.filter(|stamp| official::tree_stamp(&dir).as_ref() == Some(stamp)) {
             Some(stamp) => self.record_intact(name, receipt.digest.clone(), stamp, intact),
@@ -249,9 +297,6 @@ impl Manager {
         {
             return cached.intact;
         }
-        #[cfg(test)]
-        self.intact_hash_passes
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let intact = official::intact_receipt(receipt, name, &dir);
         if official::tree_stamp(&dir).as_ref() == Some(&stamp) {
             self.record_intact(name, receipt.digest.clone(), stamp, intact);

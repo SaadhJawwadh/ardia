@@ -551,6 +551,85 @@ fn the_share_picker_offers_no_webkit_tab_to_share(cx: &mut TestAppContext) {
     );
 }
 
+fn click_share_segment(browser: &Browser, cx: &mut TestAppContext, index: usize) {
+    let strip = browser
+        .bounds(cx, "share-segments")
+        .expect("share-segments");
+    let third = strip.size.width / 3.0;
+    let point = gpui::point(
+        strip.origin.x + third * (index as f32 + 0.5),
+        strip.center().y,
+    );
+    browser.click_at(cx, point);
+}
+
+#[gpui::test]
+fn native_display_picker_offers_window_and_screen_cards_without_screen_recording(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.host.set_native_display_picker(true);
+    let mut request = display_request();
+    request.audio = Some(crate::media::share::AudioOffer {
+        tab: true,
+        screen: true,
+        window: Some("application".into()),
+    });
+    browser.host.set_display_request(&tab, request.clone());
+    browser.redraw(cx);
+
+    click_share_segment(&browser, cx, 1);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-card:window:pick").is_some());
+    assert!(browser.bounds(cx, "share-open-settings").is_none());
+    assert_eq!(browser.host.display_sources_calls(), 0);
+    assert_eq!(browser.host.display_thumbnails_calls(), 0);
+    browser.keys(cx, "enter");
+    assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
+        tab: tab.clone(),
+        source: Some(crate::media::share::NATIVE_WINDOW_PICK.into()),
+        audio: false,
+    }));
+
+    request.id = "req-2".into();
+    browser.host.set_display_request(&tab, request);
+    browser.redraw(cx);
+    click_share_segment(&browser, cx, 2);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-card:screen:pick").is_some());
+    assert!(browser.bounds(cx, "share-open-settings").is_none());
+    assert_eq!(browser.host.display_sources_calls(), 0);
+    assert_eq!(browser.host.display_thumbnails_calls(), 0);
+    browser.keys(cx, "enter");
+    assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
+        tab,
+        source: Some(crate::media::share::NATIVE_SCREEN_PICK.into()),
+        audio: false,
+    }));
+}
+
+#[gpui::test]
+fn without_native_display_picker_windows_and_screen_show_permission_notice(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.host.set_native_display_picker(false);
+    browser.host.set_display_request(&tab, display_request());
+    browser.redraw(cx);
+
+    click_share_segment(&browser, cx, 1);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-open-settings").is_some());
+    assert!(browser.bounds(cx, "share-card:window:pick").is_none());
+
+    click_share_segment(&browser, cx, 2);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-open-settings").is_some());
+    assert!(browser.bounds(cx, "share-card:screen:pick").is_none());
+}
+
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("ardia-ui-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
