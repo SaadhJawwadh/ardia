@@ -128,6 +128,11 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["sync_drive_connected", "sync_drive_access_lost", "sync_drive_oversized_records"],
       },
       {
+        text: "In the same daily counts on Android: how often an accessibility action opened a touch-and-hold menu on a gesture control. A count only, never which control, its label or the page, and never while browsing privately",
+        fields: ["accessibility_longpress_actions"],
+        os: "android",
+      },
+      {
         text: "With the same daily counts: whether pages in Ardia are set up to use passkeys on this phone, which on Android means its Android System WebView lets Ardia hand a page’s passkey request on. It doesn’t say whether your password manager accepts it. Yes or no only, never which site or which passkey",
         fields: ["passkey_entitled"],
       },

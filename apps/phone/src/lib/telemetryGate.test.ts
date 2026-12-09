@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { importPreferences } from "../state/legacy/importRules.ts";
 import { createGate, DAILY_KEY, INSTALL_KEY, SHARING_KEY, type GateDeps } from "./telemetryGate.ts";
-import { recordProblems, type PhoneRecord } from "./telemetrySchema.ts";
+import { parseDaily, recordProblems, usageProps, type PhoneRecord } from "./telemetrySchema.ts";
+import type { AccessibilityActionEvent } from "react-native";
+import { gesturePressableActionWiring, onGestureAccessibilityLongPress } from "../components/ui/gesturePressableActions.ts";
+import { shownWhatsSent } from "./shownWhatsSent.ts";
 
 const DAY = 86_400_000;
 const START = Date.parse("2026-11-14T10:00:00.000Z");
@@ -91,6 +94,56 @@ test("with sharing off nothing is captured, counted, written or sent", async () 
 test("sharing that was on but lost its install ID reads as off", () => {
   const { gate } = harness({ [SHARING_KEY]: "on", [INSTALL_KEY]: "not-an-id" });
   assert.equal(gate.isSharing(), false);
+});
+
+test("gesture accessibility longpress dispatches count only with consent, once per enabled synthesized action, and are disclosed only on Android", async (t) => {
+  const { gate, stored, writes, runTimers, sent, advance } = harness();
+  const field = "accessibility_longpress_actions";
+  onGestureAccessibilityLongPress(() => gate.count(field));
+  t.after(() => onGestureAccessibilityLongPress(() => undefined));
+  let held = 0;
+  const input = { os: "android", onLongPress: () => held++, measureTarget: () => null };
+  const wiring = gesturePressableActionWiring(input);
+  const event = (actionName: string) => ({ nativeEvent: { actionName } }) as AccessibilityActionEvent;
+  writes.length = 0;
+  wiring.onAccessibilityAction?.(event("longpress"));
+  assert.equal(held, 1);
+  assert.deepEqual(writes, []);
+  assert.equal(gate.pending(), 0);
+  gate.setSharing(true, "settings");
+  wiring.onAccessibilityAction?.(event("longpress"));
+  assert.equal(held, 2);
+  assert.equal(JSON.parse(stored.get(DAILY_KEY)!)[field], 1);
+  for (const override of [{ disabled: true }, { accessibilityActions: [{ name: "longpress" }] }, { os: "ios" }, { onLongPress: undefined }]) {
+    gesturePressableActionWiring({ ...input, ...override }).onAccessibilityAction?.(event("longpress"));
+  }
+  wiring.onAccessibilityAction?.(event("activate"));
+  wiring.onAccessibilityAction?.(event("custom"));
+  assert.equal(held, 2);
+  assert.equal(JSON.parse(stored.get(DAILY_KEY)!)[field], 1);
+  assert.equal(field in usageProps(parseDaily(stored.get(DAILY_KEY))!, "ios"), false);
+  advance(DAY);
+  gate.rollDaily();
+  await runTimers();
+  const usage = sent().filter((record) => record.event === "usage_counts");
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0]!.properties[field], 1);
+  assert.deepEqual(recordProblems(usage[0]!), []);
+  gate.setSharing(false, "settings");
+  const writesBefore = writes.length;
+  wiring.onAccessibilityAction?.(event("longpress"));
+  assert.equal(held, 3);
+  assert.equal(writes.length, writesBefore);
+  assert.equal(stored.get(DAILY_KEY), undefined);
+  for (const os of ["android", "ios"]) {
+    const item = shownWhatsSent(os, false).flatMap((section) => section.items).find((item) => item.fields.includes(field));
+    assert.equal(Boolean(item), os === "android");
+    if (item) {
+      assert.match(item.text, /accessibility action/);
+      assert.match(item.text, /never which control/);
+      assert.match(item.text, /never while browsing privately/);
+    }
+  }
 });
 
 test("turning sharing off drops what is waiting, the day's counts and anything in flight, at once", async () => {

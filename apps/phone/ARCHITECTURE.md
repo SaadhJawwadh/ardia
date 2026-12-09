@@ -3236,6 +3236,8 @@ Off until the user chooses, in Settings (Share anonymous usage stats, with What'
 
 The gate is one file, `apps/phone/src/lib/telemetryGate.ts` (`createGate`): every capture, count and send goes through `isSharing()` there, and `state/telemetry/telemetry.ts` makes the app's one instance on the preferences table (`telemetry.sharing`, `telemetry.installId`, `telemetry.daily`, none of which the old iPhone app's import can set). The schema is `lib/telemetrySchema.ts`: every field is a fixed value, an enum, a bounded count or duration, or a version or UUID pattern, and a record that fails it is never queued. The OTLP encoding is shared with the Mac through `packages/core/src/telemetryWire.ts`.
 
+On Android, `accessibility_longpress_actions` counts each enabled, synthesized `GesturePressable` long-press accessibility action before its handler runs. Caller-owned actions, ordinary touch holds and iOS do not increment it. The app registers the counter through `onGestureAccessibilityLongPress`, following the menu counter pattern so the low-level control does not import app state. It uses the same consent gate, skips demo sessions and private browsing, and sends no control labels, coordinates or page details. Settings > What's Sent lists it only on Android.
+
 Events (service `ardia-phone`, `$lib` `ardia-phone-telemetry`, tags `app: phone` and `platform: android|ios` on every one):
 
 | Event | Fields | When |

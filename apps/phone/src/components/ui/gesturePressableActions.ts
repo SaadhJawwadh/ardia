@@ -4,6 +4,12 @@ import type { PressableEvent } from "react-native-gesture-handler";
 const ACTIVATE = "activate";
 const LONG_PRESS = "longpress";
 
+let accessibilityLongPressed: () => void = () => undefined;
+
+export const onGestureAccessibilityLongPress = (handler: () => void) => {
+  accessibilityLongPressed = handler;
+};
+
 export type MeasuredBox = { pageX: number; pageY: number; width: number; height: number };
 
 export type MeasureTarget = () => ((done: (box: MeasuredBox) => void) => void) | null;
@@ -69,7 +75,10 @@ export function gesturePressableActionWiring({
       return;
     }
     if (actionName === LONG_PRESS && addsLongPress) {
-      if (!disabled && onLongPress) invokeAtCenter(onLongPress, measureTarget);
+      if (!disabled && onLongPress) {
+        accessibilityLongPressed();
+        invokeAtCenter(onLongPress, measureTarget);
+      }
       return;
     }
     onAccessibilityAction?.(event);
