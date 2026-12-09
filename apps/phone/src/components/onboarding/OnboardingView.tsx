@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Keyboard, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
+import { Keyboard, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
 import Animated, { Easing, FadeIn, FadeInLeft, FadeInRight, FadeOut, FadeOutLeft, FadeOutRight, useAnimatedStyle, useSharedValue, withDelay, withSpring } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { advanceOnboarding, finishOnboarding, useOnboarding } from "../../state/onboarding/hooks";
@@ -7,13 +7,13 @@ import { refreshSettings, setBlockingCategory, useBlocking } from "../../state/s
 import { ActionButton, AppIcon, appIconLayout, closingGate, focusForScreenReader, LookBackdrop, ModalOverlay, moveTo, onboardingArt, font, PrimaryButton, radius, settingsTint, shadowCss, smoothCorners, space, Symbol, tabsMotion, ToggleRow as SwitchRow, useTheme, type SymbolName, useReduceMotion } from "../ui";
 import type { Motion } from "../ui/motion";
 import { useDesign } from "../ui";
-import { useMaterialRipple } from "../ui/MaterialSurfaces";
 import { useMaterialTheme } from "../ui/materialTheme";
-import { materialEasing, materialMotion, materialShape, materialSize, materialType } from "../ui/materialTokens";
+import { materialEasing, materialMotion, materialType } from "../ui/materialTokens";
 import { CrossfadeText, Divider, ToggleRow } from "../settings/SettingsKit";
 import { SyncConnect } from "../sync/SyncConnect";
 import { DefaultBrowserSteps } from "../settings/DefaultBrowserPage";
 import { LinkBubble } from "./LinkBubble";
+import { MaterialDefaultBrowserInstructions, MaterialOnboardingAction, MaterialOnboardingList } from "./MaterialOnboarding";
 import { SyncScanIllustration } from "./SyncScanIllustration";
 import { onboardingInk, onboardingLayout, onboardingMotion } from "./onboardingTokens";
 import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
@@ -29,6 +29,7 @@ import { useSyncConnected } from "../../state/sync/hooks";
 export const SYNC_SUBTITLE = { offer: "Your Mac’s tabs, right here. End-to-end encrypted.", connected: "Your Mac’s tabs are here, end-to-end encrypted." } as const;
 export const ONBOARDING_LAYERS = { stepsBackdrop: 0, welcomeBackdrop: 1, step: 2 } as const;
 const smooth = onboardingMotion.connectRise;
+const android = Platform.OS === "android";
 
 export const connectsInSettings = (os: string = Platform.OS) => os === "ios";
 
@@ -125,7 +126,6 @@ export function OnboardingView() {
   const step = useOnboarding((s) => s.step);
   const forward = useOnboarding((s) => s.forward);
   const reduceMotion = useReduceMotion();
-  const { fontScale } = useWindowDimensions();
   const material = useDesign() === "material";
   const steps = useDepartingSteps(step);
   const mounted = useLingering(showing);
@@ -136,7 +136,6 @@ export function OnboardingView() {
   if (!mounted) return null;
   const welcome = step === "welcome";
   const ink = theme.dark ? onboardingInk.dark : onboardingInk.light;
-  const scrolls = fontScale > onboardingLayout.scrollsAboveFontScale;
   return (
     <Animated.View testID="onboarding" exiting={FadeOut.duration(tabsMotion.surfaceFade)} {...closingGate(!showing)} style={[StyleSheet.absoluteFill, { backgroundColor: material ? theme.canvas : ink.steps }]}>
       <Animated.View key={welcome ? "welcomeBackdrop" : "stepsBackdrop"} entering={backdropIn(reduceMotion)} exiting={backdropOut(reduceMotion)} style={[StyleSheet.absoluteFill, { zIndex: welcome ? ONBOARDING_LAYERS.welcomeBackdrop : ONBOARDING_LAYERS.stepsBackdrop }, material ? null : { backgroundColor: welcome ? ink.welcome : ink.steps }]}>
@@ -149,16 +148,10 @@ export function OnboardingView() {
           entering={material && !reduceMotion ? (forward ? MATERIAL_STEP.inForward : MATERIAL_STEP.inBack) : stepIn(forward ? 1 : -1, reduceMotion)}
           exiting={material && !reduceMotion ? (forward ? MATERIAL_STEP.outForward : MATERIAL_STEP.outBack) : stepOut(forward ? 1 : -1, reduceMotion)}
           {...closingGate(shown.closing)}
-          style={[StyleSheet.absoluteFill, { zIndex: ONBOARDING_LAYERS.step, paddingTop: insets.top, paddingBottom: insets.bottom }]}
+          style={[StyleSheet.absoluteFill, { zIndex: ONBOARDING_LAYERS.step, paddingTop: insets.top, paddingBottom: insets.bottom, ...(android ? { paddingLeft: insets.left, paddingRight: insets.right } : null) }]}
         >
           <StepFocus live={showing && !shown.closing}>
-            {scrolls ? (
-              <ScrollView bounces={false} overScrollMode="never" contentContainerStyle={styles.scrolled} keyboardShouldPersistTaps="handled">
-                <StepContent step={shown.step} />
-              </ScrollView>
-            ) : (
-              <StepContent step={shown.step} />
-            )}
+            <StepContent step={shown.step} />
           </StepFocus>
         </Animated.View>
       ))}
@@ -185,22 +178,35 @@ function StepFocus({ live, children }: { live: boolean; children: ReactNode }) {
 const useStepHeading = () => useContext(StepHeading)?.attach;
 
 function StepContent({ step }: { step: OnboardingStep }) {
-  if (step === "welcome") return <Welcome />;
-  if (step === "blocking") return <Blocking />;
   if (step === "sync") return <SyncStep />;
-  if (step === "defaultBrowser") return <DefaultBrowserStep />;
-  return <AllSet />;
+  return (
+    <OnboardingPage>
+      {step === "welcome" ? <Welcome /> : step === "blocking" ? <Blocking /> : step === "defaultBrowser" ? <DefaultBrowserStep /> : <AllSet />}
+    </OnboardingPage>
+  );
+}
+
+function OnboardingPage({ children }: { children: ReactNode }) {
+  const { fontScale } = useWindowDimensions();
+  return android || fontScale > onboardingLayout.scrollsAboveFontScale ? (
+    <ScrollView bounces={false} overScrollMode="never" contentContainerStyle={styles.scrolled} keyboardShouldPersistTaps="handled">
+      {children}
+    </ScrollView>
+  ) : children;
 }
 
 function DefaultBrowserStep() {
   const theme = useTheme();
+  const material = useDesign() === "material";
+  const { scheme } = useMaterialTheme();
+  const heading = useStepHeading();
   return (
     <View style={styles.fill}>
       <View style={[styles.fill, styles.art]}>
         <LinkBubble />
       </View>
-      <View style={[styles.browserSheet, { backgroundColor: theme.groupFill, boxShadow: shadowCss("floating", theme.dark) }]}>
-        <DefaultBrowserSteps headingRef={useStepHeading()} onLater={advanceOnboarding} onDone={advanceOnboarding} />
+      <View style={[styles.browserSheet, material ? { backgroundColor: scheme.surfaceContainerLow } : { backgroundColor: theme.groupFill, boxShadow: shadowCss("floating", theme.dark) }]}>
+        <DefaultBrowserSteps headingRef={heading} onLater={advanceOnboarding} onDone={advanceOnboarding} Action={android ? OnboardingAction : undefined} horizontalInset={android ? onboardingLayout.actionsInset : undefined} Instructions={material ? MaterialDefaultBrowserInstructions : undefined} />
       </View>
     </View>
   );
@@ -230,28 +236,30 @@ function SyncStep() {
   };
   return (
     <>
-      <Page
-        title={
-          <>
-            Every tab, <Text style={{ color: theme.spaceAccentInk }}>anywhere</Text>.
-          </>
-        }
-        subtitle={connected ? SYNC_SUBTITLE.connected : SYNC_SUBTITLE.offer}
-        illustration={
-          <View style={styles.sketch}>
-            <SyncScanIllustration connected={connected} />
-          </View>
-        }
-      >
-        {connected ? (
-          <Primary title="Continue" onPress={advanceOnboarding} />
-        ) : (
-          <>
-            <Primary title={syncWords.connect} onPress={connect} />
-            <Secondary title="Not Now" onPress={advanceOnboarding} />
-          </>
-        )}
-      </Page>
+      <OnboardingPage>
+        <Page
+          title={
+            <>
+              Every tab, <Text style={{ color: theme.spaceAccentInk }}>anywhere</Text>.
+            </>
+          }
+          subtitle={connected ? SYNC_SUBTITLE.connected : SYNC_SUBTITLE.offer}
+          illustration={
+            <View style={styles.sketch}>
+              <SyncScanIllustration connected={connected} />
+            </View>
+          }
+        >
+          {connected ? (
+            <OnboardingAction title="Continue" onPress={advanceOnboarding} />
+          ) : (
+            <>
+              <OnboardingAction title={syncWords.connect} onPress={connect} />
+              <OnboardingAction title="Not Now" onPress={advanceOnboarding} secondary />
+            </>
+          )}
+        </Page>
+      </OnboardingPage>
       {connecting && !connectsInSettings() ? (
         <Animated.View testID="onboardingConnect" entering={reduceMotion ? REDUCED_IN : slideUp(height)} exiting={reduceMotion ? REDUCED_OUT : slideDown(height)} style={StyleSheet.absoluteFill}>
           <ModalOverlay open onDismiss={() => setConnecting(false)} style={StyleSheet.absoluteFill}>
@@ -263,28 +271,13 @@ function SyncStep() {
   );
 }
 
-function Secondary({ title, onPress }: { title: string; onPress: () => void }) {
-  const { scheme } = useMaterialTheme();
-  const ripple = useMaterialRipple();
-  if (useDesign() === "material")
-    return (
-      <Pressable testID="materialOnboardingSecondary" accessibilityRole="button" android_ripple={ripple} onPress={onPress} style={styles.materialSecondary}>
-        <Text style={[materialType.labelLarge, { color: scheme.primary }]}>{title}</Text>
-      </Pressable>
-    );
-  return <ActionButton title={title} onPress={onPress} variant="plain" tone="accent" size="regular" />;
-}
-
-function Primary({ title, onPress }: { title: string; onPress: () => void }) {
-  const { scheme } = useMaterialTheme();
-  const ripple = useMaterialRipple();
-  if (useDesign() === "material")
-    return (
-      <Pressable testID="materialOnboardingPrimary" accessibilityRole="button" android_ripple={ripple} onPress={onPress} style={[styles.materialPrimary, { backgroundColor: scheme.primary }]}>
-        <Text style={[materialType.titleMedium, styles.centeredText, { color: scheme.onPrimary }]}>{title}</Text>
-      </Pressable>
-    );
-  return <PrimaryButton title={title} onPress={onPress} />;
+function OnboardingAction({ title, onPress, secondary = false }: { title: string; onPress: () => void; secondary?: boolean }) {
+  if (useDesign() === "material") {
+    return <MaterialOnboardingAction title={title} onPress={onPress} secondary={secondary} />;
+  }
+  return secondary
+    ? <ActionButton title={title} onPress={onPress} variant="plain" tone="accent" size="regular" />
+    : <PrimaryButton title={title} onPress={onPress} />;
 }
 
 const TILT = onboardingMotion.welcomeTilt;
@@ -316,35 +309,35 @@ function Welcome() {
         <AppIcon side={appIconLayout.welcome} scalesWithText={false} />
       </Animated.View>
       <Animated.View testID="welcomeWords" style={[styles.welcomeWords, words]}>
-        <Text ref={useStepHeading()} accessibilityRole="header" style={material ? [materialType.displaySmall, styles.centeredText, { color: theme.label }] : [onboardingLayout.welcomeTitle, styles.heavy, { color: theme.label }]}>
+        <Text ref={useStepHeading()} accessibilityRole="header" style={[android ? materialType.headlineMedium : onboardingLayout.welcomeTitle, styles.heavy, { color: theme.label }]}>
           Meet your new favorite browser
         </Text>
-        <Text style={[material ? materialType.bodyLarge : onboardingLayout.welcomeSubtitle, styles.centered, { color: material ? theme.secondaryLabel : (theme.dark ? onboardingInk.dark : onboardingInk.light).subtitle }]}>Get what you want twice as fast.</Text>
+        <Text style={[android ? materialType.bodyLarge : onboardingLayout.welcomeSubtitle, styles.centered, { color: material ? theme.secondaryLabel : (theme.dark ? onboardingInk.dark : onboardingInk.light).subtitle }]}>Get what you want twice as fast.</Text>
       </Animated.View>
       <View style={styles.fill} />
       <Animated.View testID="onboardingActions" style={[styles.actions, { paddingTop: onboardingLayout.welcomeActionsTop }, start]}>
-        <Primary title="Get Started" onPress={advanceOnboarding} />
+        <OnboardingAction title="Get Started" onPress={advanceOnboarding} />
       </Animated.View>
     </View>
   );
 }
 
-function Page({ title, subtitle, illustration, sitsLow, hero, children }: { title: ReactNode; subtitle: string; illustration: ReactNode; sitsLow?: boolean; hero?: SymbolName; children: ReactNode }) {
+function Page({ title, subtitle, illustration, hero, children }: { title: ReactNode; subtitle: string; illustration: ReactNode; hero?: SymbolName; children: ReactNode }) {
   const theme = useTheme();
   const heading = useStepHeading();
   const material = useDesign() === "material";
   const subtitleInk = material ? theme.secondaryLabel : (theme.dark ? onboardingInk.dark : onboardingInk.light).subtitle;
   return (
     <View style={styles.fill}>
-      <View testID="onboardingIllustration" style={[styles.illustration, { justifyContent: sitsLow && material ? "flex-end" : "center" }]}>
-        {hero && !material ? <HeroTile symbol={hero} /> : null}
+      <View testID="onboardingIllustration" style={styles.illustration}>
+        {hero ? <HeroTile symbol={hero} /> : null}
         {illustration}
       </View>
       <View testID="onboardingWords" style={styles.words}>
-        <Text ref={heading} accessibilityRole="header" style={material ? [materialType.headlineMedium, styles.centeredText, { color: theme.label }] : [onboardingLayout.title, styles.heavy, { color: theme.label }]}>
+        <Text ref={heading} accessibilityRole="header" style={[android ? materialType.headlineMedium : onboardingLayout.title, styles.heavy, { color: theme.label }]}>
           {title}
         </Text>
-        <CrossfadeText testID="onboardingSubtitle" text={subtitle} style={[material ? materialType.bodyLarge : font.body, styles.centered, { color: subtitleInk }]} />
+        <CrossfadeText testID="onboardingSubtitle" text={subtitle} style={[android ? materialType.bodyLarge : font.body, styles.centered, { color: subtitleInk }]} />
       </View>
       <View testID="onboardingActions" style={[styles.actions, { paddingTop: onboardingLayout.actionsTop }]}>
         {children}
@@ -364,10 +357,7 @@ function HeroTile({ symbol }: { symbol: SymbolName }) {
 
 function OnboardingCard({ children }: { children: ReactNode }) {
   const theme = useTheme();
-  const { scheme } = useMaterialTheme();
-  const style = useDesign() === "material"
-    ? [styles.materialCard, { backgroundColor: scheme.surfaceContainerHigh }]
-    : onboardingLayout.rowIcons
+  const style = onboardingLayout.rowIcons
     ? [styles.card, { backgroundColor: theme.groupFill, boxShadow: shadowCss("card", theme.dark) }]
     : [styles.plainCard, { backgroundColor: theme.groupFill, boxShadow: shadowCss("card", theme.dark) }];
   return (
@@ -394,6 +384,7 @@ const BLOCKING_ROWS = [
 
 function Blocking() {
   const theme = useTheme();
+  const material = useDesign() === "material";
   const state = useBlocking((s) => s.state);
   const values = { ads: state?.blocksAds ?? true, trackers: state?.blocksTrackers ?? true, cookieBanners: state?.hidesCookieBanners ?? true };
   return (
@@ -404,9 +395,13 @@ function Blocking() {
         </>
       }
       subtitle="Trackers and cookie banners too."
-      sitsLow
       hero="handRaised"
-      illustration={
+      illustration={material ? (
+        <MaterialOnboardingList rows={BLOCKING_ROWS.map((row) => ({
+          title: row.title,
+          toggle: { checked: values[row.key], onChange: (checked) => setBlockingCategory(row.key, checked) },
+        }))} />
+      ) : (
         <OnboardingCard>
           {BLOCKING_ROWS.map((row, index) => {
             const divider = index < BLOCKING_ROWS.length - 1;
@@ -418,9 +413,9 @@ function Blocking() {
             );
           })}
         </OnboardingCard>
-      }
+      )}
     >
-      <Primary title="Continue" onPress={advanceOnboarding} />
+      <OnboardingAction title="Continue" onPress={advanceOnboarding} />
     </Page>
   );
 }
@@ -434,14 +429,14 @@ const tipsFor = (interval: AutoArchiveInterval): { icon: SymbolName; text: strin
 
 function AllSet() {
   const theme = useTheme();
+  const material = useDesign() === "material";
   const TIPS = tipsFor(usePreferences((p) => p.autoArchiveInterval));
   return (
     <Page
       title="You’re all set!"
       subtitle="Happy browsing."
-      sitsLow
       illustration={
-        onboardingLayout.tipIcons ? (
+        material ? <MaterialOnboardingList rows={TIPS.map((tip) => ({ title: tip.text }))} /> : onboardingLayout.tipIcons ? (
           <Animated.View entering={FadeIn.duration(tabsMotion.surfaceFade)} style={[styles.card, styles.tips, { backgroundColor: theme.groupFill, boxShadow: shadowCss("card", theme.dark) }]}>
             {TIPS.map((tip) => (
               <View key={tip.text} style={styles.tip}>
@@ -467,20 +462,26 @@ function AllSet() {
       }
     >
       <SharingChoice />
-      <Primary title="Start Browsing" onPress={finishOnboarding} />
+      <OnboardingAction title="Start Browsing" onPress={finishOnboarding} />
     </Page>
   );
 }
 
 function SharingChoice() {
   const theme = useTheme();
+  const material = useDesign() === "material";
   const sharing = useUsageSharing((s) => s.sharing);
+  const onChange = (on: boolean) => setUsageSharing(on, "onboarding");
   return (
     <View style={styles.sharing}>
-      <View style={[styles.sharingCard, { backgroundColor: theme.groupFill }]}>
-        <ToggleRow title={PHONE_SHARING_COPY.toggle} icon="checkmarkShield" tint={settingsTint.neutral} value={sharing} onChange={(on) => setUsageSharing(on, "onboarding")} />
-      </View>
-      <Text style={[font.footnote, styles.centered, { color: theme.dark ? onboardingInk.dark.subtitle : onboardingInk.light.subtitle }]}>{PHONE_SHARING_COPY.onboardingNote}</Text>
+      {material ? (
+        <MaterialOnboardingList rows={[{ title: PHONE_SHARING_COPY.toggle, toggle: { checked: sharing, onChange } }]} />
+      ) : (
+        <View style={[styles.sharingCard, { backgroundColor: theme.groupFill }]}>
+          <ToggleRow title={PHONE_SHARING_COPY.toggle} icon="checkmarkShield" tint={settingsTint.neutral} value={sharing} onChange={onChange} />
+        </View>
+      )}
+      <Text style={[font.footnote, styles.centered, { color: material ? theme.secondaryLabel : (theme.dark ? onboardingInk.dark : onboardingInk.light).subtitle }]}>{PHONE_SHARING_COPY.onboardingNote}</Text>
     </View>
   );
 }
@@ -489,7 +490,7 @@ const styles = StyleSheet.create({
   scrolled: { flexGrow: 1, minHeight: onboardingLayout.minPage },
   sharing: { gap: space.s },
   sharingCard: { borderRadius: radius.card, overflow: "hidden", ...smoothCorners },
-  fill: { flex: 1 },
+  fill: android ? { flexGrow: 1, flexShrink: 0 } : { flex: 1 },
   logo: {
     alignSelf: "center",
     marginBottom: onboardingLayout.welcomeIconBottom,
@@ -506,11 +507,7 @@ const styles = StyleSheet.create({
   heavy: { fontWeight: "700", textAlign: "center" },
   centered: { textAlign: "center" },
   actions: { paddingHorizontal: onboardingLayout.actionsInset, paddingBottom: onboardingLayout.actionsBottom, gap: onboardingLayout.actionsGap },
-  materialPrimary: { minHeight: 56, borderRadius: materialShape.full, overflow: "hidden", alignItems: "center", justifyContent: "center", paddingHorizontal: 24 },
-  materialSecondary: { minHeight: materialSize.touchTarget, borderRadius: materialShape.full, overflow: "hidden", alignItems: "center", justifyContent: "center", paddingHorizontal: 12 },
-  materialCard: { borderRadius: materialShape.medium, paddingVertical: 8, overflow: "hidden" },
-  centeredText: { textAlign: "center" },
-  illustration: { flex: 1, paddingHorizontal: onboardingLayout.illustrationInset },
+  illustration: { ...(android ? { flexGrow: 1, flexShrink: 0 } : { flex: 1 }), justifyContent: "center", paddingHorizontal: onboardingLayout.illustrationInset },
   card: { borderRadius: radius.card, ...smoothCorners, paddingVertical: space.xs },
   plainCard: { borderRadius: onboardingLayout.cardRadius, borderCurve: "continuous", paddingVertical: onboardingLayout.cardInset },
   plainTip: { minHeight: onboardingLayout.rowHeight, justifyContent: "center", paddingHorizontal: onboardingLayout.rowInset },

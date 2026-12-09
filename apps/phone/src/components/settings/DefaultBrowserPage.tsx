@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, type ComponentType } from "react";
 import { AppState, Platform, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
 import { askForDefaultBrowser, refreshDefaultBrowser, useDefaultBrowser } from "../../state/settings/defaultBrowser";
 import { popSettings } from "../../state/settings/nav";
@@ -6,7 +6,15 @@ import { defaultBrowserCopy } from "../../state/settings/settingsRules";
 import { ActionButton, AppIcon, font, ink, PrimaryButton, radius, settingsLayout, settingsTint, space, spacesLayout, Symbol, useTheme, smoothCorners } from "../ui";
 import { SettingsPage } from "./SettingsKit";
 
-export function DefaultBrowserSteps({ onLater, onDone, headingRef }: { onLater?: () => void; onDone?: () => void; headingRef?: (node: ViewInstance | null) => void }) {
+type BrowserActionProps = { title: string; onPress: () => void; secondary?: boolean };
+
+function SettingsBrowserAction({ title, onPress, secondary }: BrowserActionProps) {
+  return secondary
+    ? <ActionButton title={title} onPress={onPress} variant="plain" tone="neutral" size="regular" />
+    : <PrimaryButton title={title} onPress={onPress} />;
+}
+
+export function DefaultBrowserSteps({ onLater, onDone, headingRef, horizontalInset, Instructions, Action = SettingsBrowserAction }: { onLater?: () => void; onDone?: () => void; headingRef?: (node: ViewInstance | null) => void; horizontalInset?: number; Instructions?: ComponentType<{ steps: readonly string[] }>; Action?: ComponentType<BrowserActionProps> }) {
   const theme = useTheme();
   const status = useDefaultBrowser((s) => s.status);
   const { fontScale } = useWindowDimensions();
@@ -28,14 +36,16 @@ export function DefaultBrowserSteps({ onLater, onDone, headingRef }: { onLater?:
     else if (after.status?.isDefault) onDone?.();
   };
   return (
-    <View style={styles.column}>
+    <View style={[styles.column, horizontalInset === undefined ? null : { paddingHorizontal: horizontalInset }]}>
       <View style={styles.words}>
         <Text ref={headingRef} accessibilityRole="header" style={[font.title, styles.heavy, { color: theme.label }]}>
           {copy.title}
         </Text>
         <Text style={[font.body, styles.centered, { color: theme.secondaryLabel }]}>{copy.subtitle}</Text>
       </View>
-      {copy.steps.length && listsSteps ? (
+      {copy.steps.length > 0 && Instructions ? (
+        <Instructions steps={copy.steps} />
+      ) : copy.steps.length && listsSteps ? (
         <View testID="defaultBrowserList" style={styles.list}>
           {copy.steps.map((step, index) => (
             <Text key={step} style={[font.body, { color: theme.label }]}>{`${index + 1}. ${step}`}</Text>
@@ -56,12 +66,12 @@ export function DefaultBrowserSteps({ onLater, onDone, headingRef }: { onLater?:
       ) : null}
       <View style={styles.actions}>
         {copy.action ? (
-          <PrimaryButton title={copy.action} onPress={() => void ask()} />
+          <Action title={copy.action} onPress={() => void ask()} />
         ) : onLater ? (
-          <PrimaryButton title="Continue" onPress={onLater} />
+          <Action title="Continue" onPress={onLater} />
         ) : null}
         {copy.action && onLater ? (
-          <ActionButton title="Maybe Later" onPress={onLater} variant="plain" tone="neutral" size="regular" />
+          <Action title="Maybe Later" onPress={onLater} secondary />
         ) : null}
       </View>
     </View>
