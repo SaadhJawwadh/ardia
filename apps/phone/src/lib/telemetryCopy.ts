@@ -128,7 +128,7 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["sync_drive_connected", "sync_drive_access_lost", "sync_drive_oversized_records"],
       },
       {
-        text: "In the same daily counts on Android: how often an accessibility action opened a touch-and-hold menu on a gesture control. A count only, never which control, its label or the page, and never while browsing privately",
+        text: "In the same daily counts on Android: how often an accessibility action invoked a touch-and-hold menu on a gesture control. A count only, never which control, its label or the page, and never while browsing privately",
         fields: ["accessibility_longpress_actions"],
         os: "android",
       },
