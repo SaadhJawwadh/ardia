@@ -6,8 +6,10 @@ import { withAlpha } from "../../lib/color";
 import { copy } from "../../lib/platformCopy";
 import { actionWords, blockingWords } from "../../lib/sharedWords";
 import {
+  canHideDistractingItems,
   canPrintPages,
   canSummarizePages,
+  clearHiddenDistractingItems,
   closeMenuSubpage,
   copyCurrentLink,
   editPageQuery,
@@ -15,6 +17,7 @@ import {
   menuForward,
   menuReload,
   menuStop,
+  openCurrentInApp,
   openInDefaultBrowser,
   openSiteSettings,
   pinCurrentToMac,
@@ -24,11 +27,12 @@ import {
   shareCurrentPage,
   showFind,
   showReader,
+  startHideDistractingItems,
   summarizeCurrentPage,
 } from "../../state/page/actions";
-import { menuSwitchHint, type MenuModel, type MenuSwitch } from "../../state/page/pageMenu";
+import { hiddenItemsDetail, menuSwitchHint, withMenuExtras, type MenuModel, type MenuSwitch } from "../../state/page/pageMenu";
 import { useTitleFeedback } from "../../state/page/hooks";
-import type { MenuPage } from "../../state/page/store";
+import { useCanOpenInApp, useHiddenItemsCount, type MenuPage } from "../../state/page/store";
 import { useIsPinned, useSendTargets } from "../../state/sync/hooks";
 import { syncOffered } from "../../state/sync/offer";
 import { useTab } from "../../state/tabs/hooks";
@@ -94,46 +98,55 @@ export function MaterialPageMenuItems({ tabId, model, onTranslate, onFind = show
   const large = useWindowDimensions().fontScale >= copy().menuLargeTextScale;
   const devices = useSendTargets(tabId);
   const offersSummary = usePageSummariesEnabled() && canSummarizePages();
+  const canHide = canHideDistractingItems();
+  const hiddenCount = useHiddenItemsCount(tabId);
+  const canOpenApp = useCanOpenInApp(tabId);
+  const fullModel = withMenuExtras(model, { canHideItems: canHide, hiddenItemsCount: hiddenCount, canOpenInApp: canOpenApp });
   return (
     <>
       {large ? (
         <Group>
-          <ListRow icon="docPlaintext" title="Reader" enabled={model.tiles} onPress={showReader} />
-          <ListRow icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={model.tiles} onPress={copyCurrentLink} />
-          <ListRow icon={iconRoles.share} title={actionWords.share} enabled={model.tiles} onPress={shareCurrentPage} />
+          <ListRow icon="docPlaintext" title="Reader" enabled={fullModel.tiles} onPress={showReader} />
+          <ListRow icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={fullModel.tiles} onPress={copyCurrentLink} />
+          <ListRow icon={iconRoles.share} title={actionWords.share} enabled={fullModel.tiles} onPress={shareCurrentPage} />
         </Group>
       ) : (
         <View testID="materialPageMenuActions" style={styles.actions}>
-          <TonalButton icon="docPlaintext" title="Reader" enabled={model.tiles} onPress={showReader} />
-          <TonalButton icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={model.tiles} onPress={copyCurrentLink} />
-          <TonalButton icon={iconRoles.share} title={actionWords.share} enabled={model.tiles} onPress={shareCurrentPage} />
+          <TonalButton icon="docPlaintext" title="Reader" enabled={fullModel.tiles} onPress={showReader} />
+          <TonalButton icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={fullModel.tiles} onPress={copyCurrentLink} />
+          <TonalButton icon={iconRoles.share} title={actionWords.share} enabled={fullModel.tiles} onPress={shareCurrentPage} />
         </View>
       )}
       <Groups>
         <Group>
-          <ListRow icon="textMagnifyingglass" title="Find on Page" enabled={model.find} onPress={onFind} />
-          {offersSummary ? <ListRow icon="sparkles" title="Summarize Page" enabled={model.summarize} onPress={summarizeCurrentPage} /> : null}
-          {model.isWebPage && devices.length ? <SendRow devices={devices} /> : null}
-          {canPrintPages() ? <ListRow icon="printer" title="Print" enabled={model.print} onPress={printCurrentPage} /> : null}
+          <ListRow icon="textMagnifyingglass" title="Find on Page" enabled={fullModel.find} onPress={onFind} />
+          {offersSummary ? <ListRow icon="sparkles" title="Summarize Page" enabled={fullModel.summarize} onPress={summarizeCurrentPage} /> : null}
+          {fullModel.isWebPage && devices.length ? <SendRow devices={devices} /> : null}
+          {canPrintPages() ? <ListRow icon="printer" title="Print" enabled={fullModel.print} onPress={printCurrentPage} /> : null}
         </Group>
         <Group>
-          {model.pageRows ? <ListRow icon="translate" title={model.translateTitle} enabled={model.translate} onPress={onTranslate} /> : null}
-          {model.pageRows ? (
+          {fullModel.pageRows ? <ListRow icon="translate" title={fullModel.translateTitle} enabled={fullModel.translate} onPress={onTranslate} /> : null}
+          {fullModel.pageRows && canHide ? <ListRow icon="eraserFill" title="Hide Distracting Items" enabled={fullModel.hideItems} onPress={startHideDistractingItems} /> : null}
+          {fullModel.pageRows && fullModel.clearHiddenItems ? (
+            <ListRow icon="arrowUturnBackward" title="Show Hidden Items" supporting={hiddenItemsDetail(fullModel.hiddenItemsCount)} enabled onPress={clearHiddenDistractingItems} />
+          ) : null}
+          {fullModel.pageRows ? (
             <SwitchRow
               which="blockers"
-              icon={model.blockersEnabled ? "handRaised" : "handRaisedSlash"}
+              icon={fullModel.blockersEnabled ? "handRaised" : "handRaisedSlash"}
               title={blockingWords.blockAdsAndTrackers}
-              value={model.blockersEnabled}
-              enabled={model.siteSwitches}
-              supporting={model.blockedCount ? `${model.blockedCount} blocked` : null}
+              value={fullModel.blockersEnabled}
+              enabled={fullModel.siteSwitches}
+              supporting={fullModel.blockedCount ? `${fullModel.blockedCount} blocked` : null}
               onChange={setBlockersOn}
             />
           ) : null}
-          {model.isWebPage ? <ListRow icon="gearshape" title="Site Settings" enabled onPress={openSiteSettings} /> : null}
+          {fullModel.isWebPage ? <ListRow icon="gearshape" title="Site Settings" enabled onPress={openSiteSettings} /> : null}
         </Group>
-        {model.pageRows && model.offersDefaultBrowser ? (
+        {fullModel.pageRows && (fullModel.openInApp || fullModel.offersDefaultBrowser) ? (
           <Group>
-            <ListRow icon="safariFill" title="Open in Default Browser" enabled onPress={openInDefaultBrowser} />
+            {fullModel.openInApp ? <ListRow icon="arrowUpForwardAppFill" title="Open in App" enabled onPress={openCurrentInApp} /> : null}
+            {fullModel.offersDefaultBrowser ? <ListRow icon="safariFill" title="Open in Default Browser" enabled onPress={openInDefaultBrowser} /> : null}
           </Group>
         ) : null}
       </Groups>
@@ -255,11 +268,11 @@ function RowContent({ icon, title, enabled, supporting, trailing }: { icon: Symb
   );
 }
 
-function ListRow({ icon, title, enabled, onPress }: { icon: SymbolName; title: string; enabled: boolean; onPress: () => void }) {
+function ListRow({ icon, title, enabled, supporting, onPress }: { icon: SymbolName; title: string; enabled: boolean; supporting?: string | null; onPress: () => void }) {
   const ripple = useMaterialRipple();
   return (
-    <Pressable testID={`pageMenuRow:${title}`} accessibilityRole="button" accessibilityState={{ disabled: !enabled }} disabled={!enabled} android_ripple={ripple} onPress={onPress} style={styles.row}>
-      <RowContent icon={icon} title={title} enabled={enabled} />
+    <Pressable testID={`pageMenuRow:${title}`} accessibilityRole="button" accessibilityState={{ disabled: !enabled }} disabled={!enabled} android_ripple={ripple} onPress={onPress} style={[styles.row, supporting ? styles.rowTwoLine : null]}>
+      <RowContent icon={icon} title={title} enabled={enabled} supporting={supporting} />
     </Pressable>
   );
 }

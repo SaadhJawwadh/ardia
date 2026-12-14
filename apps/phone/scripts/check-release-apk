@@ -8,7 +8,7 @@
 # - Talk to Me's engine for each ABI (libptts_ffi.so, libardiatalk.so) and its third-party notices, and every native
 #   library 16 KB aligned, in its ELF LOAD segments and in the zip (Android 15's 16 KB pages);
 # - the stamps: the commit, a clean tree, the JS from the commit's export;
-# - no sync offered, no profiling by the shell (the lab's), and the release version stamped;
+# - sync offered, no profiling by the shell (the lab's), and the release version stamped;
 # - the main window locked to --orientation (portrait until landscape ships; "free to turn" for none);
 # - the launcher entry .MainActivity, the default app icon, enabled and opening BrowserActivity;
 # - check-names.py on it.
@@ -92,7 +92,7 @@ check "the tree" "$(stamp string/ardia_build_dirty)" "no"
 check "the JS source" "$(stamp string/ardia_build_source)" "export of the commit"
 check "the release version stamp" "$(stamp string/ardia_release_version)" "$release"
 offered="$(printf '%s\n' "$resources" | grep -A1 "bool/ardia_sync_offered" | tail -1)"
-check "sync offered" "$(grep -o -E 'true|false|0x[0-9a-f]+' <<<"$offered" | awk 'NR == 1' | sed 's/^0x0*$/false/; s/^0xffffffff$/true/')" "false"
+check "sync offered" "$(grep -o -E 'true|false|0x[0-9a-f]+' <<<"$offered" | awk 'NR == 1' | sed 's/^0x0*$/false/; s/^0xffffffff$/true/')" "true"
 manifest="$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")"
 main_orientation="$(awk '/E: activity /{inside=0} /android:name\(0x01010003\)="com.ardia.browser.android.BrowserActivity"/{inside=1} inside && /android:screenOrientation/{sub(/.*=/, ""); print; exit}' <<<"$manifest")"
 orientation_named() {

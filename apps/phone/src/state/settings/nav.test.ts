@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { closeSettings, closeSettingsFrom, followSettingsPath, offerAppIconPage, offerBrowseForMePage, offerSyncPages, openSettings, pushSettings, settingsDestinationKeys, settingsNav, settingsPath, settingsRouteFromKey, settingsRouteKey, type SettingsRoute } from "./nav.ts";
+import { closeSettings, closeSettingsFrom, followSettingsPath, offerAppIconPage, offerBrowseForMePage, offerPasswordsPage, offerSyncPages, openSettings, pushSettings, settingsDestinationKeys, settingsNav, settingsPath, settingsRouteFromKey, settingsRouteKey, type SettingsRoute } from "./nav.ts";
 
 test("every settings route turns into a path key and back, a filter list keeping its id", () => {
   const routes: SettingsRoute[] = [{ page: "appearance" }, { page: "siteSettings" }, { page: "filterList", id: "easylist:v2" }, { page: "syncConnect" }, { page: "whatsSent" }];
@@ -96,4 +96,21 @@ test("the App Icon page opens from Appearance only where the phone offers icons 
   assert.deepEqual(settingsPath(settingsNav().stack), ["appearance", "appIcon"]);
   closeSettings();
   offerAppIconPage(() => false);
+});
+
+test("Passwords opens whenever offered even when Mac sync is unoffered, and stays hidden when unoffered", () => {
+  closeSettings();
+  offerSyncPages(() => false);
+  offerPasswordsPage(() => false);
+  openSettings({ page: "passwords" });
+  assert.equal(settingsNav().open, false);
+  assert.equal(settingsDestinationKeys([{ page: "root" }]).includes("passwords"), false);
+  offerPasswordsPage(() => true);
+  openSettings({ page: "passwords" });
+  assert.equal(settingsNav().open, true);
+  assert.deepEqual(settingsNav().stack.map((route) => route.page), ["root", "passwords"]);
+  assert.equal(settingsDestinationKeys([{ page: "root" }]).includes("passwords"), true);
+  closeSettings();
+  offerPasswordsPage(() => false);
+  offerSyncPages(() => true);
 });

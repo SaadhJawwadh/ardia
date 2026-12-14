@@ -1,14 +1,22 @@
+import { Platform } from "react-native";
 import { create } from "zustand";
 import { logins, type LoginsState } from "../../platform/logins";
 import { settled } from "../pages/store";
-import { latestWins, passwordsAfterRefresh, passwordsLeftAfterStop, passwordsOffered, passwordsStillOnPhone } from "../../lib/passwords";
+import { latestWins, passwordsAfterRefresh, passwordsLeftAfterStop, passwordsOffered, passwordsStillOnPhone, type PasskeysState } from "../../lib/passwords";
 import { useSyncEnabled } from "../sync/hooks";
 
-export const usePasswords = create<{ state: LoginsState | null; leftByStop: boolean }>()(() => ({ state: null, leftByStop: false }));
+export const usePasswords = create<{ state: LoginsState | null; passkeys: PasskeysState | null; leftByStop: boolean }>()(() => ({
+  state: null,
+  passkeys: null,
+  leftByStop: false,
+}));
 
 const writes = latestWins<LoginsState>((state) => usePasswords.setState((s) => passwordsAfterRefresh(s, state)));
+const passkeysWrites = latestWins<PasskeysState>((passkeys) => usePasswords.setState({ passkeys }));
 
 export const passwordsState = () => usePasswords.getState().state;
+
+export const passkeysState = () => usePasswords.getState().passkeys;
 
 export const usePasswordsStillOnPhone = () => usePasswords((s) => passwordsStillOnPhone(s.state, s.leftByStop));
 
@@ -25,18 +33,26 @@ export async function removePasswordsFromPhone(): Promise<LoginsState | null> {
 
 export function usePasswordsOffered() {
   const state = usePasswords((s) => s.state);
-  return passwordsOffered(state, useSyncEnabled());
+  return passwordsOffered(state, useSyncEnabled(), Platform.OS === "ios" ? "ios" : "android");
+}
+
+export async function refreshPasskeys(): Promise<PasskeysState | null> {
+  return passkeysWrites.read(() => settled(() => logins.passkeysState(), null));
 }
 
 export async function refreshPasswords(): Promise<LoginsState | null> {
-  return writes.read(() => settled(() => logins.state(), null));
+  const [state] = await Promise.all([writes.read(() => settled(() => logins.state(), null)), refreshPasskeys()]);
+  return state;
 }
 
-let watching: { remove(): void } | null = null;
+let watching: { remove(): void }[] = [];
 
 export function watchPasswords() {
-  if (watching) return;
-  watching = logins.onChange((state) => writes.pushed(state));
+  if (watching.length) return;
+  watching = [
+    logins.onChange((state) => writes.pushed(state)),
+    logins.onPasskeysChange((passkeys) => passkeysWrites.pushed(passkeys)),
+  ];
   void refreshPasswords();
 }
 
@@ -46,8 +62,12 @@ export async function setPasswordsFill(on: boolean): Promise<LoginsState | null>
   return state;
 }
 
-export async function openAutoFillSettings() {
-  try {
-    await logins.openProviderSettings();
-  } catch {}
+export async function setPasskeysEnabled(enabled: boolean): Promise<PasskeysState | null> {
+  const next = await settled(() => logins.setPasskeysEnabled(enabled), null);
+  if (next) passkeysWrites.pushed(next);
+  return next;
+}
+
+export async function openAutoFillSettings(): Promise<boolean> {
+  return settled(() => logins.openProviderSettings(), false);
 }

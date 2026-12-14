@@ -2,6 +2,7 @@ package com.ardia.browser
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 internal class PageScriptlets(
     private val register: (String) -> (() -> Unit)?,
@@ -17,18 +18,17 @@ internal class PageScriptlets(
     @Volatile
     private var installed: String? = null
 
-    @Volatile
-    private var generation = 0L
+    private val generation = AtomicLong(0L)
 
     val isInstalled: Boolean get() = installed != null
 
     fun navigate(url: String) {
-        generation++
+        generation.incrementAndGet()
         show(url)
     }
 
     fun pageStarted(url: String) {
-        generation++
+        generation.incrementAndGet()
         show(url)
     }
 
@@ -43,34 +43,43 @@ internal class PageScriptlets(
 
     private fun install(script: String?) {
         if (script == installed) return
-        remove?.invoke()
+        val previous = remove
         remove = null
         installed = null
+        runCatching { previous?.invoke() }
         if (script == null) return
         remove = register(script) ?: return
         installed = script
     }
 
     fun beforeRequest(url: String, isCurrent: () -> Boolean): BeforeRequest {
-        val asked = generation
+        val asked = generation.get()
         val current = policyFor(url) == installed
         val done = CountDownLatch(1)
-        post(Runnable {
-            try {
-                if (asked == generation && isCurrent()) show(url)
-            } finally {
-                done.countDown()
-            }
-        })
+        val posted = runCatching {
+            post(Runnable {
+                try {
+                    if (asked == generation.get() && isCurrent()) show(url)
+                } finally {
+                    done.countDown()
+                }
+            })
+        }.isSuccess
         if (current) return BeforeRequest.CURRENT
-        return if (done.await(waitMillis, TimeUnit.MILLISECONDS)) BeforeRequest.INSTALLED else BeforeRequest.LATE
+        if (!posted) return BeforeRequest.LATE
+        return try {
+            if (done.await(waitMillis, TimeUnit.MILLISECONDS)) BeforeRequest.INSTALLED else BeforeRequest.LATE
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            BeforeRequest.LATE
+        }
     }
 
     fun forget() {
         remove = null
         url = null
         installed = null
-        generation++
+        generation.incrementAndGet()
     }
 
     private companion object {

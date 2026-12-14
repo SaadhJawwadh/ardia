@@ -89,7 +89,8 @@ export default function App() {
       offerBrowseForMePage(browseForMeOffered);
       offerTalkToMeNotices(() => talkToMeOffered() || PHONON_NOTICES !== null);
       offerPageSummaryPage(pageSummaryChoiceOffered);
-      offerPasswordsPage(() => passwordsOffered(passwordsState(), syncData().status.isEnabled));
+      const platform = Platform.OS === "ios" ? "ios" : "android";
+      offerPasswordsPage(() => passwordsOffered(passwordsState(), syncOffered() && syncData().status.isEnabled, platform));
       followDesign(applyDesign);
       startTelemetry();
       startBrowser(applyLaunchSettings);
@@ -97,10 +98,8 @@ export default function App() {
       startPageUi();
       startFullPageCapture();
       startSettingsSources();
-      if (syncOffered()) {
-        startSync();
-        watchPasswords();
-      }
+      if (syncOffered()) startSync();
+      if (syncOffered() || platform === "android") watchPasswords();
       startLinks();
       listenForBrowseForMe();
       runLaunchScenario();

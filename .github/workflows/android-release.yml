@@ -99,7 +99,7 @@ jobs:
         uses: ./.github/actions/phonon-android
       - name: The phone app's dependencies
         run: (cd apps/phone && pnpm install --frozen-lockfile)
-      - name: Build the release APK (lab off, sync not offered)
+      - name: Build the release APK (lab off, sync offered)
         env:
           COMMIT: ${{ steps.plan.outputs.commit }}
           VERSION: ${{ steps.plan.outputs.version }}
@@ -176,8 +176,16 @@ jobs:
             echo "Ardia for Android $VERSION, built from $COMMIT."
             echo
             echo "For Android 10 or newer on a 64-bit Arm phone. Download $apk, check it against $apk.sha256, and let your browser install it."
-            echo "This release doesn't sync with Ardia for Mac yet."
+            echo "Sync with Ardia for Mac is enabled in this release (tabs, Spaces, bookmarks, history, Send to Your Mac, and Your Mac's Tabs widget)."
             echo "A test build of Ardia installed before this one was signed with another key: uninstall it first."
+            echo
+            echo "Highlights:"
+            echo "- Mac Sync enabled in release builds with folder-based end-to-end encrypted sync, Spaces, Send to Device, and launcher widget/shortcut support."
+            echo "- Passkeys and Credential Manager UX in Settings > Passwords & Passkeys with a live WebView passkey toggle, readiness diagnostics, and provider settings link."
+            echo "- Whole-page CSS zoom, interactive Hide Distracting Items, and Open in App from the page menu."
+            echo "- Share Sheet multi-link extraction, Phone Space picker (Open Now and Save for Later), and Mac Space picker."
+            echo "- Android System Search indexing for open and pinned tabs (excluding Incognito), user CA certificate trust, and safe local HTML viewing."
+            echo "- Reliability and security hardening for content blocking, Talk to Me voice downloads, background media controls and restore, Search Tray, and edge navigation gestures."
           } > "$out/notes.md"
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --prerelease --latest=false --target "$COMMIT" \
             --title "Ardia for Android $VERSION" --notes-file "$out/notes.md" "$out/$apk" "$out/$apk.txt" "$out/$apk.sha256"

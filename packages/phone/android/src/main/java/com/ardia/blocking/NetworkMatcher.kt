@@ -176,8 +176,11 @@ internal object DomainMatch {
 }
 
 internal object Glob {
+    private const val MIN_STEPS_PER_CHECK = 16
+
     fun matches(pattern: String, text: CharArray, from: Int, to: Int, anchoredStart: Boolean, anchoredEnd: Boolean, context: RequestContext): Boolean {
         val budget = context.globSteps
+        if (budget <= 0) return false
         val patternEnd = pattern.length
         var p = 0
         var s = from
@@ -218,7 +221,7 @@ internal object Glob {
             s = starS
             p = starP
         }
-        context.globSteps = maxOf(steps, 0)
+        context.globSteps = maxOf(minOf(steps, budget - MIN_STEPS_PER_CHECK), 0)
         return result
     }
 
@@ -272,6 +275,7 @@ internal class RuleIndex private constructor(
         }
         for (id in unindexed) {
             val rule = rules[id]
+            if (rule.regex == null && context.globSteps <= 0) continue
             if (rule.applies(context) && rule.matchesUrl(context)) return true
         }
         return false

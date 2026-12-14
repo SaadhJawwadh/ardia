@@ -39,13 +39,40 @@ object SystemSnapshots {
                 )
             }
         val targets = snapshot.devicesThatReceiveTabs(profile.syncId).map { SystemDevice(it.id, it.name, it.kind) }
+        val spaces = snapshot.profiles.map { synced ->
+            SystemSpace(
+                id = synced.syncId,
+                name = synced.name,
+                color = synced.color,
+                icon = synced.icon,
+                isDefault = synced.isDefault,
+                sendTargets = snapshot.devicesThatReceiveTabs(synced.syncId).map { it.id },
+            )
+        }
+        val macSpaces = snapshot.profiles.mapNotNull { synced ->
+            val macTargets = snapshot.devicesThatReceiveTabs(synced.syncId).filter { it.kind == SyncedDevice.MAC }.map { it.id }
+            if (macTargets.isEmpty()) return@mapNotNull null
+            SystemSpace(
+                id = synced.syncId,
+                name = synced.name,
+                color = synced.color,
+                icon = synced.icon,
+                isDefault = synced.isDefault,
+                sendTargets = macTargets,
+            )
+        }
+        val allTargets = (targets + snapshot.profiles.flatMap { snapshot.devicesThatReceiveTabs(it.syncId) }.map { SystemDevice(it.id, it.name, it.kind) })
+            .distinctBy { it.id }
         return SystemSnapshot(
             isSyncEnabled = true,
             macTabs = macs,
-            sendTargets = targets,
+            sendTargets = allTargets,
             gradient = if (colorChoice == null) profile.theme?.colors.orEmpty() else emptyList(),
             darkGradient = if (colorChoice == null) profile.theme?.darkColors else null,
             color = colorChoice ?: profile.color,
+            spaces = spaces,
+            selectedSpaceId = profile.syncId,
+            macSpaces = macSpaces,
         )
     }
 }
@@ -57,6 +84,7 @@ class SystemSnapshotExporter(private val context: Context, private val store: Sy
     suspend fun export(snapshot: SystemSnapshot) {
         val previous = last ?: withContext(Dispatchers.IO) { store.loadSnapshot() }
         last = previous
+        if (publishes) withContext(Dispatchers.IO) { TabSearchIndex.refresh(context) }
         if (snapshot == previous) return
         val saved = withContext(Dispatchers.IO) { store.save(snapshot) }
         if (!saved) return

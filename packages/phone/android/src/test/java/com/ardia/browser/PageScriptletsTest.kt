@@ -177,4 +177,46 @@ class PageScriptletsTest {
             pump.shutdownNow()
         }
     }
+
+    @Test
+    fun anInterruptedWaitOrBrokenPostReturnsLateWithoutCrashing() {
+        val page = Page()
+        page.scriptlets.navigate("https://trusted.example/")
+        val interrupted = requests.submit<Boolean> {
+            Thread.currentThread().interrupt()
+            try {
+                page.scriptlets.beforeRequest("https://posted.example/") { true } == PageScriptlets.BeforeRequest.LATE &&
+                    Thread.currentThread().isInterrupted
+            } finally {
+                Thread.interrupted()
+            }
+        }.get(5, TimeUnit.SECONDS)
+        assertTrue(interrupted)
+
+        val failingPost = PageScriptlets(
+            register = { { } },
+            post = { error("handler shut down") },
+            policyFor = { "scriptlets" },
+            waitMillis = 5_000,
+        )
+        val started = System.nanoTime()
+        assertEquals(PageScriptlets.BeforeRequest.LATE, failingPost.beforeRequest("https://posted.example/") { true })
+        assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(1))
+    }
+
+    @Test
+    fun aThrowingRemovalHookDoesNotPreventRemovingOrReplacingScriptlets() {
+        val page = Page()
+        val flaky = PageScriptlets(
+            register = { { error("dead webview") } },
+            post = page.main::post,
+            policyFor = { url -> if ("trusted" in url) null else "scriptlets" },
+        )
+        flaky.navigate("https://first.example/")
+        assertTrue(flaky.isInstalled)
+        flaky.navigate("https://trusted.example/")
+        assertFalse(flaky.isInstalled)
+        flaky.navigate("https://second.example/")
+        assertTrue(flaky.isInstalled)
+    }
 }

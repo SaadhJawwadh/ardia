@@ -5,6 +5,7 @@ import com.ardia.browser.android.system.SystemDevice
 import com.ardia.browser.android.system.SystemDeviceTabs
 import com.ardia.browser.android.system.SystemSnapshot
 import com.ardia.browser.android.system.SystemSnapshots
+import com.ardia.browser.android.system.SystemSpace
 import com.ardia.browser.android.system.SystemStore
 import com.ardia.browser.android.system.SystemTab
 import com.ardia.sync.DeviceTabs
@@ -38,6 +39,9 @@ class SystemSnapshotTest {
         gradient = listOf("#112233", "#445566"),
         darkGradient = listOf("#000000"),
         color = "blue",
+        spaces = listOf(SystemSpace("p1", "Personal", "blue", isDefault = true, sendTargets = listOf("mac-1"))),
+        selectedSpaceId = "p1",
+        macSpaces = listOf(SystemSpace("p1", "Personal", "blue", isDefault = true, sendTargets = listOf("mac-1"))),
     )
 
     @Test
@@ -111,9 +115,25 @@ class SystemSnapshotTest {
         assertEquals(listOf("new-mac"), snapshot.sendTargets.map { it.id })
         assertEquals(listOf("#AA0000", "#00AA00"), snapshot.gradient)
         assertEquals("purple", snapshot.color)
+        assertEquals(listOf("p1"), snapshot.spaces.map { it.id })
+        assertEquals("p1", snapshot.selectedSpaceId)
+        assertEquals(listOf("p1"), snapshot.macSpaces.map { it.id })
         val picked = SystemSnapshots.of(SyncState(isEnabled = true), SyncSnapshot(devices, listOf(profile)), null, "red")
         assertTrue(picked.gradient.isEmpty())
         assertEquals("red", picked.color)
+    }
+
+    @Test
+    fun macSpacesExcludeProfilesWithoutMacReceiversWhilePhoneSpacesKeepAll() {
+        val devices = listOf(
+            SyncedDevice("mac-1", "MacBook Pro", SyncedDevice.MAC, lastSeen = 20.0, isCurrent = false, canReceiveTabs = true),
+            SyncedDevice("phone-2", "Other Phone", SyncedDevice.PHONE, lastSeen = 20.0, isCurrent = false, canReceiveTabs = true),
+        )
+        val personal = SyncedProfile(syncId = "p1", name = "Personal", color = "plum", isDefault = true, sendTargets = listOf("mac-1"))
+        val phoneOnly = SyncedProfile(syncId = "p2", name = "Mobile", color = "blue", isDefault = false, sendTargets = listOf("phone-2"))
+        val snapshot = SystemSnapshots.of(SyncState(isEnabled = true), SyncSnapshot(devices, listOf(personal, phoneOnly)), personal, null)
+        assertEquals(listOf("p1", "p2"), snapshot.spaces.map { it.id })
+        assertEquals(listOf("p1"), snapshot.macSpaces.map { it.id })
     }
 
     @Test

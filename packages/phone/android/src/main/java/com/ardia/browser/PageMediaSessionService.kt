@@ -52,8 +52,8 @@ class PageMediaSessionService : MediaSessionService() {
         main.removeCallbacks(tell)
         PageMediaSessionHub.serviceDown()
         session?.let { held ->
-            held.player.release()
             held.release()
+            held.player.release()
         }
         session = null
         super.onDestroy()

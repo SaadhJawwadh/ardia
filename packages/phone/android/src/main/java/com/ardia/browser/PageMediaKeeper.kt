@@ -17,6 +17,7 @@ class PageMediaKeeper {
 
     fun claim(id: String, claim: Claim?, now: Long) {
         if (claim == null) {
+            playAsked.remove(id)
             if (claims.remove(id)?.claim?.hasVideo == true) lingering[id] = now + LINGER_MS
             return
         }
@@ -58,10 +59,12 @@ class PageMediaKeeper {
 
     fun visibleHold(now: Long, keepsPlaying: Boolean): String? {
         lingering.entries.removeAll { it.value <= now }
+        playAsked.entries.removeAll { it.value <= now }
         if (!keepsPlaying) return null
         val video = claims.entries.filter { it.value.claim.hasVideo }
         video.filter { fresh(it.value, now) }.maxByOrNull { it.value.claim.startedAt }?.let { return it.key }
         heldPaused(now)?.let { return it.first }
+        playAsked.entries.filter { claims[it.key]?.claim?.hasVideo == true }.maxByOrNull { it.value }?.let { return it.key }
         return lingering.maxByOrNull { it.value }?.key
     }
 
@@ -84,7 +87,17 @@ class PageMediaKeeper {
     fun parks(id: String, now: Long): Boolean {
         val heard = claims[id]
         if (heard != null && heard.claim.hasVideo && id in kept(now).firm) return true
-        return (playAsked[id] ?: Long.MIN_VALUE) > now
+        val until = playAsked[id] ?: return false
+        if (until <= now) {
+            playAsked.remove(id)
+            return false
+        }
+        return true
+    }
+
+    fun hasPlayAsked(now: Long): Boolean {
+        playAsked.entries.removeAll { it.value <= now }
+        return playAsked.isNotEmpty()
     }
 
     fun playAsked(id: String, now: Long) {

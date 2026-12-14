@@ -7,7 +7,7 @@ object SyncOffer {
     @Volatile
     internal var forTests: Boolean? = null
 
-    val isOffered: Boolean get() = forTests ?: PhoneLab.isOn
+    val isOffered: Boolean get() = forTests ?: true
 
     class NotOffered : IllegalStateException("sync is not offered in this build")
 

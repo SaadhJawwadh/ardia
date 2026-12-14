@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.Lifecycle
 import com.ardia.browser.PageMediaFloat
+import com.ardia.browser.android.system.TabSearchIndex
 import com.ardia.phone.AppIcons
 import com.ardia.phone.FirstScreenDrawn
 import com.ardia.phone.InsetHold
@@ -44,7 +45,7 @@ class BrowserActivity : ReactActivity() {
         InsetsLab.watch(this)
         InsetHold.install(this)
         SystemBars.apply(window)
-        PhoneSystemLinks.activityStarted(intent, restored = savedInstanceState != null)
+        PhoneSystemLinks.activityStarted(intent, restored = savedInstanceState != null, localHtmlReader = LocalHtmlAccess.reader(this))
         if (savedInstanceState == null) TalkLab.startIfAsked(this)
         AppIcons.markTask(this)
         PictureInPicture.created(this)
@@ -73,6 +74,7 @@ class BrowserActivity : ReactActivity() {
         PictureInPicture.stopped(isInPictureInPictureMode)
         away = true
         AppIcons.applyWanted(this) { away }
+        TabSearchIndex.refreshAsync(applicationContext)
     }
 
     override fun onUserLeaveHint() {
@@ -98,7 +100,7 @@ class BrowserActivity : ReactActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        PhoneSystemLinks.receive(intent)
+        PhoneSystemLinks.receive(intent, localHtmlReader = LocalHtmlAccess.reader(this))
         TalkLab.startIfAsked(this)
     }
 

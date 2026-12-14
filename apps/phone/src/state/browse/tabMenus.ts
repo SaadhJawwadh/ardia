@@ -10,7 +10,7 @@ import type { TrayRow } from "../search/omnibox";
 import { canForgetSearch, forgetSearch } from "../search/store";
 import { closeTabById, currentTabs, deleteArchivedTabsById, setIncognito, useTabs } from "../tabs/store";
 import { isSyncableUrl, type BrowserTab } from "../tabs/tabModels";
-import { recentOtherTabs, tabMenuTitle } from "../tabs/tabsState";
+import { isPrivateTab, recentOtherTabs, tabMenuTitle } from "../tabs/tabsState";
 import { showToast } from "../toasts/store";
 import { openPage, openTab, reopenArchived } from "./store";
 
@@ -50,11 +50,14 @@ export function trayRowActions(row: TrayRow): RowAction[] {
   }
   if (row.kind === "calc") return [{ label: actionWords.copyText, icon: iconRoles.copyText, run: () => quietly(() => copyText(row.value)) }];
   if (row.kind === "paste" || row.kind === "browseForMe") return [];
-  return [
-    { label: incognito ? "Open in New Tab" : "Open in Incognito Tab", icon, run: () => openSwitchingMode(row.url, "typed") },
-    { label: actionWords.copyLink, icon: iconRoles.copyLink, run: () => copyLink(row.url) },
-    { label: actionWords.share, icon: iconRoles.share, run: () => quietly(() => shareLink(cleanUrl(row.url), cleanLinkTitle(row.title, row.url))) },
-  ];
+  const actions: RowAction[] = [{ label: incognito ? "Open in New Tab" : "Open in Incognito Tab", icon, run: () => openSwitchingMode(row.url, "typed") }];
+  if (isSyncableUrl(row.url)) {
+    actions.push(
+      { label: actionWords.copyLink, icon: iconRoles.copyLink, run: () => copyLink(row.url) },
+      { label: actionWords.share, icon: iconRoles.share, run: () => quietly(() => shareLink(cleanUrl(row.url), cleanLinkTitle(row.title, row.url))) },
+    );
+  }
+  return actions;
 }
 
 export function copyLink(url: string) {
@@ -87,7 +90,10 @@ export const switchToTab = (id: string) => openTab(id);
 
 export function closeFrontTab() {
   const id = currentTabs().selectedId;
-  if (id) closeTabById(id);
+  if (!id) return;
+  closeTabById(id);
+  const next = currentTabs();
+  if (next.selectedId) setIncognito(isPrivateTab(next, next.selectedId));
 }
 
 export const openArchivedTab = (tab: BrowserTab) => reopenArchived(tab);

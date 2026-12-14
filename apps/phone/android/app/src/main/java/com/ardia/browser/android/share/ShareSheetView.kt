@@ -10,7 +10,9 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -55,6 +57,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ardia.browser.android.R
 import com.ardia.browser.android.system.SystemDevice
+import com.ardia.browser.android.system.SystemSpace
+import com.ardia.browser.android.system.SystemTab
 import com.ardia.design.ArdiaLogoMark
 import com.ardia.design.ArdiaSymbols
 import com.ardia.design.ArdiaThemeState
@@ -73,14 +77,21 @@ object SharePalette {
     val group = adaptive(Color.White, ardiaColor(0x2C2C2E))
     val scrim = Color.Black.copy(alpha = 0.32f)
     val rowPressed = adaptive(Color.Black.copy(alpha = 0.05f), Color.White.copy(alpha = 0.08f))
+    val chipBorder = adaptive(Color.Black.copy(alpha = 0.12f), Color.White.copy(alpha = 0.16f))
 }
 
 object ShareTags {
     const val CARD = "share.card"
     const val OPEN = "share.open"
+    const val SAVE_LATER = "share.saveLater"
     const val CLOSE = "share.close"
     const val TARGET = "share.target"
     const val DONE = "share.done"
+    const val LINK_PICKER = "share.linkPicker"
+    const val LINK_ALL = "share.linkAll"
+    const val LINK_ITEM = "share.linkItem"
+    const val PHONE_SPACES = "share.phoneSpaces"
+    const val MAC_SPACES = "share.macSpaces"
 }
 
 @Composable
@@ -130,9 +141,10 @@ fun ShareSheetView(model: ShareSheetModel) {
                 ) { phase ->
                     when (phase) {
                         ShareSheetModel.Phase.Ready -> if (model.hasContent) ShareActions(model) else NothingToShare()
-                        is ShareSheetModel.Phase.Sending -> Box(Modifier.fillMaxWidth().heightIn(min = 160.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
-                        }
+                        is ShareSheetModel.Phase.Sending, ShareSheetModel.Phase.Saving -> Box(
+                            Modifier.fillMaxWidth().heightIn(min = 160.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { CircularProgressIndicator() }
                         is ShareSheetModel.Phase.Done -> Confirmation(phase)
                     }
                 }
@@ -146,14 +158,23 @@ private fun ShareHeader(model: ShareSheetModel) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.small)) {
         ArdiaLogoMark(Modifier.size(width = 40.dp, height = 32.dp))
         Column(Modifier.weight(1f)) {
+            val headingText = when {
+                model.page.title.isNotBlank() -> model.page.title
+                model.hasMultipleLinks -> "${model.links.size} Links"
+                else -> model.page.displayTitle.ifEmpty { stringResource(R.string.app_name) }
+            }
             Text(
-                model.page.displayTitle.ifEmpty { stringResource(R.string.app_name) },
+                headingText,
                 style = ArdiaType.headline,
                 color = BrowsePalette.foregroundPrimary.current,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            model.page.host?.let {
+            val subtitleText = when {
+                model.hasMultipleLinks -> "${model.links.size} links extracted"
+                else -> model.page.host
+            }
+            subtitleText?.let {
                 Text(it, style = ArdiaType.subheadline, color = BrowsePalette.foregroundSecondary.current, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -175,16 +196,48 @@ private fun ShareHeader(model: ShareSheetModel) {
 @Composable
 private fun ShareActions(model: ShareSheetModel) {
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.medium)) {
+        if (model.hasMultipleLinks) {
+            LinkPickerSection(model)
+        }
+        if (model.phoneSpaces.isNotEmpty()) {
+            SpacePickerSection(
+                title = "Phone Space",
+                spaces = model.phoneSpaces,
+                selected = model.selectedPhoneSpace,
+                tag = ShareTags.PHONE_SPACES,
+                onSelect = model::selectPhoneSpace,
+            )
+        }
         ShareGroup {
+            val openTitle = when {
+                !model.opensPage -> stringResource(R.string.share_search_in_ardia)
+                model.activeUrls.size > 1 -> "Open ${model.activeUrls.size} Links in Ardia"
+                else -> stringResource(R.string.share_open_in_ardia)
+            }
             ShareRow(
-                title = stringResource(if (model.opensPage) R.string.share_open_in_ardia else R.string.share_search_in_ardia),
+                title = openTitle,
+                subtitle = model.selectedPhoneSpace?.name,
                 icon = if (model.opensPage) ArdiaSymbols.arrowUpForwardAppFill else ArdiaSymbols.magnifyingglass,
                 modifier = Modifier.testTag(ShareTags.OPEN),
                 onClick = model::openInArdia,
             )
+            if (model.opensPage) {
+                HorizontalDivider(Modifier.padding(start = ShareRowLayout.dividerInset))
+                val saveSubtitle = buildList {
+                    if (model.activeUrls.size > 1) add("${model.activeUrls.size} links")
+                    model.selectedPhoneSpace?.let { add(it.name) }
+                }.joinToString(" · ").ifEmpty { null }
+                ShareRow(
+                    title = "Save for Later",
+                    subtitle = saveSubtitle,
+                    icon = ArdiaSymbols.archiveboxFill,
+                    modifier = Modifier.testTag(ShareTags.SAVE_LATER),
+                    onClick = model::saveForLater,
+                )
+            }
         }
         val targets = model.sendTargets
-        if (targets.isNotEmpty()) {
+        if (targets.isNotEmpty() || model.macSpaces.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.tight)) {
                 Text(
                     stringResource(if (model.sendsOnlyToMacs) R.string.share_send_to_your_mac else R.string.share_send_to_your_devices),
@@ -192,10 +245,26 @@ private fun ShareActions(model: ShareSheetModel) {
                     color = BrowsePalette.foregroundSecondary.current,
                     modifier = Modifier.padding(start = Spacing.page).semantics { heading() },
                 )
-                ShareGroup {
-                    targets.forEachIndexed { index, device ->
-                        if (index > 0) HorizontalDivider(Modifier.padding(start = ShareRowLayout.dividerInset))
-                        ShareRow(device.name, deviceIcon(device), Modifier.testTag(ShareTags.TARGET)) { model.send(device) }
+                if (model.macSpaces.isNotEmpty()) {
+                    SpacePickerRow(
+                        spaces = model.macSpaces,
+                        selected = model.selectedMacSpace,
+                        tag = ShareTags.MAC_SPACES,
+                        onSelect = model::selectMacSpace,
+                    )
+                }
+                if (targets.isNotEmpty()) {
+                    ShareGroup {
+                        targets.forEachIndexed { index, device ->
+                            if (index > 0) HorizontalDivider(Modifier.padding(start = ShareRowLayout.dividerInset))
+                            ShareRow(
+                                title = device.name,
+                                subtitle = model.selectedMacSpace?.name,
+                                icon = deviceIcon(device),
+                                modifier = Modifier.testTag(ShareTags.TARGET),
+                                onClick = { model.send(device) },
+                            )
+                        }
                     }
                 }
             }
@@ -206,6 +275,113 @@ private fun ShareActions(model: ShareSheetModel) {
                 color = BrowsePalette.foregroundSecondary.current,
                 modifier = Modifier.padding(horizontal = Spacing.page),
             )
+        }
+    }
+}
+
+@Composable
+private fun LinkPickerSection(model: ShareSheetModel) {
+    Column(Modifier.testTag(ShareTags.LINK_PICKER), verticalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+        Text(
+            "Links (${model.links.size})",
+            style = ArdiaType.footnote.semibold,
+            color = BrowsePalette.foregroundSecondary.current,
+            modifier = Modifier.padding(start = Spacing.page).semantics { heading() },
+        )
+        ShareGroup {
+            SelectableLinkRow(
+                title = "All ${model.links.size} links",
+                subtitle = null,
+                selected = model.selectAllLinks,
+                modifier = Modifier.testTag(ShareTags.LINK_ALL),
+                onClick = model::pickAllLinks,
+            )
+            model.links.forEach { url ->
+                HorizontalDivider(Modifier.padding(start = ShareRowLayout.dividerInset))
+                val host = SystemTab("", url).host ?: url
+                SelectableLinkRow(
+                    title = host,
+                    subtitle = url,
+                    selected = !model.selectAllLinks && model.chosenUrl == url,
+                    modifier = Modifier.testTag(ShareTags.LINK_ITEM),
+                    onClick = { model.pickLink(url) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectableLinkRow(title: String, subtitle: String?, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = Spacing.page, vertical = Spacing.small),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            ArdiaSymbols.link,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = if (selected) Palette.formAccent.current else BrowsePalette.foregroundSecondary.current,
+        )
+        Spacer(Modifier.width(Spacing.small))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = ArdiaType.body, color = BrowsePalette.foregroundPrimary.current, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) {
+                Text(subtitle, style = ArdiaType.footnote, color = BrowsePalette.foregroundSecondary.current, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (selected) {
+            Spacer(Modifier.width(Spacing.small))
+            Icon(ArdiaSymbols.checkmark, contentDescription = null, modifier = Modifier.size(16.dp), tint = Palette.formAccent.current)
+        }
+    }
+}
+
+@Composable
+private fun SpacePickerSection(title: String, spaces: List<SystemSpace>, selected: SystemSpace?, tag: String, onSelect: (SystemSpace) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+        Text(
+            title,
+            style = ArdiaType.footnote.semibold,
+            color = BrowsePalette.foregroundSecondary.current,
+            modifier = Modifier.padding(start = Spacing.page).semantics { heading() },
+        )
+        SpacePickerRow(spaces = spaces, selected = selected, tag = tag, onSelect = onSelect)
+    }
+}
+
+@Composable
+private fun SpacePickerRow(spaces: List<SystemSpace>, selected: SystemSpace?, tag: String, onSelect: (SystemSpace) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).testTag(tag),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.tight),
+    ) {
+        spaces.forEach { space ->
+            val isSelected = selected?.id == space.id
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(if (isSelected) Palette.formAccent.current else SharePalette.group.current)
+                    .border(1.dp, if (isSelected) Palette.formAccent.current else SharePalette.chipBorder.current, RoundedCornerShape(percent = 50))
+                    .clickable(role = Role.Tab) { onSelect(space) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (isSelected) {
+                    Icon(ArdiaSymbols.checkmark, contentDescription = null, modifier = Modifier.size(13.dp), tint = Color.White)
+                }
+                Text(
+                    space.name,
+                    style = ArdiaType.subheadline.semibold,
+                    color = if (isSelected) Color.White else BrowsePalette.foregroundPrimary.current,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -223,7 +399,7 @@ private fun ShareGroup(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun ShareRow(title: String, icon: ImageVector, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun ShareRow(title: String, icon: ImageVector, modifier: Modifier = Modifier, subtitle: String? = null, onClick: () -> Unit) {
     Row(
         modifier
             .fillMaxWidth()
@@ -239,7 +415,12 @@ private fun ShareRow(title: String, icon: ImageVector, modifier: Modifier = Modi
             Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp), tint = Color.White)
         }
         Spacer(Modifier.width(Spacing.small))
-        Text(title, style = ArdiaType.body, color = BrowsePalette.foregroundPrimary.current, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = ArdiaType.body, color = BrowsePalette.foregroundPrimary.current, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = ArdiaType.footnote, color = BrowsePalette.foregroundSecondary.current, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 
@@ -253,8 +434,20 @@ private fun NothingToShare() {
 @Composable
 private fun Confirmation(phase: ShareSheetModel.Phase.Done) {
     val message = when (val text = phase.message) {
-        is ShareSheetModel.Message.Sent -> stringResource(R.string.share_sent_to, text.deviceName)
+        is ShareSheetModel.Message.Sent -> when {
+            text.count > 1 && text.spaceName != null -> "Sent ${text.count} links to ${text.deviceName} (${text.spaceName})"
+            text.count > 1 -> "Sent ${text.count} links to ${text.deviceName}"
+            text.spaceName != null -> "${stringResource(R.string.share_sent_to, text.deviceName)} (${text.spaceName})"
+            else -> stringResource(R.string.share_sent_to, text.deviceName)
+        }
         is ShareSheetModel.Message.CouldNotSend -> stringResource(R.string.share_could_not_send, text.deviceName)
+        is ShareSheetModel.Message.Saved -> when {
+            text.count > 1 && text.spaceName != null -> "Saved ${text.count} links for later in ${text.spaceName}"
+            text.count > 1 -> "Saved ${text.count} links for later"
+            text.spaceName != null -> "Saved for later in ${text.spaceName}"
+            else -> "Saved for later"
+        }
+        ShareSheetModel.Message.CouldNotSave -> "Couldn’t save for later."
         ShareSheetModel.Message.CouldNotOpen -> stringResource(R.string.share_could_not_open)
     }
     Column(

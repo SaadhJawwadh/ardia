@@ -2,6 +2,12 @@ package com.ardia.phone
 
 import android.content.Context
 import android.content.ContextWrapper
+import com.ardia.browser.PageEngine
+import com.ardia.browser.PageFilter
+import com.ardia.browser.PageSetup
+import com.ardia.browser.PageZoom
+import com.ardia.browser.PopupRequest
+import com.ardia.browser.WebsiteDataKind
 import java.io.File
 import java.nio.file.Files
 import org.junit.After
@@ -37,6 +43,36 @@ class PageCapabilitiesTest {
         val payload = PageCapabilities.payload(app)
         assertEquals(false, payload["ready"])
         assertEquals(false, payload["supportsPrivatePages"])
+        assertEquals(false, payload["pageZoomScalesTextOnly"])
+        assertEquals(PageZoom.levels, payload["pageZoomLevels"])
         assertEquals(false, PhonePages.hasEngine())
+    }
+
+    @Test
+    fun capabilitiesReportWholePageZoomWithEnginePresent() {
+        val engine = object : PageEngine {
+            override val name = "Fake"
+            override val isDevelopmentOnly = false
+            override val separatesPrivatePages = true
+            override val livePageIds = emptyList<String>()
+            override var filter: PageFilter? = null
+            override var privateFilter: PageFilter? = null
+            override var isInspectable = false
+            override var onPrivateBrowsingEnded: (() -> Unit)? = null
+            override fun open(id: String, setup: PageSetup) = throw UnsupportedOperationException()
+            override fun openPopup(id: String, popup: PopupRequest) = throw UnsupportedOperationException()
+            override fun existing(id: String) = null
+            override fun close(id: String) = Unit
+            override fun discardBackgroundPages() = Unit
+            override fun refreshSitePreferences() = Unit
+            override fun attach(activity: Context) = Unit
+            override fun detach(activity: Context) = Unit
+            override fun warmUp() = Unit
+            override suspend fun clearWebsiteData(kinds: Set<WebsiteDataKind>) = Unit
+        }
+        val payload = PageCapabilities.of(engine)
+        assertEquals(true, payload["ready"])
+        assertEquals(false, payload["pageZoomScalesTextOnly"])
+        assertEquals(PageZoom.levels, payload["pageZoomLevels"])
     }
 }

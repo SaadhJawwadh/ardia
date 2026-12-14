@@ -270,3 +270,31 @@ test("the page menu's switches that close the menu and reload the page say so in
   assert.equal(menuSwitchHint("desktopSite"), MENU_SWITCH_RELOAD_HINT);
   assert.equal(menuSwitchHint("nightShade"), undefined);
 });
+
+test("Hide Distracting Items, Show Hidden Items, and Open in App follow live web page state", async () => {
+  const { hiddenItemsDetail, withMenuExtras } = await import("./pageMenu.ts");
+  const web = menuModel(input({ canHideItems: true, hiddenItemsCount: 3, canOpenInApp: true }));
+  assert.equal(web.hideItems, true);
+  assert.equal(web.hiddenItemsCount, 3);
+  assert.equal(web.clearHiddenItems, true);
+  assert.equal(web.openInApp, true);
+  assert.equal(hiddenItemsDetail(3), "3 hidden");
+  assert.equal(hiddenItemsDetail(0), null);
+  assert.equal(hiddenItemsDetail(-2), null);
+
+  const nonWeb = menuModel(input({ url: "about:blank", canHideItems: true, hiddenItemsCount: 3, canOpenInApp: true }));
+  assert.equal(nonWeb.hideItems, false);
+  assert.equal(nonWeb.clearHiddenItems, false);
+  assert.equal(nonWeb.openInApp, false);
+
+  const noPage = menuModel(input({ hasPage: false, canHideItems: true, hiddenItemsCount: 2, canOpenInApp: true }));
+  assert.equal(noPage.hideItems, false);
+  assert.equal(noPage.clearHiddenItems, false);
+  assert.equal(noPage.openInApp, false);
+
+  const merged = withMenuExtras(menuModel(input()), { canHideItems: true, hiddenItemsCount: 2.9, canOpenInApp: true });
+  assert.equal(merged.hideItems, true);
+  assert.equal(merged.hiddenItemsCount, 2);
+  assert.equal(merged.clearHiddenItems, true);
+  assert.equal(merged.openInApp, true);
+});

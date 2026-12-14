@@ -12,7 +12,112 @@ export function passwordsMirroredBucket(count: number): PasswordsMirroredBucket 
   return "1000+";
 }
 
-export const passwordsOffered = (state: PasswordsState | null, syncEnabled: boolean) => syncEnabled && state?.supported === true;
+export const passwordsOffered = (state: PasswordsState | null, syncEnabled: boolean, platform: "android" | "ios" = "ios") =>
+  platform === "android" || (syncEnabled && state?.supported === true);
+
+export type PasskeysState = {
+  enabled: boolean;
+  supported: boolean;
+  credentialManagerAvailable: boolean;
+  hasSetOriginPermission: boolean;
+  entitled: boolean;
+  webViewProvider: string | null;
+};
+
+export type PasskeysReadinessStatus = "loading" | "ready" | "disabled" | "unsupportedOs" | "needsWebViewUpdate" | "needsPermission" | "pending";
+
+export type PasskeysReadiness = {
+  status: PasskeysReadinessStatus;
+  badge: string;
+  tone: "ready" | "neutral" | "warning";
+  summary: string;
+  guidance: string;
+  providerLabel: string | null;
+};
+
+export const PASSKEYS_COPY = {
+  section: "Passkeys",
+  toggle: "Use Passkeys in Ardia",
+  statusLabel: "Passkey Status",
+  providerPrefix: "WebView",
+  manageProviders: "Open Password & Passkey Settings",
+  manageProvidersDetail: "Choose which passkey or password manager answers requests on this phone.",
+  footerReady: "Sites can create and sign in with passkeys through Android’s Credential Manager. Choose your passkey manager in Android settings; providers must also allow Ardia.",
+} as const;
+
+export function passkeysReadiness(state: PasskeysState | null): PasskeysReadiness {
+  if (!state) {
+    return {
+      status: "loading",
+      badge: "Checking…",
+      tone: "neutral",
+      summary: "Checking passkey support on this phone.",
+      guidance: PASSKEYS_COPY.footerReady,
+      providerLabel: null,
+    };
+  }
+  const providerLabel = state.webViewProvider;
+  if (!state.enabled) {
+    return {
+      status: "disabled",
+      badge: "Off",
+      tone: "neutral",
+      summary: "Passkeys in Ardia are turned off.",
+      guidance: "Turn on Use Passkeys in Ardia to let websites create and use passkeys with your Android credential provider.",
+      providerLabel,
+    };
+  }
+  if (!state.credentialManagerAvailable) {
+    return {
+      status: "unsupportedOs",
+      badge: "Android 14+ needed",
+      tone: "warning",
+      summary: "Passkeys require Android 14 or newer.",
+      guidance: "Update Android to version 14 or newer to use Credential Manager passkeys in Ardia.",
+      providerLabel,
+    };
+  }
+  if (!state.supported) {
+    return {
+      status: "needsWebViewUpdate",
+      badge: "Update WebView",
+      tone: "warning",
+      summary: "Update Android System WebView to support passkeys.",
+      guidance: "Update Android System WebView or Chrome in Google Play, then select a passkey provider in Android’s Password & Passkey settings.",
+      providerLabel,
+    };
+  }
+  if (!state.hasSetOriginPermission) {
+    return {
+      status: "needsPermission",
+      badge: "Setup needed",
+      tone: "warning",
+      summary: "Ardia cannot pass website origins to Credential Manager.",
+      guidance: "Install an official Ardia build with Credential Manager origin permission and choose a provider in Android settings.",
+      providerLabel,
+    };
+  }
+  if (!state.entitled) {
+    return {
+      status: "pending",
+      badge: "Setup needed",
+      tone: "warning",
+      summary: "Open a web page to activate passkeys, or update Android System WebView.",
+      guidance: "Open any site in a tab to verify WebView browser passkey mode, and make sure a passkey provider is enabled in Android settings.",
+      providerLabel,
+    };
+  }
+  return {
+    status: "ready",
+    badge: "Ready",
+    tone: "ready",
+    summary: "Websites can request passkeys through Credential Manager.",
+    guidance: PASSKEYS_COPY.footerReady,
+    providerLabel,
+  };
+}
+
+export const passwordsRowTitle = (platform: "android" | "ios") => (platform === "android" ? "Passwords & Passkeys" : "Passwords");
 
 export const passwordsLeftAfterStop = (removed: unknown) => removed === false;
 
@@ -34,7 +139,7 @@ export function passwordsLeftCopy(platform: "android" | "ios"): PasswordsLeftCop
 export type PasswordsCopy = { title: string; autofill: string; on: string; off: string; footerOff: string; footerOn: string };
 
 export function passwordsCopy(platform: "android" | "ios"): PasswordsCopy {
-  const common = { title: "Passwords", autofill: "AutoFill Passwords", on: "On", off: "Off" };
+  const common = { title: passwordsRowTitle(platform), autofill: "AutoFill Passwords", on: "On", off: "Off" };
   return platform === "ios"
     ? { ...common, autofill: "Fill Passwords from Your Mac", footerOff: "Fills passwords saved on your Mac into Ardia’s tabs after Face ID or your passcode. Choose Fill Password in the page menu to use a saved login.", footerOn: "Passwords from every profile you sync fill only in Ardia’s tabs, private ones too, after Face ID or your passcode. Choose Fill Password in the page menu." }
     : {

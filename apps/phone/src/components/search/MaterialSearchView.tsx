@@ -11,8 +11,9 @@ import { rowMenuItems, useRowConfirm } from "./rowConfirm";
 import { useSurface } from "../../state/browse/hooks";
 import { useSearchCompletedFor, useSearchCompletion, useSearchFieldVersion, useSearchFromDockedMenu, useSearchInitialText, useSearchOpen, useSearchRows, useSearchSession, useSearchText } from "../../state/search/hooks";
 import { refinedText, type TrayRow } from "../../state/search/omnibox";
-import { searchState, setSearchText, typeSearch } from "../../state/search/store";
+import { clearSearchText, searchState, setSearchText, typeSearch } from "../../state/search/store";
 import { coverTray, useTrayCovers } from "../../state/search/trayBack";
+import { useOnboarding } from "../../state/onboarding/store";
 import { useIncognito, useSelectedTab } from "../../state/tabs/hooks";
 import { useTabs } from "../../state/tabs/store";
 import { countUsage } from "../../state/telemetry/telemetry";
@@ -122,6 +123,13 @@ export function MaterialSearchField({ open, dockedMenu = false, spread }: { open
   const landingStyle = useAnimatedStyle(() => ({ opacity: spread ? Math.max(0, 1 - 2 * spread.value) : 0 }));
   const openedAt = useRef(Date.now());
   const submitted = useRef(false);
+  const voice = useVoice((state) => state.presented);
+  const voiceNow = useRef(voice);
+  voiceNow.current = voice;
+  const voiceWasUp = useRef(voice);
+  const onboarding = useOnboarding((state) => state.showing);
+  const onboardingNow = useRef(onboarding);
+  onboardingNow.current = onboarding;
   const [text, setText] = useState(() => searchState().text);
   useEffect(() => {
     setText(searchState().text);
@@ -132,11 +140,25 @@ export function MaterialSearchField({ open, dockedMenu = false, spread }: { open
       Keyboard.dismiss();
       return;
     }
+    if (voiceNow.current) return;
     const enterMs = dockedMenu ? 0 : materialSearchMs(reduceMotion, true);
     const delay = materialSearchFocusDelay(enterMs, Date.now() - openedAt.current);
-    const focus = setTimeout(() => field.current?.focus(), delay);
+    const focus = setTimeout(() => {
+      if (!voiceNow.current) field.current?.focus();
+    }, delay);
     return () => clearTimeout(focus);
   }, [version, open]);
+  useEffect(() => {
+    const was = voiceWasUp.current;
+    voiceWasUp.current = voice;
+    if (!open) return;
+    if (voice) {
+      field.current?.blur();
+      Keyboard.dismiss();
+    } else if (was && !onboardingNow.current) {
+      field.current?.focus();
+    }
+  }, [voice, open]);
 
   return (
     <View style={styles.fieldClip}>
@@ -163,7 +185,7 @@ export function MaterialSearchField({ open, dockedMenu = false, spread }: { open
           }}
           onClearPress={() => {
             setText("");
-            setSearchText("");
+            clearSearchText();
           }}
           onVoicePress={() => presentVoiceSearchFrom(() => fieldHost.current)}
           onIncognitoPress={toggleTrayIncognito}

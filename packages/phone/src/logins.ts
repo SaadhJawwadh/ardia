@@ -1,15 +1,26 @@
 import { requireOptionalNativeModule } from "expo-modules-core";
 import type { Subscription } from "./pageTypes";
 
+export type PasskeysState = {
+  enabled: boolean;
+  supported: boolean;
+  credentialManagerAvailable: boolean;
+  hasSetOriginPermission: boolean;
+  entitled: boolean;
+  webViewProvider: string | null;
+};
+
 export type LoginsState = { supported: boolean; providerEnabled: boolean; count: number; needsScreenLock?: boolean; lockUnavailable?: boolean; leftOnPhone?: boolean; offNotSaved?: boolean; saveFailed?: boolean };
 
 type LoginsNative = {
   state(): Promise<LoginsState>;
-  openProviderSettings?(): Promise<void>;
+  passkeysState?(): Promise<PasskeysState>;
+  setPasskeysEnabled?(enabled: boolean): Promise<PasskeysState>;
+  openProviderSettings?(): Promise<boolean | void>;
   setEnabled?(on: boolean): Promise<LoginsState>;
   fill?(pageID: string): Promise<boolean>;
   removeFromPhone?(): Promise<LoginsState>;
-  addListener(eventName: "onLoginsChange", listener: (state: LoginsState) => void): Subscription;
+  addListener(eventName: "onLoginsChange", listener: (state: unknown) => void): Subscription;
 };
 
 const UNSUPPORTED: LoginsState = { supported: false, providerEnabled: false, count: 0 };
@@ -17,6 +28,19 @@ const UNSUPPORTED: LoginsState = { supported: false, providerEnabled: false, cou
 const native = requireOptionalNativeModule<LoginsNative>("ArdiaLogins");
 
 const count = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0);
+
+export function passkeysStateOf(raw: unknown): PasskeysState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { enabled, supported, credentialManagerAvailable, hasSetOriginPermission, entitled, webViewProvider } = raw as Partial<Record<keyof PasskeysState, unknown>>;
+  return {
+    enabled: enabled === true,
+    supported: supported === true,
+    credentialManagerAvailable: credentialManagerAvailable === true,
+    hasSetOriginPermission: hasSetOriginPermission === true,
+    entitled: entitled === true,
+    webViewProvider: typeof webViewProvider === "string" && webViewProvider.length > 0 ? webViewProvider : null,
+  };
+}
 
 export function loginsStateOf(raw: unknown): LoginsState {
   if (!raw || typeof raw !== "object") return UNSUPPORTED;
@@ -28,11 +52,21 @@ export function loginsStateOf(raw: unknown): LoginsState {
 
 export const logins = {
   state: async (): Promise<LoginsState> => (native ? loginsStateOf(await native.state()) : UNSUPPORTED),
-  openProviderSettings: async (): Promise<void> => {
-    if (native?.openProviderSettings) await native.openProviderSettings();
+  passkeysState: async (): Promise<PasskeysState | null> => (native?.passkeysState ? passkeysStateOf(await native.passkeysState()) : null),
+  setPasskeysEnabled: async (enabled: boolean): Promise<PasskeysState | null> => (native?.setPasskeysEnabled ? passkeysStateOf(await native.setPasskeysEnabled(enabled === true)) : null),
+  openProviderSettings: async (): Promise<boolean> => {
+    if (!native?.openProviderSettings) return false;
+    return (await native.openProviderSettings()) !== false;
   },
   setEnabled: async (on: boolean): Promise<LoginsState> => (native?.setEnabled ? loginsStateOf(await native.setEnabled(on === true)) : UNSUPPORTED),
   fill: async (pageID: string): Promise<boolean> => (native?.fill ? (await native.fill(pageID)) === true : false),
   removeFromPhone: async (): Promise<LoginsState> => (native?.removeFromPhone ? loginsStateOf(await native.removeFromPhone()) : UNSUPPORTED),
   onChange: (listener: (state: LoginsState) => void): Subscription => (native ? native.addListener("onLoginsChange", (raw) => listener(loginsStateOf(raw))) : { remove: () => undefined }),
+  onPasskeysChange: (listener: (state: PasskeysState) => void): Subscription => {
+    if (!native) return { remove: () => undefined };
+    return native.addListener("onLoginsChange", (raw) => {
+      const passkeys = raw && typeof raw === "object" ? passkeysStateOf((raw as { passkeys?: unknown }).passkeys) : null;
+      if (passkeys) listener(passkeys);
+    });
+  },
 };

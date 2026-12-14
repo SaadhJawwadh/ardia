@@ -23,21 +23,22 @@ ceremony does not prove entitlement enforcement or that a newly added key caused
   part of it when that is reasonable.
 
 ## Known gaps
-From a source read on 2026-12-01 (commit 2743a60388), not from running the apps. Check a row on a phone before
-building from it.
+Updated on `feat/android-release` (2026-12-14). Check a row on a phone before building from it.
 
 On iPhone, missing on Android:
 
 | Feature | Android today |
 |---|---|
-| Sync with the Mac: synced tabs, Spaces, Send to Your Mac, the Mac's tabs widget (#5710) | built, but off in release builds (`SyncOffer.kt`, lab builds only) |
-| Play from the system media controls after a pause (#6269) | Pause, Stop, skip, next and previous while something plays; the controls leave 30 s after the sound stops |
-| Page Zoom that scales the whole page (#5711) | scales text only (`pageZoomScalesTextOnly`) |
 | Clearing cookies and cache for a time range | all time only; history follows the range |
 | Incognito on every phone | needs a System WebView with profiles, else it asks for a WebView update |
-| Open and archived tabs in system search (#5712) | absent |
+| Archived tabs in system search | open and pinned non-incognito tabs are indexed via dynamic shortcuts (`TabSearchIndex`); archived tabs stay unindexed |
 
-On Android, missing on iPhone: none.
+On Android, missing on iPhone:
+
+| Feature | iPhone today |
+|---|---|
+| Hide Distracting Items (#8667) | absent (`PageViewModule.swift` does not implement `startHideItems` / `clearHiddenItems` / `hiddenItemsCount`) |
+| Manual Open in App page menu row (#8373) | automatic Universal Links preference only (`openUniversalLink`); no `canOpenInApp` / `openInApp` page menu action |
 
 Waiting on the owner (the other phone may have no way to match):
 - Handoff of the current page between iPhone and Mac.
@@ -46,6 +47,12 @@ Waiting on the owner (the other phone may have no way to match):
 - Assistant phrases for search, voice search, Incognito and opening a link (#5713). Google's assistant reads an app's
   actions only from a Google Play listing, and Ardia for Android ships as an APK. Automation apps can already start
   all four through the `ardia://` links and `WEB_SEARCH`.
+- Passkey privileged-app allowlisting on Android (#5699, #6046): Ardia configures WebView browser mode
+  (`WEB_AUTHENTICATION_SUPPORT_FOR_BROWSER`), declares `CREDENTIAL_MANAGER_SET_ORIGIN`, and provides Settings ›
+  Passwords & Passkeys (live toggle, readiness diagnostics, and Android Credential Provider settings launcher); third-party
+  password managers (Google Password Manager, 1Password, Bitwarden) must still add Ardia's package names and signing
+  SHA-256 fingerprints (`docs/phone.md` › Passkeys on Android) to their privileged-app allowlists before accepting
+  website origins from Ardia.
 
 ## Intended differences
 These are decided and are not gaps:

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { latestWins, passwordsAfterRefresh, passwordsCopy, passwordsLeftAfterStop, passwordsLeftByStopAfter, passwordsLeftCopy, passwordsMirroredBucket, passwordsOffered, passwordsReadyLine, passwordsStillOnPhone, passwordsTelemetry, type PasswordsState, whenSettled } from "./passwords.ts";
+import { latestWins, passkeysReadiness, passwordsAfterRefresh, passwordsCopy, passwordsLeftAfterStop, passwordsLeftByStopAfter, passwordsLeftCopy, passwordsMirroredBucket, passwordsOffered, passwordsReadyLine, passwordsRowTitle, passwordsStillOnPhone, passwordsTelemetry, type PasskeysState, type PasswordsState, whenSettled } from "./passwords.ts";
 import { buildRecord, EVENT_FIELDS, recordProblems } from "./telemetrySchema.ts";
 
 test("the mirrored count is sent only as a coarse bucket", () => {
@@ -9,12 +9,18 @@ test("the mirrored count is sent only as a coarse bucket", () => {
   for (const count of [0, 5, 50, 500, 5000]) assert.ok(rule.values.includes(passwordsMirroredBucket(count)));
 });
 
-test("Passwords shows only on a phone that can fill them, with sync on", () => {
+test("Passwords shows on iOS only when supported with sync on, and always on Android", () => {
   const ready = { supported: true, providerEnabled: true, count: 3 };
   assert.equal(passwordsOffered(ready, true), true);
   assert.equal(passwordsOffered(ready, false), false);
   assert.equal(passwordsOffered({ ...ready, supported: false }, true), false);
   assert.equal(passwordsOffered(null, true), false);
+  assert.equal(passwordsOffered(null, false, "android"), true);
+  assert.equal(passwordsOffered({ ...ready, supported: false }, false, "android"), true);
+  assert.equal(passwordsRowTitle("android"), "Passwords & Passkeys");
+  assert.equal(passwordsRowTitle("ios"), "Passwords");
+  assert.equal(passwordsCopy("android").title, "Passwords & Passkeys");
+  assert.equal(passwordsCopy("ios").title, "Passwords");
 });
 
 test("the ready line counts what the phone can fill, and explains in-app filling while it is off", () => {
@@ -185,4 +191,47 @@ test("the store's writes keep a Stop Syncing's row through a failed or stale rea
   assert.equal(passwordsStillOnPhone(store.state, store.leftByStop), true, "a read that began before the newer state never clears it");
   writes.pushed({ supported: true, providerEnabled: false, count: 0 });
   assert.equal(passwordsStillOnPhone(store.state, store.leftByStop), false, "the newest state says the passwords are gone");
+});
+
+test("passkeysReadiness gives clear badges and guidance across loading, disabled, OS, WebView, permission, pending, and ready states", () => {
+  const readyState: PasskeysState = {
+    enabled: true,
+    supported: true,
+    credentialManagerAvailable: true,
+    hasSetOriginPermission: true,
+    entitled: true,
+    webViewProvider: "com.google.android.webview (133.0.6943.49)",
+  };
+  assert.equal(passkeysReadiness(null).status, "loading");
+  assert.equal(passkeysReadiness(null).badge, "Checking…");
+
+  const ready = passkeysReadiness(readyState);
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.badge, "Ready");
+  assert.equal(ready.tone, "ready");
+  assert.equal(ready.providerLabel, "com.google.android.webview (133.0.6943.49)");
+
+  const disabled = passkeysReadiness({ ...readyState, enabled: false });
+  assert.equal(disabled.status, "disabled");
+  assert.equal(disabled.badge, "Off");
+  assert.equal(disabled.tone, "neutral");
+
+  const oldOs = passkeysReadiness({ ...readyState, credentialManagerAvailable: false });
+  assert.equal(oldOs.status, "unsupportedOs");
+  assert.equal(oldOs.badge, "Android 14+ needed");
+  assert.equal(oldOs.tone, "warning");
+
+  const oldWebView = passkeysReadiness({ ...readyState, supported: false });
+  assert.equal(oldWebView.status, "needsWebViewUpdate");
+  assert.equal(oldWebView.badge, "Update WebView");
+  assert.match(oldWebView.guidance, /WebView/);
+
+  const missingPermission = passkeysReadiness({ ...readyState, hasSetOriginPermission: false });
+  assert.equal(missingPermission.status, "needsPermission");
+  assert.equal(missingPermission.tone, "warning");
+
+  const pending = passkeysReadiness({ ...readyState, entitled: false });
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.badge, "Setup needed");
+  assert.equal(pending.tone, "warning");
 });

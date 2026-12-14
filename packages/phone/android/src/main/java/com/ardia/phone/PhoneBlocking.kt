@@ -1,6 +1,8 @@
 package com.ardia.phone
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.ardia.blocking.BlockingCategory
 import com.ardia.blocking.BlockingSettings
 import com.ardia.blocking.ContentBlocker
@@ -9,6 +11,7 @@ import com.ardia.blocking.FilterListState
 import com.ardia.blocking.FilterLists
 import com.ardia.blocking.FilterListsState
 import com.ardia.blocking.HttpFilterListDownloader
+import com.ardia.blocking.NetworkStatus
 import com.ardia.blocking.SharedPreferencesBlockingStore
 import com.ardia.browser.PageFilter
 import java.io.File
@@ -22,17 +25,23 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class PhoneBlocking(context: Context) {
-    private val app = context.applicationContext
+    private val app = context.applicationContext ?: context
     private val preferences = app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     private val store = SharedPreferencesBlockingStore(preferences)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val mutableEnabled = MutableStateFlow(preferences.getBoolean(KEY_ENABLED, true))
+    private val mutableEnabled = MutableStateFlow(runCatching { preferences.getBoolean(KEY_ENABLED, true) }.getOrDefault(true))
 
     val settings = BlockingSettings(store)
-    val lists = FilterLists(File(File(app.cacheDir, FOLDER), "Filters"), store, HttpFilterListDownloader())
+    val lists = FilterLists(
+        File(File(app.cacheDir, FOLDER), "Filters"),
+        store,
+        HttpFilterListDownloader(network = androidNetworkStatus(app)),
+        scope = scope,
+    )
     val blocker = ContentBlocker(
         settings,
         lists,
+        scope = scope,
         onEngineInstalled = PendingCounts.blockerEnginesInstalled(app),
         onRegexRulesOverBudget = PendingCounts.blockerRegexRulesOverBudget(app),
     )
@@ -58,6 +67,7 @@ class PhoneBlocking(context: Context) {
 
     suspend fun updateNow() = blocker.refreshIfDue(force = true)
 
+    @Synchronized
     fun setEnabled(value: Boolean) {
         enabled = value
         preferences.edit().putBoolean(KEY_ENABLED, value).apply()
@@ -135,6 +145,22 @@ class PhoneBlocking(context: Context) {
         const val PREFERENCES = "ardia-blocking"
         private const val FOLDER = "Blocking"
         private const val KEY_ENABLED = "blocking.enabled"
+
+        internal fun androidNetworkStatus(context: Context): NetworkStatus {
+            val connectivity = runCatching { context.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+                ?: return NetworkStatus.alwaysOnline
+            return object : NetworkStatus {
+                override val isOnline: Boolean
+                    get() = runCatching {
+                        val network = connectivity.activeNetwork ?: return@runCatching false
+                        val capabilities = connectivity.getNetworkCapabilities(network) ?: return@runCatching false
+                        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    }.getOrDefault(true)
+
+                override val isExpensive: Boolean
+                    get() = runCatching { connectivity.isActiveNetworkMetered }.getOrDefault(false)
+            }
+        }
     }
 }
 

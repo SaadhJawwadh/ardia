@@ -109,9 +109,7 @@ class DevelopmentWebViewEngine(
     override val separatesPrivatePages: Boolean get() = multiProfileSupported ?: multiProfileFeature
 
     internal var passkeysSupported: Boolean? = null
-
     private val passkeysFeature: Boolean by lazy { PagePasskeys.featureSupported() }
-
     private var passkeysNoted: Boolean? = null
 
     var captureUploads: UploadLocation = UploadLocation("${appContext.packageName}.browsing.captures", "/captures/")
@@ -194,6 +192,7 @@ class DevelopmentWebViewEngine(
     }
 
     init {
+        PagePasskeys.registerEngine(this)
         WebViewTimerHolds.changed = { mainHandler.post { webViewLifecycle.holdsChanged() } }
         audio?.registerAudioPlaybackCallback(object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
@@ -364,6 +363,10 @@ class DevelopmentWebViewEngine(
         for (id in roster.liveIds) roster.page(id)?.applySitePreferences()
     }
 
+    fun refreshPasskeys() {
+        passkeysNoted = PagePasskeys.refreshEngineWebViews(appContext, roster.allPages.mapNotNull { it.webViewOrNull }, passkeysSupported ?: passkeysFeature, passkeysNoted)
+    }
+
     override fun attach(activity: Context) {
         hostActivity = activity
         applyPageNight()
@@ -432,16 +435,13 @@ class DevelopmentWebViewEngine(
         contextWrappers[wrapper] = Unit
         val webView = PageMediaWebView(wrapper)
         if (isPrivate) WebViewCompat.setProfile(webView, privateProfile())
-        val passkeys = PagePasskeys.allowForAnySite(webView.settings, passkeysSupported ?: passkeysFeature)
-        if (passkeys != passkeysNoted) {
-            passkeysNoted = passkeys
-            PagePasskeys.noteEntitled(appContext, passkeys)
-        }
+        passkeysNoted = PagePasskeys.configureEngineWebView(appContext, webView, passkeysSupported ?: passkeysFeature, passkeysNoted)
         webViewLifecycle.viewReady(webView)
         return webView
     }
 
     internal fun beforeDestroyWebView(webView: WebView) {
+        PagePasskeys.unregisterWebView(webView)
         webViewLifecycle.beforeDestroy(webView)
     }
 

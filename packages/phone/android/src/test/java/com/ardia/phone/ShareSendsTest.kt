@@ -1,6 +1,8 @@
 package com.ardia.phone
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -23,11 +25,27 @@ class ShareSendsTest {
 
     @Test
     fun aSendIsRecordedOnceUnderItsKeyUntilItsOutcome() {
-        val item = ShareSends.Pending("k-1", "https://example.com/a", "A", "mac-1", 1_000L, 7L)
+        val item = ShareSends.Pending("k-1", "https://example.com/a", "A", "mac-1", 1_000L, 7L, "work")
         ShareSends.record(app, item)
         ShareSends.record(app, item.copy(title = "again"))
         assertEquals("a second tap or a recreated sheet doesn't record the same send twice", listOf(item), ShareSends.pending(app))
         ShareSends.remove(app, "k-1")
         assertEquals(emptyList<ShareSends.Pending>(), ShareSends.pending(app))
+    }
+
+    @Test
+    fun savedSharesPersistSpaceAndDrainAtomicallyAndDropUnsafeUrls() {
+        ShareSends.takeSaved(app)
+        assertFalse(ShareSends.saveForLater(app, ShareSends.SavedShare("bad", listOf("javascript:alert(1)", "file:///etc/passwd"), "Bad", null, 1_000L)))
+        val item = ShareSends.SavedShare("save-1", listOf("https://a.example/", "javascript:bad", "https://b.example/"), "Bundle", "work", 2_000L)
+        assertTrue(ShareSends.saveForLater(app, item))
+        assertTrue(ShareSends.saveForLater(app, item.copy(title = "dup")))
+        val pending = ShareSends.pendingSaved(app)
+        assertEquals(1, pending.size)
+        assertEquals(listOf("https://a.example/", "https://b.example/"), pending.single().urls)
+        assertEquals("work", pending.single().spaceId)
+        val drained = ShareSends.takeSaved(app)
+        assertEquals(pending, drained)
+        assertEquals(emptyList<ShareSends.SavedShare>(), ShareSends.pendingSaved(app))
     }
 }

@@ -121,6 +121,8 @@ class ScriptletTable {
         }
 
         internal fun restore(bodies: List<List<String>>, hosts: Map<String, List<Int>>, exceptions: Map<String, List<Int>>): ScriptletTable? {
+            if (hosts.keys.any { FilterParser.normalizeDomain(it) != it }) return null
+            if (exceptions.keys.any { FilterParser.normalizeDomain(it) != it }) return null
             val table = ScriptletTable()
             for (body in bodies) {
                 if (table.positions.put(body, table.bodies.size) != null) return null
@@ -183,12 +185,17 @@ class ScriptletTable {
 
         internal fun runs(body: List<String>): Boolean {
             if (body.firstOrNull() != "trusted-replace-argument") return false
-            if (body.size < 3 || body[1].isEmpty() || !wholeNumber.matches(body[2])) return false
+            if (body.size < 3 || !isValidChain(body[1]) || body[2].toIntOrNull() == null) return false
             val value = body.getOrElse(3) { "" }
             val extra = body.drop(4)
             if (extra.size % 2 != 0 || extra.indices.step(2).any { extra[it] != "condition" }) return false
             if (listOf("repl:", "add:", "json:").any { value.startsWith(it) }) return false
             return !(value.startsWith("{") && value.endsWith("}"))
+        }
+
+        private fun isValidChain(chain: String): Boolean {
+            if (chain.isEmpty() || chain.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return false
+            return chain.split('.').all { it.isNotEmpty() && it != "__proto__" }
         }
 
         private fun isSpace(char: Char): Boolean = char == '\t' || Character.getType(char) == Character.SPACE_SEPARATOR.toInt()

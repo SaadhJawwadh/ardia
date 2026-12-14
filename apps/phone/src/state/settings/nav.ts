@@ -92,7 +92,7 @@ export const offerAppIconPage = (offered: () => boolean) => {
 };
 
 export const settingsRouteOffered = (route: SettingsRoute) =>
-  route.page === "passwords" ? syncPagesOffered() && passwordsPageOffered() : route.page === "appIcon" ? appIconPageOffered() : route.page === "talkToMeNotices" ? talkToMeNoticesOffered() : route.page === "browseForMe" ? browseForMePageOffered() : route.page === "pageSummary" ? pageSummaryPageOffered() : route.page === "pictureInPicture" ? pictureInPicturePageOffered() : !SYNC_PAGES.has(route.page) || syncPagesOffered();
+  route.page === "passwords" ? passwordsPageOffered() : route.page === "appIcon" ? appIconPageOffered() : route.page === "talkToMeNotices" ? talkToMeNoticesOffered() : route.page === "browseForMe" ? browseForMePageOffered() : route.page === "pageSummary" ? pageSummaryPageOffered() : route.page === "pictureInPicture" ? pictureInPicturePageOffered() : !SYNC_PAGES.has(route.page) || syncPagesOffered();
 
 export function openSettings(route: SettingsRoute = { page: "root" }, { direct = false } = {}) {
   if (!settingsRouteOffered(route)) return;

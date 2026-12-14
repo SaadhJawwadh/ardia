@@ -165,18 +165,31 @@ the Expo app calls `@ardia/core` itself and hosts the page's view natively.
 
 ## Passkeys on Android
 
-Pages in Ardia can create and use passkeys through Android's Credential Manager, as Chrome's do (#5699).
+Pages in Ardia can create and use passkeys through Android's Credential Manager, as Chrome's do (#5699, #6046).
 
-- **How it works.** Every page WebView, normal and Incognito, is made in `DevelopmentWebViewEngine.createWebView`.
-  Right after an Incognito page gets its profile, `PagePasskeys.allowForAnySite` sets
-  `WebSettingsCompat.setWebAuthenticationSupport(…, WEB_AUTHENTICATION_SUPPORT_FOR_BROWSER)` when
-  `WebViewFeature.WEB_AUTHENTICATION` is supported, and reads it back. In browser mode WebView takes a page's
-  `navigator.credentials.create()` and `get()` to Credential Manager with the page's own origin, rather than the app's.
-  WebView only passes that origin when the app holds `android.permission.CREDENTIAL_MANAGER_SET_ORIGIN` (a normal
-  permission, Android 14 and later), which `packages/phone/android/src/main/AndroidManifest.xml` declares, as WebView's
-  own shell and Chrome do.
+- **How it works.** Every page WebView, normal and Incognito, is configured through `PagePasskeys` inside
+  `DevelopmentWebViewEngine`. When `Use Passkeys in Ardia` is on (persisted in `ardia-page-passkeys`, defaulting to
+  `true`) and `WebViewFeature.WEB_AUTHENTICATION` is supported, `PagePasskeys` sets
+  `WebSettingsCompat.setWebAuthenticationSupport(…, WEB_AUTHENTICATION_SUPPORT_FOR_BROWSER)` (and
+  `WEB_AUTHENTICATION_SUPPORT_NONE` when turned off) and records entitlement; `PagePasskeys.allowForAnySite` remains
+  for direct callers and `PagePasskeysTest`. `PagePasskeys` keeps weak references to engines and standalone WebViews so
+  toggling Passkeys in Settings updates every live normal, private, and popup tab immediately and emits
+  `"onLoginsChange"`. In browser mode WebView takes a page's `navigator.credentials.create()` and `get()` to Credential
+  Manager with the page's own origin, rather than the app's. WebView only passes that origin when the app holds
+  `android.permission.CREDENTIAL_MANAGER_SET_ORIGIN` (a normal permission, Android 14 and later), which
+  `packages/phone/android/src/main/AndroidManifest.xml` declares, as WebView's own shell and Chrome do.
+- **Settings & diagnostics.** `Settings › Passwords & Passkeys` is always offered on Android even when Mac Sync is off
+  or unsupported (`passwordsOffered` in `apps/phone/src/lib/passwords.ts`, `nav.ts`, and `App.tsx`). It provides the
+  `Use Passkeys in Ardia` switch (`LoginsModule.setPasskeysEnabled`), a live `Passkey Status` badge and readiness
+  guidance (`passkeysReadiness`: Ready, Off, Android 14+ needed, Update WebView, Setup needed, Checking…) alongside the
+  active WebView provider package and version (`WebViewCompat.getCurrentWebViewPackage`), and an `Open Password &
+  Passkey Settings` button (`LoginsModule.openProviderSettings`), which launches `Settings.ACTION_CREDENTIAL_PROVIDER`
+  with a `package:` URI first, then without a data URI (MIUI/OEM fallback), then `ACTION_REQUEST_SET_AUTOFILL_SERVICE`,
+  then `ACTION_SETTINGS`. When Mac Sync and Desktop Passwords are available (`state?.supported`), the `Desktop Passwords`
+  toggle and `Remove Passwords` cleanup appear on the same screen.
 - **Where the feature is missing** (an Android System WebView too old to offer `WEB_AUTHENTICATION`), nothing is set
-  and pages behave as before: WebAuthn isn't offered to them.
+  and pages behave as before: WebAuthn isn't offered to them, and Settings › Passwords & Passkeys prompts to update
+  Android System WebView.
 - **Which providers answer.** Credential Manager hands the request to the providers the person turned on (Settings ›
   Passwords, passkeys & accounts). A provider only uses a browser's origin when the browser is on its list of
   privileged apps: it calls `CallingAppInfo.getOrigin(allowlist)`, which returns the origin only when the caller's
@@ -209,9 +222,12 @@ Pages in Ardia can create and use passkeys through Android's Credential Manager,
   WebView package and version it was read from (`PagePasskeys.noteEntitled`, written only when either changes), and
   `ArdiaPhoneSystem.passkeyEntitled` hands it to the daily set only while that is still the phone's WebView, so the
   send at launch never carries an answer from a WebView that was since updated, downgraded or switched.
-- **Tests.** `PagePasskeysTest` (device): both profiles get browser mode, the app holds `CREDENTIAL_MANAGER_SET_ORIGIN`
-  on Android 14+, and with the feature reported missing both profiles stay at `WEB_AUTHENTICATION_SUPPORT_NONE` and
-  load pages. `SoftwarePasskeysTest` checks the test provider's keys.
+- **Tests.** `PagePasskeysUnitTest` and `LoginsModuleTest` (Robolectric): toggle persistence, live WebView refresh,
+  `passkeysState` diagnostics, `setPasskeysEnabled` event emission, and `openProviderSettings` intent fallback chain;
+  `passwords.test.ts` and `nav.test.ts` (JS): Android Settings visibility and `passkeysReadiness` states; `PagePasskeysTest`
+  (device): both profiles get browser mode, the app holds `CREDENTIAL_MANAGER_SET_ORIGIN` on Android 14+, and with the
+  feature reported missing both profiles stay at `WEB_AUTHENTICATION_SUPPORT_NONE` and load pages. `SoftwarePasskeysTest`
+  checks the test provider's keys.
 - **The test provider.** The device-test app (`com.ardia.browser.test`, `src/androidTest`, never in the app) carries
   `TestPasskeyProvider`, a `CredentialProviderService` that lists only Ardia Dev with the debug fingerprint and answers
   create and get with a software P-256 key (`SoftwarePasskeys`). Install the device-test APK
@@ -226,7 +242,9 @@ Pages in Ardia can create and use passkeys through Android's Credential Manager,
 
 ## Sync on Android
 
-Sync is a native subsystem with its own script runtime; the app's JavaScript never sees the host functions,
+Sync is enabled in both lab and release Android builds (`SyncOffer.isOffered` defaults to `true`, `SyncOffer.forTests`
+overrides it for unit tests, and `@bool/ardia_sync_offered` is `true` in `apps/phone/android/app/build.gradle`, #5710 /
+#5767). Sync is a native subsystem with its own script runtime; the app's JavaScript never sees the host functions,
 keys, the phrase's entropy or sealed bytes. `@ardia/phone-native` holds the sync engine (`com.ardia.sync`) and its
 script runtime (`com.ardia.shared`, `ardia_hermes.cpp`), and `ArdiaPhoneSync` (`packages/phone/src/sync.ts`) wraps `SyncController` whole:
 status and the synced view as getters and events, connect and change folder with the system folder picker, sync
@@ -504,21 +522,68 @@ from every other app. The user's own autofill service keeps working in Ardia's p
   `passwords_store_failed` (an activation or a revoke that couldn't finish). Never a site, username or per-site count.
 - **Limits.** The page's own scripts on that origin can read the filled fields after the fill, as with any fill.
 
+## Whole-page zoom on Android
+
+Page Zoom on Android scales the entire page layout proportionally rather than adjusting text size alone (#5711).
+
+- **How it works.** `PageZoom.kt` (`PageZoomCss`, `PageZoomSession`) clamps finite zoom factors to `[0.5, 3.0]`, resets
+  `web.settings.textZoom` to `100`, and applies top-frame CSS `document.documentElement.style.zoom` formatted with
+  `Locale.US` (removing the inline `zoom` property when the factor returns to `1.0`).
+- **Lifecycle.** `WebViewPage` installs the document-start script (`WebViewCompat.addDocumentStartJavaScript`) in
+  `prepareNavigation`, re-applies it on `onDocumentCommitOrFinished`, and updates live tabs immediately in `applyZoom`
+  via `PageZoomSession.applyInteractive`. `PageCapabilities.kt` reports `pageZoomScalesTextOnly = false`, matching
+  iPhone.
+- **Tests.** `PageZoomTest` (unit/script formatting and clamping) and `PageCapabilitiesTest`.
+
+## Hide Distracting Items on Android
+
+Web pages offer an interactive picker in the page menu to hide unwanted page elements per site (#8667).
+
+- **Bridge & UI.** `PageDistractions.kt` (`PageDistractions`, `PageDistractionStore`, `PageDistractionsController`) and
+  `packages/phone/android/src/main/assets/ardia-browser/hide-items.js` wire through `WebViewPage` → `PhonePages` →
+  `PageViewModule` (`hiddenItemsCount`, `startHideItems`, `clearHiddenItems`, and the `page.hiddenItems` event) →
+  `pages.ts` → Page Menu (`Hide Distracting Items`, `Show Hidden Items` with count detail, and the `Hidden items restored`
+  toast).
+- **Picker & safety.** The interactive picker mounts in a closed Shadow DOM (`ardia-hide-items-host`), inverts any
+  root CSS `zoom` so controls stay crisp, and offers tap-to-select, `Hide`, `Undo`, `Cancel`, and `Done`.
+  `PageDistractions.sanitizeSelector` enforces a 256-character cap, strips/rejects control characters, `{`, `}`, `;`,
+  `@`, `<`, CSS comments, script/URL schemes (`javascript:`, `vbscript:`, `data:`, `expression(`, `url(`), malformed
+  quotes/brackets/escapes, and overly broad roots (`*`, `html`, `body`, `head`, `:root`, `:host`). Bridge messages
+  (`ardiaHideItems:commit`, `ardiaHideItems:cancel`) over `window.ardiaPage` require `isMainFrame`, matching origin/page
+  host, and a per-session UUID token.
+- **Storage.** Up to 50 selectors per host and 200 hosts persist in `ardia-site-preferences` (`distractions.sites`) for
+  normal tabs; private tabs keep rules only in memory and clear on `endPrivateBrowsing()`.
+- **Tests.** `PageDistractionsTest`, `apps/phone/src/state/page/pageMenu.test.ts`, and
+  `apps/phone/src/state/page/hideItems.test.ts`.
+
+## Open in App on Android
+
+When a dedicated native app can handle the active web page, the page menu offers **Open in App** (#8373).
+
+- **Handler filtering.** `ExternalAppOpener.kt` validates `http`/`https` URIs (up to 4,096 characters, no control
+  characters), queries `PackageManager.queryIntentActivities` (`MATCH_DEFAULT_ONLY`), and excludes Ardia itself, system
+  resolvers (`android`, `com.android.intentresolver`, `ResolverActivity`, `ChooserActivity`), and any browser matching
+  an `https://ardia-check.example/` or `http://ardia-check.example/` probe so only dedicated non-browser apps qualify.
+- **Launch.** Launches with `Intent.FLAG_ACTIVITY_NEW_TASK` and `Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER` on Android
+  11+ (API 30+; or explicit single component below API 30), catching `ActivityNotFoundException` and
+  `SecurityException` and showing a toast if opening fails. Exposed through `PageViewModule` (`canOpenInApp`, `openInApp`).
+- **Tests.** `ExternalAppOpenerTest` and `apps/phone/src/state/page/pageMenu.test.ts`.
+
 ## System entry points on Android
 
 The Expo app has the Compose app's entry points, beside the iPhone's:
 
 | iPhone | Android |
 | --- | --- |
-| Default browser and http/https links | the browser role and `VIEW` intent filters for http, https and `ardia://` |
-| Home Screen widgets (search, the Mac's tabs) | Glance widgets: Search, and Your Mac's Tabs where sync is offered |
+| Default browser and http/https links | the browser role and `VIEW` intent filters for http, https, `ardia://`, and local HTML (`content`, `file`) |
+| Home Screen widgets (search, the Mac's tabs) | Glance widgets: Search, and Your Mac's Tabs (`ardia_sync_offered` true in lab and release) |
 | Lock Screen widgets | none |
 | Control Center controls: Search, Voice Search, New Incognito Tab | Quick Settings tiles: Search, Voice Search, Incognito Tab, each opening what its launcher shortcut opens, after an unlock on a locked phone |
-| Home Screen quick actions | app shortcuts: Search, Voice Search, New Incognito Tab, and Open Synced Tabs where sync is offered |
-| Share extension | a share target (`ShareActivity`): Open in Ardia, Search in Ardia, and Send to Your Mac where sync is offered |
+| Home Screen quick actions | app shortcuts: Search, Voice Search, New Incognito Tab, and Open Synced Tabs |
+| Share extension | a share target (`ShareActivity`): multi-link picker, Phone/Mac Space pickers, Open in Ardia, Save for Later, Search in Ardia, and Send to Your Mac |
 | Open in Ardia action | the same share target, and Search in Ardia in the text selection menu (`PROCESS_TEXT`) |
 | App Intents and Siri phrases | `WEB_SEARCH` intents; no assistant phrases |
-| Spotlight for open and archived tabs | none |
+| Spotlight for open and archived tabs | Dynamic shortcuts for non-incognito open and pinned tabs (`TabSearchIndex`, up to 12 within launcher budget); archived tabs stay unindexed |
 | Handoff of the current page | none: Android has no counterpart |
 
 Where it can be shared, it is the app's own code:
@@ -530,18 +595,21 @@ Where it can be shared, it is the app's own code:
 - **Links.** `BrowserActivity` hands every intent to `PhoneSystemLinks` (`@ardia/phone-native`), which maps it to
   a `SystemLink` with the Compose app's `SystemLink` parser and queues it until the app listens
   (`system.initialLink()`, `system.addLinkListener`). http and https `VIEW` (default browser) is `open`, source
-  `web`; `ardia://` from widgets and the tile is its kind, source `system`, and from launcher shortcuts, source
+  `web`; `content` and `file` HTML `VIEW` intents go through `LocalHtmlAccess` to `openLocalHtml`, source `intent`;
+  `ardia://` from widgets and the tile is its kind, source `system`, and from launcher shortcuts, source
   `shortcut`; `WEB_SEARCH` and `PROCESS_TEXT` (Search in Ardia on selected text) search, or open a web
-  address, source `intent`; `SEND` text opens its first link or searches the text, source `share`. A link is
-  delivered once, not again on recreate or from Recents, and a new activity drops links an earlier one left
-  untaken (50824c133). `system.setHidesFromRecents(hidden)` is the Compose
-  app's Recents screenshot and `FLAG_SECURE` handling, for the screens to call while a private tab shows.
+  address, source `intent`; `SEND` text opens its first link or searches the text, source `share` (and `ShareActivity`
+  batch/space launches pass `EXTRA_OPEN_URLS` and `EXTRA_SPACE_ID`). A link is delivered once, not again on recreate
+  or from Recents, and a new activity drops links an earlier one left untaken (50824c133).
+  `system.setHidesFromRecents(hidden)` is the Compose app's Recents screenshot and `FLAG_SECURE` handling, for the
+  screens to call while a private tab shows.
 - **Default browser.** `defaultBrowser` uses the Compose app's `AndroidSystemActions` (`RoleManager.ROLE_BROWSER`).
 - **Tiles, widgets and shortcuts.** The Quick Settings tiles (`ArdiaTiles.kt`: Search, Voice Search, Incognito Tab), the Compose app's Glance widgets (Search, Your Mac's Tabs)
   and `SystemSnapshots` compile in place in the Expo app, with its `res-system` resources and a small
   `ardia-design` library for `ProfileLook`, `Monogram` and `Colors`. `SystemExport` writes the widgets'
   snapshot from the wrapped sync controller, as the Compose app does; demo mode feeds no widgets.
-- **Not ported.** Nothing: the share sheet (Open, Search, Send to Your Mac) and the widgets' Color tint are in.
+- **Not ported.** Nothing: the share sheet (Open, Save for Later, Search, Send to Your Mac, link/Space pickers) and the
+  widgets' Color tint are in.
 - **Files.** A file request carries `offersPhoto`, `offersVideo` and `capturesDirectly` (the Compose app's
   `FileChooserPlan`); the answers `takePhoto` and `recordVideo` capture through the shared capture provider.
 - **Open App Links In.** A global default (`pages.appLinksDefault`, `setAppLinksDefault`) with each site on,
@@ -559,20 +627,58 @@ Where it can be shared, it is the app's own code:
 - The R8 name check finds Room's `WorkDatabase_Impl` constructor as one `<init>` method record with a `()V`
   descriptor (998f62979).
 
-- **Sync is not offered in Android release builds** (the first Android release ships without it; lab builds keep
-  it). One value, `SyncOffer.isOffered` in `packages/phone` (true in a lab build, false in a release build), decides
-  every native entry point; JavaScript reads the same through `system.syncOffered()`. In a release build:
-  - the share sheet offers Open in Ardia and Search in Ardia only, no Send to Your Mac and no hint to turn sync on;
-  - the Your Mac's Tabs widget is not in the widget picker: its receiver is disabled by the build's
-    `@bool/ardia_sync_offered`. A Your Mac's Tabs widget placed by a Compose tester build loses its provider, and
-    the launcher shows that it can't be loaded until it is removed; no released build ever placed one;
-  - the Your Mac's Tabs launcher shortcut is disabled the same way, and an `ardia://mac-tabs` link does nothing;
-  - no sync controller is made, so nothing syncs, in front or in the background. Sync work a Compose tester left
-    queued (`ardia-sync`, `ardia-sync-flush`) is cancelled at start, and a worker that runs anyway holds;
-  - the sync code scanner reports the camera as unsupported and never opens it;
-  - a Compose tester who had sync connected keeps the sync identity on disk untouched and unused; nothing is reset,
-    so a later build that offers sync finds it as it was.
-  `apps/phone/test/r8/check-names.py` lists the components the value switches and its value in the build.
+- **Sync is offered in Android release builds** (#5710, #5767). `SyncOffer.isOffered` in `packages/phone` defaults to
+  `true` (`SyncOffer.forTests` overrides it only in unit tests), `@bool/ardia_sync_offered` in
+  `apps/phone/android/app/build.gradle` is `"true"`, and JavaScript reads the same through `system.syncOffered()`. Release
+  builds ship with:
+  - the share sheet's Send to Your Mac, Space pickers, and sync hint;
+  - the Your Mac's Tabs widget receiver (`MacTabsWidgetReceiver`) and the Synced Tabs launcher shortcut enabled via
+    `@bool/ardia_sync_offered`, plus `ardia://mac-tabs` deep links;
+  - foreground and WorkManager background sync (`MainApplication` as `SyncControllerOwner`);
+  - the sync QR code scanner (`ScanView` / `ScanModule`).
+  `apps/phone/test/r8/check-names.py` prints the components switched by `@bool/ardia_sync_offered`, and
+  `apps/phone/scripts/check-release-apk` verifies that `bool/ardia_sync_offered` is `true` in release APKs.
+
+### User CA certificates on Android (#9112)
+
+`apps/phone/android/app/src/main/res-system/xml/network_security_config.xml` (referenced by
+`android:networkSecurityConfig="@xml/network_security_config"` on `<application>` in `AndroidManifest.xml`) trusts both
+`<certificates src="system" />` and `<certificates src="user" />` inside `<base-config cleartextTrafficPermitted="true">`.
+User-installed CA certificates work in WebView and app requests while preserving existing HTTP/HTTPS behavior. Tested in
+`NetworkSecurityConfigTest`.
+
+### Safe local HTML viewing on Android (#6003, #9194)
+
+`BrowserActivity` declares `ACTION_VIEW` intent filters (`DEFAULT` and `BROWSABLE`) for `content` and `file` schemes
+with `text/html` and `application/xhtml+xml`. `LocalHtmlAccess.kt` validates incoming URIs before `PhoneSystemLinks`
+emits `openLocalHtml` (`kind: "openLocalHtml"`): it rejects symlinks (`NOFOLLOW_LINKS`), disallowed symlink ancestor
+directories, and internal app/system paths (`dataDir`, `filesDir`, `cacheDir`, `noBackupFilesDir`, `codeCacheDir`,
+`externalCacheDir`, `/data/data`, `/data/user`, `/data/user_de`, `/proc`, `/sys`, `/dev`), verifies MIME or `.html` /
+`.htm` / `.xhtml` extension, and bounds UTF-8 reads to `MAX_BYTES` (5 MiB, stripping leading BOM). `links.ts` opens an
+`ardia://local` tab via `pages.loadHtml` with base URL `https://local.invalid/`, without ever enabling
+`allowFileAccessFromFileURLs` or `allowUniversalAccessFromFileURLs`. Tested in `LocalHtmlAccessTest`,
+`PhoneSystemLinksTest`, and `linkRules.test.ts`.
+
+### Multi-link and Space Share Sheet on Android (#8430)
+
+`SharedPage.allLinks` (`ShareSheetModel.kt`) extracts up to 25 deduplicated `http`/`https` links from shared text. When
+multiple links are present, `ShareSheetView` offers a Links picker (`All N links` by default, or any single link).
+`SystemSnapshots.of` exports Phone Spaces (`spaces`, `selectedSpaceId`) and Mac-receiving Spaces (`macSpaces`).
+`ShareSheetModel` exposes a Phone Space pill picker for `Open in Ardia` (`SystemIntents.shareOpen` with
+`EXTRA_OPEN_URLS` and `EXTRA_SPACE_ID`) and `Save for Later` (`ShareSends.saveForLater`, drained by `links.ts` via
+`system.takeSavedShares` without stealing foreground), plus a Mac Space pill picker that filters `sendTargets` and
+forwards `profileSyncId` through `ShareSends.send` → `sync.send`. Tested in `ShareSheetTest`, `SystemSnapshotTest`, and
+`ShareSendsTest`.
+
+### System Search tab indexing on Android (#5712)
+
+`TabSearchIndex.kt` indexes non-incognito open and pinned tabs into Android dynamic shortcuts via `ShortcutManagerCompat`
+when `SystemSnapshotExporter.export` publishes or `BrowserActivity.onStop()` runs. It queries `filesDir/SQLite/browser.db`
+through `ExpoSqliteBrowserRows` (preserving the one-SQLite-engine WAL rule), filters out all private tabs (`!isPrivate`)
+and non-web URLs, strips fragments (`sanitizeUrl`), ranks pinned tabs ahead of recently active tabs, caps entries to
+`min(MAX_INDEXED_TABS = 12, dynamicBudget)` alongside static manifest shortcuts (`phone_shortcuts.xml`), sets
+`tab.<id>` shortcuts launching `ardia://tab/<id>` (`source = "system"`), and removes stale shortcuts for closed or
+private tabs. Archived tabs stay unindexed. Tested in `TabSearchIndexTest`.
 
 #### Entry points tester script (lab build)
 
@@ -4413,7 +4519,7 @@ gh run watch --exit-status                                     the run's summary
 ```
 
 - **What a run does.** It builds the shrunk arm64 APK on `blacksmith-8vcpu-ubuntu-2404` with `build-apk --store` from the commit's
-  export, so the lab is off and `ardia_sync_offered` is false. Then it runs `sign-release-apk.test.sh`, signs the APK
+  export, so the lab is off while `ardia_sync_offered` is true. Then it runs `sign-release-apk.test.sh`, signs the APK
   with the release key through `apps/phone/scripts/sign-release-apk`, and runs `check-release-apk`.
   - **dry-run** keeps `Ardia-<version>.apk`, its `.txt` stamp and `.sha256` as a workflow artifact for 14 days.
   - **draft** attaches the same three files to a new draft prerelease `android-v<version>`.
@@ -4449,7 +4555,7 @@ gh run watch --exit-status                                     the run's summary
 - the versionName and versionCode are what `android-version.ts` gives;
 - there's no debuggable flag, and the native code is exactly `arm64-v8a`;
 - the stamps: the commit, a clean tree, and the JS from the export;
-- sync isn't offered, the shell's profiling is off, and the release version is stamped;
+- sync is offered (`ardia_sync_offered` is true), the shell's profiling is off, and the release version is stamped;
 - the main window is locked to portrait. Store builds set `screenOrientation` portrait through the manifest placeholder
   `ardiaScreenOrientation`, and lab builds leave it free so landscape work goes on. A full-screen video still turns.
   When landscape ships, the placeholder and `--orientation "free to turn"` change together;
@@ -4496,7 +4602,7 @@ commit, as `release-ios` takes it.
   `.zip`.
 
 **A candidate before the workflow is on main.** The Android agent builds a release-style APK on corex:
-`corex-build <name> <commit> --store --version <release version>`, with the lab off and sync not offered. The lead
+`corex-build <name> <commit> --store --version <release version>`, with the lab off and sync offered. The lead
 signs a copy on the owner's Mac with the release key and runs `check-release-apk` on it, then puts it beside the build
 as `<name>-release.apk` with its stamp. The key never leaves that Mac. The phone pass runs on that file.
 - The first was `rc1-release`: 53e013c78, 0.2.47-nightly.2, 204702, every check passing.
@@ -4862,7 +4968,7 @@ Nothing big can go without losing something:
   builds it for an x86_64 emulator. Nothing 32-bit is built, so a 32-bit-only phone can't install the app.
 - There are no fonts, and no image or resource shipped twice (under 2 KB of duplicates).
 - expo-sqlite, SVG, Reanimated, worklets and kotlin.reflect are in use.
-- CameraX serves only the sync code scanner, which a release build hides; it stays for now.
+- CameraX serves the sync code scanner, which is enabled in release builds.
 
 Packaging (`apps/phone/scripts/build-apk`):
 

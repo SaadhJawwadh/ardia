@@ -1,102 +1,5 @@
 package com.ardia.blocking
 
-
-enum class RequestType(internal val bit: Int) {
-    DOCUMENT(1),
-    SUBDOCUMENT(2),
-    SCRIPT(4),
-    IMAGE(8),
-    STYLESHEET(16),
-    FONT(32),
-    MEDIA(64),
-    XHR(128),
-    WEBSOCKET(256),
-    PING(512),
-    OTHER(1024),
-    POPUP(2048),
-    UNKNOWN(0),
-    ;
-
-    companion object {
-        internal const val SUBRESOURCES = 2 or 4 or 8 or 16 or 32 or 64 or 128 or 256 or 512 or 1024
-        internal const val EVERYTHING = SUBRESOURCES or 1 or 2048
-    }
-}
-
-enum class SkipReason {
-    UNSUPPORTED_OPTION,
-    UNSUPPORTED_COSMETIC,
-    INVALID_SELECTOR,
-    INVALID_DOMAIN,
-    UNSUPPORTED_PATTERN,
-    TOO_BROAD,
-    NEVER_APPLIES,
-    UNSUPPORTED_REGEX,
-    UNINDEXED_REGEX,
-    REGEX_OVER_BUDGET,
-}
-
-internal object Party {
-    const val ANY = 0
-    const val THIRD = 1
-    const val FIRST = 2
-}
-
-internal object Anchor {
-    const val NONE = 0
-    const val START = 1
-    const val HOST = 2
-}
-
-internal class NetworkFilter(
-    val key: String,
-    val isException: Boolean,
-    val isImportant: Boolean,
-    val matchCase: Boolean,
-    val party: Int,
-    val typeMask: Int,
-    val anchor: Int,
-    val anchorEnd: Boolean,
-    val host: String?,
-    val pattern: String,
-    val isRegex: Boolean,
-    val includeDomains: List<String>,
-    val excludeDomains: List<String>,
-) {
-    val restrictsType: Boolean get() = (typeMask and RequestType.SUBRESOURCES) != RequestType.SUBRESOURCES
-}
-
-internal class CosmeticFilter(
-    val selector: String,
-    val isException: Boolean,
-    val includeDomains: List<String>,
-    val excludeDomains: List<String>,
-)
-
-class ParsedFilterList internal constructor(
-    val id: String,
-    val convertedLines: Int,
-    val skippedLines: Int,
-    internal val network: List<NetworkFilter>,
-    internal val cosmetic: List<CosmeticFilter>,
-    internal val badfilters: Set<String>,
-    internal val documentAllows: List<String>,
-    internal val elemhideAllows: List<String>,
-    internal val genericHideAllows: List<String>,
-    val skipped: Map<SkipReason, Int>,
-    internal val ruleUnits: Int = 0,
-    internal val textChars: Long = 0,
-    internal val scriptlets: ScriptletTable = ScriptletTable(),
-    internal val regexOverBudget: Set<String> = emptySet(),
-) {
-    val networkRuleCount: Int get() = network.size
-    val cosmeticRuleCount: Int get() = cosmetic.size
-
-    companion object {
-        fun empty(id: String) = ParsedFilterList(id, 0, 0, emptyList(), emptyList(), emptySet(), emptyList(), emptyList(), emptyList(), emptyMap())
-    }
-}
-
 object FilterParser {
     private val unsupportedCosmetic = listOf("#?#", "#$#", "#%#", "#@?#", "#@$#", "#@%#", "##+js(", "#@#+js(", "##^", "#@#^", "#$?#", "#@$?#")
     private val hostsFileAddresses = setOf("0.0.0.0", "127.0.0.1", "::", "::1", "0")
@@ -116,12 +19,12 @@ object FilterParser {
 
     internal const val MAX_LINE_LENGTH = 16_384
     private const val MAX_DIRECTIVE_INDENT = 256
-    private const val MAX_PATTERN_LENGTH = 2_048
+    internal const val MAX_PATTERN_LENGTH = 2_048
     private val defaultBudget = ListBudget()
 
     fun parse(text: String, id: String, maxRules: Int = defaultBudget.maxRulesPerList, maxChars: Long = defaultBudget.maxCharsPerList): ParsedFilterList {
         val builder = ListBuilder(id, maxRules, maxChars)
-        var start = 0
+        var start = if (text.startsWith('\uFEFF')) 1 else 0
         val length = text.length
         while (start <= length) {
             var end = text.indexOf('\n', start)
@@ -134,8 +37,11 @@ object FilterParser {
 
     fun parse(reader: java.io.BufferedReader, id: String, maxRules: Int = defaultBudget.maxRulesPerList, maxChars: Long = defaultBudget.maxCharsPerList): ParsedFilterList {
         val builder = ListBuilder(id, maxRules, maxChars)
+        var first = true
         while (true) {
-            val line = reader.readLine() ?: break
+            var line = reader.readLine() ?: break
+            if (first && line.startsWith('\uFEFF')) line = line.substring(1)
+            first = false
             builder.line(line, 0, line.length)
         }
         return builder.build()
@@ -181,13 +87,15 @@ object FilterParser {
         fun line(text: String, start: Int, end: Int) {
             var first = start
             val indentLimit = minOf(end, start + MAX_DIRECTIVE_INDENT)
-            while (first < indentLimit && (text[first] == ' ' || text[first] == '\t')) first++
+            while (first < indentLimit && (text[first] == ' ' || text[first] == '\t' || text[first] == '\uFEFF')) first++
+            while (first < end && text[first] == '\uFEFF') first++
             if (text.startsWith("!#", first) && blocks.directive(text.substring(first, minOf(end, first + MAX_LINE_LENGTH)).trim(), isWhole = end - first <= MAX_LINE_LENGTH)) return
             if (end - start > MAX_LINE_LENGTH) {
-                if (text.substring(start, minOf(end, start + 64)).trim().let { it.isNotEmpty() && !it.startsWith("!") }) skip(SkipReason.UNSUPPORTED_PATTERN)
+                if (text.substring(first, minOf(end, first + 64)).trim().let { it.isNotEmpty() && !it.startsWith("!") }) skip(SkipReason.UNSUPPORTED_PATTERN)
                 return
             }
-            val line = text.substring(start, end).trim()
+            var line = text.substring(first, end).trim()
+            while (line.startsWith('\uFEFF')) line = line.substring(1).trim()
             if (blocks.directive(line)) return
             if (line.isEmpty() || line.startsWith("!") || line.startsWith("[")) return
             if (line.startsWith("#") && !line.startsWith("##") && !line.startsWith("#@#") && !line.startsWith("#?#") && !line.startsWith("#$#")) return
@@ -489,6 +397,7 @@ object FilterParser {
         if (rest.contains('|')) return null
         if (anchor == Anchor.NONE) while (rest.startsWith("*")) rest = rest.substring(1)
         if (!anchorEnd) while (rest.endsWith("*")) rest = rest.dropLast(1)
+        if (rest.contains("**")) rest = buildString(rest.length) { for (ch in rest) if (ch != '*' || isEmpty() || last() != '*') append(ch) }
         if (host == null && anchor == Anchor.HOST && rest.isEmpty()) return null
         return Shape(anchor, anchorEnd, host, if (rest == "^") "^" else rest, false)
     }
@@ -548,6 +457,7 @@ object FilterParser {
         var depth = 0
         var bracket = 0
         var quote: Char? = null
+        var emptyCommaSegment = false
         var index = 0
         while (index < selector.length) {
             val char = selector[index]
@@ -556,6 +466,14 @@ object FilterParser {
                 if (char == open) quote = null
                 index++
                 continue
+            }
+            val next = if (index + 1 < selector.length) selector[index + 1] else '\u0000'
+            if (char == ';' || (char == '@' && bracket == 0) || (char == '/' && next == '*') || (char == '*' && next == '/')) return false
+            if (char == ',' && bracket == 0 && depth == 0) {
+                if (emptyCommaSegment) return false
+                emptyCommaSegment = true
+            } else if (!char.isWhitespace()) {
+                emptyCommaSegment = false
             }
             when (char) {
                 '"', '\'' -> {
@@ -584,6 +502,6 @@ object FilterParser {
             }
             index++
         }
-        return depth == 0 && bracket == 0 && quote == null
+        return depth == 0 && bracket == 0 && quote == null && !emptyCommaSegment
     }
 }

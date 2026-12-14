@@ -9,8 +9,13 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.zip.CRC32
-import java.util.zip.CheckedInputStream
 import java.util.zip.CheckedOutputStream
 
 internal object CompiledListFile {
@@ -21,32 +26,44 @@ internal object CompiledListFile {
     private const val MAX_TEXTS_PER_RULE = FilterParser.MAX_LINE_LENGTH + 1
 
     fun write(file: File, list: ParsedFilterList, sourceSize: Long, sourceModified: Long, regexPolicy: Int = ListRegex.POLICY) {
-        file.parentFile?.mkdirs()
-        val temporary = File(file.parentFile, file.name + ".tmp")
-        FileOutputStream(temporary).use { raw ->
-            val checked = CheckedOutputStream(raw, CRC32())
-            val out = DataOutputStream(BufferedOutputStream(checked, 64 * 1024))
-            writeBody(out, list, sourceSize, sourceModified, regexPolicy)
-            out.flush()
-            val crc = checked.checksum.value
-            val trailer = DataOutputStream(raw)
-            trailer.writeLong(crc)
-            trailer.flush()
-            raw.fd.sync()
-        }
-        if (!temporary.renameTo(file)) {
-            file.delete()
-            if (!temporary.renameTo(file)) throw IOException("could not save ${file.name}")
+        val targetPath = file.toPath()
+        if (Files.isSymbolicLink(targetPath)) throw IOException("refusing symlink ${file.name}")
+        val parent = file.parentFile ?: throw IOException("missing parent for ${file.name}")
+        if (Files.isSymbolicLink(parent.toPath())) throw IOException("refusing symlink ${parent.name}")
+        parent.mkdirs()
+        val temporary = Files.createTempFile(parent.toPath(), file.name + ".", ".tmp").toFile()
+        try {
+            FileOutputStream(temporary).use { raw ->
+                val checked = CheckedOutputStream(raw, CRC32())
+                val out = DataOutputStream(BufferedOutputStream(checked, 64 * 1024))
+                writeBody(out, list, sourceSize, sourceModified, regexPolicy)
+                out.flush()
+                val crc = checked.checksum.value
+                val trailer = DataOutputStream(raw)
+                trailer.writeLong(crc)
+                trailer.flush()
+                raw.fd.sync()
+            }
+            try {
+                Files.move(temporary.toPath(), targetPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (unsupported: AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), targetPath, StandardCopyOption.REPLACE_EXISTING)
+            }
+            runCatching { FileChannel.open(parent.toPath(), StandardOpenOption.READ).use { it.force(true) } }
+        } finally {
+            temporary.delete()
         }
     }
 
     fun read(file: File, expectedId: String, sourceSize: Long, sourceModified: Long, budget: ListBudget = ListBudget(), regexPolicy: Int = ListRegex.POLICY): ParsedFilterList? {
-        if (!file.isFile) return null
-        val length = file.length()
-        if (length < 40 || length > MAX_FILE_BYTES) return null
+        if (Files.isSymbolicLink(file.toPath()) || file.parentFile?.let { Files.isSymbolicLink(it.toPath()) } == true || !file.isFile) return null
         return try {
-            if (!checksumMatches(file, length)) return null
-            DataInputStream(BufferedInputStream(FileInputStream(file), 64 * 1024)).use { input ->
+            FileInputStream(file).use { stream ->
+                val length = stream.channel.size()
+                if (length < 40 || length > MAX_FILE_BYTES) return null
+                if (!checksumMatches(stream, length)) return null
+                stream.channel.position(0)
+                val input = DataInputStream(BufferedInputStream(stream, 64 * 1024))
                 Reader(input, length - 8, budget).list(expectedId, sourceSize, sourceModified, regexPolicy)
             }
         } catch (error: IOException) {
@@ -60,19 +77,24 @@ internal object CompiledListFile {
         }
     }
 
-    private fun checksumMatches(file: File, length: Long): Boolean {
+    private fun checksumMatches(stream: FileInputStream, length: Long): Boolean {
         val crc = CRC32()
-        DataInputStream(BufferedInputStream(FileInputStream(file), 64 * 1024)).use { input ->
-            val checked = CheckedInputStream(input, crc)
-            val buffer = ByteArray(64 * 1024)
-            var remaining = length - 8
-            while (remaining > 0) {
-                val read = checked.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                if (read < 0) return false
-                remaining -= read
-            }
-            return input.readLong() == crc.value
+        val buffer = ByteArray(64 * 1024)
+        var remaining = length - 8
+        while (remaining > 0) {
+            val read = stream.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            if (read < 0) return false
+            crc.update(buffer, 0, read)
+            remaining -= read
         }
+        val trailer = ByteArray(8)
+        var offset = 0
+        while (offset < trailer.size) {
+            val read = stream.read(trailer, offset, trailer.size - offset)
+            if (read < 0) return false
+            offset += read
+        }
+        return ByteBuffer.wrap(trailer).long == crc.value
     }
 
     private fun writeBody(out: DataOutputStream, list: ParsedFilterList, sourceSize: Long, sourceModified: Long, regexPolicy: Int) {
@@ -167,6 +189,7 @@ internal object CompiledListFile {
             }
             val networkCount = count(budget.maxRulesPerList)
             val network = ArrayList<NetworkFilter>(minOf(networkCount, 4096))
+            var unindexedRegex = 0
             repeat(networkCount) {
                 val flags = byte()
                 val party = byte()
@@ -174,8 +197,11 @@ internal object CompiledListFile {
                 if (party !in 0..2 || anchor !in 0..2 || flags and 0x3F.inv() != 0) throw EOFException("bad flags")
                 val typeMask = int()
                 val key = text()
-                val host = if (flags and 32 != 0) text().also { if (it.isEmpty()) throw EOFException("empty host") } else null
+                val host = if (flags and 32 != 0) text().also { if (it.isEmpty() || it.length > 253) throw EOFException("bad host") } else null
                 val pattern = text()
+                val includeDomains = texts(MAX_TEXTS_PER_RULE)
+                val excludeDomains = texts(MAX_TEXTS_PER_RULE)
+                if (includeDomains.any { it.length > 253 } || excludeDomains.any { it.length > 253 }) return null
                 val filter = NetworkFilter(
                     key = key,
                     isException = flags and 1 != 0,
@@ -188,10 +214,15 @@ internal object CompiledListFile {
                     host = host,
                     pattern = pattern,
                     isRegex = flags and 16 != 0,
-                    includeDomains = texts(MAX_TEXTS_PER_RULE),
-                    excludeDomains = texts(MAX_TEXTS_PER_RULE),
+                    includeDomains = includeDomains,
+                    excludeDomains = excludeDomains,
                 )
-                if (filter.isRegex && filter.pattern.length > ListRegex.MAX_SOURCE_LENGTH) return null
+                if (filter.isRegex) {
+                    if (filter.pattern.isEmpty() || filter.pattern.length > ListRegex.MAX_SOURCE_LENGTH) return null
+                    if (ListRegex.isUnindexed(filter) && ++unindexedRegex > ListRegex.MAX_UNINDEXED_PER_LIST) return null
+                } else if (filter.pattern.length > FilterParser.MAX_PATTERN_LENGTH) {
+                    return null
+                }
                 spend()
                 network += filter
             }
@@ -205,13 +236,17 @@ internal object CompiledListFile {
                 }
                 val selector = text()
                 if (!FilterParser.isValidSelector(selector)) return null
-                cosmetic += CosmeticFilter(selector, isException, texts(MAX_TEXTS_PER_RULE), texts(MAX_TEXTS_PER_RULE))
+                val includeDomains = texts(MAX_TEXTS_PER_RULE)
+                val excludeDomains = texts(MAX_TEXTS_PER_RULE)
+                if (includeDomains.any { it.length > 253 } || excludeDomains.any { it.length > 253 }) return null
+                cosmetic += CosmeticFilter(selector, isException, includeDomains, excludeDomains)
                 spend()
             }
             val badfilters = texts().toSet()
             val documentAllows = texts()
             val elemhideAllows = texts()
             val genericHideAllows = texts()
+            if (documentAllows.any { it.length > 253 } || elemhideAllows.any { it.length > 253 } || genericHideAllows.any { it.length > 253 }) return null
             repeat(badfilters.size + documentAllows.size + elemhideAllows.size + genericHideAllows.size) { spend() }
             val bodies = List(count(budget.maxRulesPerList)) { texts(MAX_TEXTS_PER_RULE).also { spend() } }
             val scriptlets = ScriptletTable.restore(bodies, indices(), indices()) ?: return null

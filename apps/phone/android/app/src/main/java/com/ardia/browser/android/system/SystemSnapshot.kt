@@ -22,6 +22,15 @@ data class SystemDevice(val id: String, val name: String, val kind: String) {
     }
 }
 
+data class SystemSpace(
+    val id: String,
+    val name: String,
+    val color: String? = null,
+    val icon: String? = null,
+    val isDefault: Boolean = false,
+    val sendTargets: List<String> = emptyList(),
+)
+
 data class SystemDeviceTabs(val device: SystemDevice, val tabs: List<SystemTab>)
 
 data class SystemSnapshot(
@@ -32,6 +41,9 @@ data class SystemSnapshot(
     val darkGradient: List<String>? = null,
     val color: String? = null,
     val version: Int = CURRENT_VERSION,
+    val spaces: List<SystemSpace> = emptyList(),
+    val selectedSpaceId: String? = null,
+    val macSpaces: List<SystemSpace> = emptyList(),
 ) {
     val look: ProfileLook get() = ProfileLook.of(color, gradient, darkGradient)
 
@@ -47,6 +59,9 @@ data class SystemSnapshot(
         put("gradient", JSONArray(gradient))
         darkGradient?.let { put("darkGradient", JSONArray(it)) }
         color?.let { put("color", it) }
+        if (spaces.isNotEmpty()) put("spaces", JSONArray(spaces.map(::space)))
+        selectedSpaceId?.let { put("selectedSpaceId", it) }
+        if (macSpaces.isNotEmpty()) put("macSpaces", JSONArray(macSpaces.map(::space)))
     }.toString()
 
     companion object {
@@ -65,8 +80,11 @@ data class SystemSnapshot(
                 },
                 sendTargets = json.optJSONArray("sendTargets").objects().map(::device),
                 gradient = json.optJSONArray("gradient").strings(),
-                darkGradient = json.optJSONArray("darkGradient")?.strings(),
+                darkGradient = json.optJSONArray("darkGradient")?.let { if (it.length() == 0) emptyList() else it.strings() },
                 color = json.optString("color").ifEmpty { null },
+                spaces = json.optJSONArray("spaces").objects().map(::space),
+                selectedSpaceId = json.optString("selectedSpaceId").ifEmpty { null },
+                macSpaces = json.optJSONArray("macSpaces").objects().map(::space),
             )
         }.getOrNull()
 
@@ -74,13 +92,31 @@ data class SystemSnapshot(
 
         private fun device(json: JSONObject) = SystemDevice(json.getString("id"), json.getString("name"), json.getString("kind"))
 
+        private fun space(space: SystemSpace) = JSONObject().apply {
+            put("id", space.id)
+            put("name", space.name)
+            space.color?.let { put("color", it) }
+            space.icon?.let { put("icon", it) }
+            put("isDefault", space.isDefault)
+            if (space.sendTargets.isNotEmpty()) put("sendTargets", JSONArray(space.sendTargets))
+        }
+
+        private fun space(json: JSONObject) = SystemSpace(
+            id = json.getString("id"),
+            name = json.getString("name"),
+            color = json.optString("color").ifEmpty { null },
+            icon = json.optString("icon").ifEmpty { null },
+            isDefault = json.optBoolean("isDefault"),
+            sendTargets = json.optJSONArray("sendTargets").strings(),
+        )
+
         private fun tab(tab: SystemTab) = JSONObject().put("title", tab.title).put("url", tab.url).apply { tab.favicon?.let { put("favicon", it) } }
 
         private fun tab(json: JSONObject) = SystemTab(json.optString("title"), json.getString("url"), json.optString("favicon").ifEmpty { null })
 
         private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).map { getJSONObject(it) }
 
-        private fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }
+        private fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map { getString(it) }
     }
 }
 

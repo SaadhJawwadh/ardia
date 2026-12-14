@@ -27,15 +27,17 @@ class PageMediaPlayerCommandsTest {
     }
 
     @Test
-    fun nothingFromTheControlsStartsPlaybackAndABareSoundingPageGetsPauseAndStopOnly() {
+    fun pausedIdentifiedMediaOffersPlaySkipAndTrackCommandsWhileBareRemainsRestricted() {
         val playing = PageMediaPlayerCommands.of(view(canPrevious = true, canNext = true))
         assertTrue(listOf(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_STOP, Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS).all { it in playing })
         val paused = PageMediaPlayerCommands.of(view(canPrevious = true, canNext = true).copy(playing = false))
-        assertFalse(listOf(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SEEK_TO_NEXT).any { it in paused })
-        assertTrue(Player.COMMAND_STOP in paused)
-        val bare = PageMediaPlayerCommands.of(view().copy(bare = true))
-        assertTrue(Player.COMMAND_PLAY_PAUSE in bare && Player.COMMAND_STOP in bare)
-        assertFalse(listOf(Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS).any { it in bare })
+        assertTrue(listOf(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_STOP, Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS).all { it in paused })
+        val barePlaying = PageMediaPlayerCommands.of(view().copy(bare = true))
+        assertTrue(Player.COMMAND_PLAY_PAUSE in barePlaying && Player.COMMAND_STOP in barePlaying)
+        assertFalse(listOf(Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS).any { it in barePlaying })
+        val barePaused = PageMediaPlayerCommands.of(view().copy(playing = false, bare = true))
+        assertTrue(Player.COMMAND_STOP in barePaused)
+        assertFalse(listOf(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD, Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_PREVIOUS).any { it in barePaused })
     }
 
     @Test
@@ -55,6 +57,34 @@ class PageMediaPlayerCommandsTest {
             assertEquals(listOf("aaaaaaaa:1:skip"), sent)
         } finally {
             PageMediaSessionHub.command = command
+            PageMediaSessionHub.publish(null, 15)
+        }
+    }
+
+    @Test
+    fun playCannotTargetBareAlreadyPlayingOrZeroPlaybackItemsAndStopDismisses() {
+        val sent = ArrayList<String>()
+        val command = PageMediaSessionHub.command
+        val pauseAll = PageMediaSessionHub.pauseAll
+        PageMediaSessionHub.command = { shown, name, _ -> sent += "${shown.frame}:${shown.playback}:$name"; true }
+        PageMediaSessionHub.pauseAll = { sent += "sound:pause" }
+        fun item(playing: Boolean, bare: Boolean = false, frame: String = "aaaaaaaa", playback: Int = 1) =
+            PageMediaSessionItem("page", false, playing, true, "", "", null, null, 0, 1f, 0.0, 1.0, false, false, playback = playback, frame = frame, bare = bare)
+        try {
+            PageMediaSessionHub.publish(item(playing = true), 15)
+            assertFalse(PageMediaSessionHub.sendFor(PageMediaSessionHub.shown()!!, "play"))
+            PageMediaSessionHub.publish(item(playing = false, bare = true, frame = "", playback = 0), 15)
+            assertFalse(PageMediaSessionHub.sendFor(PageMediaSessionHub.shown()!!, "play"))
+            PageMediaSessionHub.publish(item(playing = false, bare = true, frame = "aaaaaaaa", playback = 1), 15)
+            assertFalse(PageMediaSessionHub.sendFor(PageMediaSessionHub.shown()!!, "play"))
+            PageMediaSessionHub.publish(item(playing = false), 15)
+            val paused = PageMediaSessionHub.shown()!!
+            assertTrue(PageMediaSessionHub.sendFor(paused, "play"))
+            PageMediaSessionHub.stopEverywhere(paused)
+            assertEquals(listOf("aaaaaaaa:1:play", "aaaaaaaa:1:pause", "sound:pause", "aaaaaaaa:1:dismiss"), sent)
+        } finally {
+            PageMediaSessionHub.command = command
+            PageMediaSessionHub.pauseAll = pauseAll
             PageMediaSessionHub.publish(null, 15)
         }
     }

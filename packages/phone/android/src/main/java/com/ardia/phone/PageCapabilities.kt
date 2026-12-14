@@ -16,7 +16,7 @@ object PageCapabilities {
         "isDevelopmentOnly" to (engine?.isDevelopmentOnly ?: true),
         "supportsPrivatePages" to (engine?.separatesPrivatePages ?: false),
         "pageZoomLevels" to PageZoom.levels,
-        "pageZoomScalesTextOnly" to true,
+        "pageZoomScalesTextOnly" to false,
         "snapshotsIncludeVideo" to false,
     )
 

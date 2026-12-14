@@ -207,7 +207,14 @@ export function endPasteRead(session: number, pasted: boolean): boolean {
   return true;
 }
 
-export const refreshSearchRows = () => useSearch.setState((state) => ({ rows: rowsFor(state.text, []) }));
+export function refreshSearchRows() {
+  if (!useSearch.getState().open) return;
+  const current = searchFieldText();
+  if (frame !== null) cancelAnimationFrame(frame);
+  frame = null;
+  typed = null;
+  showRows(current);
+}
 
 let searched: { revision: number; byQuery: Map<string, string[]> } | null = null;
 
@@ -357,6 +364,13 @@ export function setSearchText(text: string) {
   typed = null;
   useSearch.setState((state) => ({ fieldVersion: state.fieldVersion + 1 }));
   showRows(text);
+}
+
+export function clearSearchText() {
+  if (frame !== null) cancelAnimationFrame(frame);
+  frame = null;
+  typed = null;
+  showRows("");
 }
 
 function catchUpSources() {

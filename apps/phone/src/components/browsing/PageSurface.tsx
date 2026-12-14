@@ -95,7 +95,7 @@ export function PageSurface({ tab, toneBottom, obscured, summaryBottomInset, top
       parked={parked}
       swipeNavigation={pageSwipe(swipe)}
       closesOnSwipeBack
-      reopensOnSwipeForward={canReopen}
+      reopensOnSwipeForward={canReopen && !tab.isPrivate}
       onSwipedPastHistory={onSwipedPastHistory}
       pullToRefresh
       surfaceColor={pageTheme.canvas}

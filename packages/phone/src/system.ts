@@ -4,7 +4,10 @@ import type { Subscription } from "./pageTypes";
 export type SystemLinkSource = "web" | "system" | "shortcut" | "share" | "handoff" | "intent" | "held" | "notification";
 
 export type SystemLink = (
-  | { kind: "open"; url: string }
+  | { kind: "open"; url: string; spaceId?: string }
+  | { kind: "openBatch"; urls: string[]; spaceId?: string }
+  | { kind: "openLocalHtml"; html: string; title: string; baseUrl: string }
+  | { kind: "savedShares" }
   | { kind: "search"; query: string | null }
   | { kind: "voiceSearch" }
   | { kind: "incognito" }
@@ -14,7 +17,13 @@ export type SystemLink = (
   | { kind: "downloadFile"; id: string }
 ) & { source: SystemLinkSource };
 
-type NativeLink = Omit<SystemLink, "query"> & { query?: string };
+export type SavedShare = { key: string; urls: string[]; title: string; spaceId: string | null; at: number };
+
+type NativeLink = SystemLink extends infer T
+  ? T extends { kind: "search" }
+    ? Omit<T, "query"> & { query?: string | null }
+    : T
+  : never;
 
 export type KeyboardWarmUp = { outcome: string; ms?: number; holder?: string };
 
@@ -25,6 +34,7 @@ type SystemNative = {
   hardwareKeyboardShown?: () => boolean;
   addListener(eventName: "onSystemLink", listener: (link: NativeLink) => void): Subscription;
   initialLink(): Promise<NativeLink | null>;
+  takeSavedShares?(): Promise<SavedShare[]>;
   setHidesFromRecents?(hidden: boolean): Promise<boolean>;
   processStartedAt?(): number;
   launchBackdropShownAt?(): number | null;
@@ -57,6 +67,7 @@ export const system = {
     const link = native ? await native.initialLink() : null;
     return link ? normalize(link) : null;
   },
+  takeSavedShares: async (): Promise<SavedShare[]> => (native?.takeSavedShares ? native.takeSavedShares() : []),
   processStartedAt: (): number | null => (native?.processStartedAt ? native.processStartedAt() : null),
   launchBackdropShownAt: (): number | null => native?.launchBackdropShownAt?.() ?? null,
   launchInterfaceDrawn: (): void => native?.launchInterfaceDrawn?.(),

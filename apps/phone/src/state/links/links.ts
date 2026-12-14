@@ -1,6 +1,8 @@
 import { AppState, Platform } from "react-native";
+import { system } from "@ardia/phone-native";
 import { downloads } from "../../platform/downloads";
 import { addLinkListener, initialLink, type SystemLink } from "../../platform/links";
+import { pages } from "../../platform/pages";
 import { forgetTabFromAnotherApp, openPage, openPageFromAnotherApp, openSpaces, openTab, reopenArchived, searchFor, showDeck, useBrowse } from "../browse/store";
 import { readPreferences, writePreference } from "../store/browserDatabase";
 import { browserDatabase } from "../store/database";
@@ -10,10 +12,10 @@ import { openDownloadsAlone } from "../page/pageDownloads";
 import { settled } from "../pages/store";
 import { dismissSearch, presentSearch, searchState } from "../search/store";
 import { closeSettings, openSettings } from "../settings/nav";
-import { applyInbox } from "../sync/actions";
-import { syncData } from "../sync/store";
+import { applyInbox, selectProfile } from "../sync/actions";
+import { selectedProfileId, syncData } from "../sync/store";
 import { canSearchByVoice, closeVoiceSearch, presentVoiceSearch } from "../voice/store";
-import { archivedTabById, currentTabs, setIncognito, useTabs } from "../tabs/store";
+import { archivedTabById, currentTabs, openNewTab, setIncognito, updateTabById, useTabs } from "../tabs/store";
 import { findTab } from "../tabs/tabsState";
 import { serialQueue } from "../../lib/serialQueue";
 import { countUsage } from "../telemetry/telemetry";
@@ -37,6 +39,35 @@ function close(covers: readonly Cover[]) {
   for (const cover of covers) CLOSE[cover]();
 }
 
+function openUrlInSpace(url: string, origin: "link" | "share", fromAnotherApp: boolean, spaceId: string | undefined) {
+  if (!spaceId) {
+    if (fromAnotherApp) openPageFromAnotherApp(url, origin);
+    else openPage(url, origin);
+    return;
+  }
+  if (syncData().status.isEnabled && spaceId !== selectedProfileId()) selectProfile(spaceId);
+  const tab = openNewTab({ url, origin, isPrivate: false, profileSyncId: spaceId });
+  openTab(tab.id);
+}
+
+async function drainSavedShares() {
+  const items = await settled(() => system.takeSavedShares(), []);
+  if (!items.length) return;
+  for (const item of items) {
+    const urls = item.urls.filter((url) => /^https?:\/\//i.test(url));
+    urls.forEach((url) => {
+      openNewTab({
+        url,
+        title: urls.length === 1 ? item.title : "",
+        origin: "share",
+        isPrivate: false,
+        selecting: false,
+        ...(item.spaceId ? { profileSyncId: item.spaceId } : {}),
+      });
+    });
+  }
+}
+
 async function run(link: IncomingLink, expired: () => boolean = () => false) {
   const action = linkAction(link, {
     onboarding: useOnboarding.getState().showing,
@@ -56,8 +87,38 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
       return;
     case "openUrl":
       setIncognito(false);
-      if (action.fromAnotherApp) openPageFromAnotherApp(action.url, action.origin);
-      else openPage(action.url, action.origin);
+      openUrlInSpace(action.url, action.origin, action.fromAnotherApp, action.spaceId);
+      return;
+    case "openUrls": {
+      setIncognito(false);
+      const [first, ...rest] = action.urls;
+      if (!first) return;
+      openUrlInSpace(first, action.origin, action.fromAnotherApp, action.spaceId);
+      for (const url of rest) {
+        openNewTab({
+          url,
+          origin: action.origin,
+          isPrivate: false,
+          selecting: false,
+          ...(action.spaceId ? { profileSyncId: action.spaceId } : {}),
+        });
+      }
+      return;
+    }
+    case "openLocalHtml": {
+      setIncognito(false);
+      if (action.fromAnotherApp) openPageFromAnotherApp("ardia://local", "link");
+      else openPage("ardia://local", "link");
+      const id = currentTabs().selectedId;
+      if (!id) return;
+      if (action.title) updateTabById(id, { title: action.title });
+      await settled(() => pages.open(id, { url: "ardia://local", title: action.title, isPrivate: false }), undefined);
+      if (expired()) return;
+      await settled(() => pages.loadHtml(id, action.html, action.baseUrl), undefined);
+      return;
+    }
+    case "savedShares":
+      await drainSavedShares();
       return;
     case "searchNow":
       searchFor(action.query);
@@ -145,6 +206,7 @@ export function listenForLinks() {
   listening = true;
   AppState.addEventListener("change", (next) => {
     if (next !== "active") handOffEpoch += 1;
+    else void inOrder(() => drainSavedShares());
   });
   waiting = [];
   quietlyOnDatabase(() => {
@@ -174,6 +236,7 @@ export function startLinks() {
     waiting = null;
     if (queued.length) quietlyOnDatabase(() => writePreference(browserDatabase(), KEPT_KEY, null));
     for (const later of queued) take(waitedThroughFailure(later), epochWhenReceived.get(later));
+    void inOrder(() => drainSavedShares());
   });
   useOnboarding.subscribe((state) => {
     if (state.showing || !heldLinks().length) return;

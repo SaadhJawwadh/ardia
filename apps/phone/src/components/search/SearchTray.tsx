@@ -33,7 +33,7 @@ import { deckTurn, usePhoneTurn } from "../../state/browse/deckTurn";
 import { completingFieldIsNative } from "../../platform/completingField";
 import { UiFrameMark, uiFrameMarkStyle } from "../ui/UiFrameMark";
 import { FaviconLoading } from "../ui/Favicon";
-import { preparedIdleKey, preparedIdleRows, searchPresented, searchState, setSearchClearsPagePrefill, setSearchText, typeSearch, warmSearchWhenIdle, whenSearchPresents, type SearchOrigin, type SearchPresenting } from "../../state/search/store";
+import { clearSearchText, preparedIdleKey, preparedIdleRows, searchPresented, searchState, setSearchClearsPagePrefill, setSearchText, typeSearch, warmSearchWhenIdle, whenSearchPresents, type SearchOrigin, type SearchPresenting } from "../../state/search/store";
 import { useBrowse } from "../../state/browse/store";
 import { pageUi } from "../../state/page/store";
 import { useGlassClarity } from "../../state/settings/appearance";
@@ -41,6 +41,7 @@ import { endSearchTiming, markSearchClosePhase, markSearchPhase, markSearchPrese
 import { coverTray, followTrayBack, trayBackTravel, useTrayCovers } from "../../state/search/trayBack";
 import { useIncognito, useSelectedTab, useSelectedTabId } from "../../state/tabs/hooks";
 import { useTabs } from "../../state/tabs/store";
+import { isSyncableUrl } from "../../state/tabs/tabModels";
 import { countUsage, reportLaunchTray } from "../../state/telemetry/telemetry";
 import { readableVeil } from "../../lib/readableInk";
 import { browseLayout, closingGate, concentricRadius, departBezier, shadowCss, DeckLookBackdrop, Favicon, FieldAccessory, iconRoles, smoothCorners, FloatingMenu, font, ink, LookFrost, MotionView, moveTo, radius, screenReaderActions, type MotionCurve, type MotionTarget, trayLandingDelayMs, space, stageMotion, barReturnMotion, slotAround, Symbol, SURFACES_FROST, tabsCurve, stroke, tabsInk, tabsLayout, Tappable, ToggleIconButton, trayMotion, trayShadow, useTheme, FadeView, fadeIsNative, floatingPanelLayout, useDesign, useReduceMotion } from "../ui";
@@ -115,7 +116,7 @@ const stagedContentLaidOut = () => markSearchPhase("laidOut");
 
 const clearPagePrefill = () => {
   const now = searchState();
-  if (now.open && now.editsPage && now.initialText && now.text === now.initialText && now.fieldVersion === 0) setSearchText("");
+  if (now.open && now.editsPage && now.initialText && now.text === now.initialText && now.fieldVersion === 0) clearSearchText();
 };
 
 const TrayContentContext = createContext<(height: number) => void>(() => undefined);
@@ -404,8 +405,8 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
     if (arcPanel && !closing && !standby) clearPagePrefill();
   }, [standby]);
   useLayoutEffect(() => {
-    if (!standby) setSearchClearsPagePrefill(arcPanel);
-  }, [arcPanel, standby]);
+    if (!closing) setSearchClearsPagePrefill(arcPanel);
+  }, [arcPanel, closing]);
   const baseTrayHeight = searchTrayHeight({ commandBarMaxHeight: command?.maxHeight ?? null, placement, place, fieldHeight, fontScale: window.fontScale, rowsHeight, windowHeight: window.height, safeTop: insets.top, resting });
   const pinsBlock = usePanelPins({ closing, standby, room: arcPanel && furnished ? pinsRoom(window.height, insets.top, place, resting, baseTrayHeight) : 0 });
   const trayHeight = baseTrayHeight + pinsBlock.height;
@@ -524,9 +525,9 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
           }
           drag.value = trayDragOffset(event.translationY);
         })
-        .onEnd((event) => {
+        .onEnd((event, success) => {
           dragging.value = false;
-          if (trayDragDismisses(event.translationY, event.velocityY, heightNow.value)) {
+          if (success && trayDragDismisses(event.translationY, event.velocityY, heightNow.value)) {
             runOnJS(cancelSearch)();
             return;
           }
@@ -1022,13 +1023,13 @@ function StagedTray() {
         }
         drag.value = trayDragOffset(translation);
       })
-      .onEnd((event) => {
+      .onEnd((event, success) => {
         const pulled = list ? sheetPullTranslation(event.translationY, listScrolls.value, listAtTop.value) : event.translationY;
         const speed = pulled === 0 ? 0 : event.velocityY;
         const translation = grabbed.value + pulled;
         grabbed.value = 0;
         const velocity = trayVelocity(translation, speed);
-        if (trayDragDismisses(translation, speed, heightNow.value)) {
+        if (success && trayDragDismisses(translation, speed, heightNow.value)) {
           runOnJS(onDismiss)(velocity);
           return;
         }
@@ -1309,7 +1310,8 @@ function FieldInput({ first, closing, standby = false, reveal }: { first: boolea
             label={actionWords.clearText}
             color={theme.foregroundTertiary}
             onPress={() => {
-              if (!input.current?.clearsInPlace()) setSearchText("");
+              input.current?.clearsInPlace();
+              clearSearchText();
             }}
           />
         ) : (
@@ -1565,9 +1567,11 @@ function CurrentPageRow({ page }: { page: OpenedPage }) {
           <Symbol name="arrowUpForward" size={searchPanel.trailingGlyph} color={theme.rowIcon} />
         </View>
       </Pressable>
-      <Tappable testID="trayCurrentPageCopy" kind="icon" label={actionWords.copyLink} onPress={() => copyLink(url)} style={styles.currentPageCopy}>
-        <Symbol name={iconRoles.copyLink} size={searchPanel.trailingGlyph} color={theme.rowIcon} />
-      </Tappable>
+      {isSyncableUrl(url) ? (
+        <Tappable testID="trayCurrentPageCopy" kind="icon" label={actionWords.copyLink} onPress={() => copyLink(url)} style={styles.currentPageCopy}>
+          <Symbol name={iconRoles.copyLink} size={searchPanel.trailingGlyph} color={theme.rowIcon} />
+        </Tappable>
+      ) : null}
     </View>
   );
 }

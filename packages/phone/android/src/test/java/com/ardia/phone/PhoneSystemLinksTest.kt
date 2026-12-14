@@ -47,6 +47,51 @@ class PhoneSystemLinksTest {
     }
 
     @Test
+    fun localHtmlContentAndFileViewIntentsDelegateToReaderSafely() {
+        val reader = PhoneSystemLinks.LocalHtmlReader { uri, mime ->
+            if (uri.scheme == "content" && mime == "text/html") {
+                PhoneSystemLinks.LocalHtml("<h1>Local</h1>", "page.html", "https://local.invalid/")
+            } else {
+                null
+            }
+        }
+        val contentIntent = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://docs/1"), "text/html")
+        assertEquals(
+            mapOf(
+                "kind" to "openLocalHtml",
+                "html" to "<h1>Local</h1>",
+                "title" to "page.html",
+                "baseUrl" to "https://local.invalid/",
+                "source" to "intent",
+            ),
+            PhoneSystemLinks.link(contentIntent, reader),
+        )
+        val rejected = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///private/secret.html"), "text/html")
+        assertNull(PhoneSystemLinks.link(rejected, reader))
+        assertNull(PhoneSystemLinks.link(contentIntent, null))
+    }
+
+    @Test
+    fun shareBatchAndSpaceExtrasProduceOpenBatchAndSpaceLinks() {
+        val batch = view("ardia://open?url=https%3A%2F%2Fa.example%2F")
+            .putExtra(PhoneSystemLinks.SOURCE_EXTRA, "share")
+            .putStringArrayListExtra(PhoneSystemLinks.EXTRA_OPEN_URLS, arrayListOf("https://a.example/", "javascript:bad", "https://b.example/"))
+            .putExtra(PhoneSystemLinks.EXTRA_SPACE_ID, "work")
+        assertEquals(
+            mapOf("kind" to "openBatch", "urls" to listOf("https://a.example/", "https://b.example/"), "spaceId" to "work", "source" to "share"),
+            PhoneSystemLinks.link(batch),
+        )
+
+        val singleInSpace = view("ardia://open?url=https%3A%2F%2Fa.example%2F")
+            .putExtra(PhoneSystemLinks.SOURCE_EXTRA, "share")
+            .putExtra(PhoneSystemLinks.EXTRA_SPACE_ID, "personal")
+        assertEquals(
+            mapOf("kind" to "open", "url" to "https://a.example/", "spaceId" to "personal", "source" to "share"),
+            PhoneSystemLinks.link(singleInSpace),
+        )
+    }
+
+    @Test
     fun webSearchAndSelectedTextSearchOrOpenAnAddress() {
         val search = Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, "  red pandas  ")
         assertEquals(mapOf("kind" to "search", "query" to "red pandas", "source" to "intent"), PhoneSystemLinks.link(search))
@@ -100,6 +145,8 @@ class PhoneSystemLinksTest {
         PhoneSystemLinks.receive(view("https://later.example/"))
         assertEquals(listOf("https://later.example/"), second.map { it["url"] })
         assertEquals(1, first.size)
+        PhoneSystemLinks.notifySavedShares()
+        assertEquals("savedShares", second.last()["kind"])
         PhoneSystemLinks.stopListening(fresh)
     }
 

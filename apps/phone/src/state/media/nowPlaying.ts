@@ -30,6 +30,7 @@ const textOf = (value: unknown, longest = 200) => (typeof value === "string" ? v
 export function mediaFromEvent(event: PageMediaEvent): PlayingMedia | null {
   if (event.state !== "playing" && event.state !== "paused") return null;
   const duration = typeof event.duration === "number" && Number.isFinite(event.duration) && event.duration > 0 ? event.duration : null;
+  const rawPosition = Math.max(0, finiteOr(event.position, 0));
   return {
     pageId: event.pageId,
     state: event.state,
@@ -39,7 +40,7 @@ export function mediaFromEvent(event: PageMediaEvent): PlayingMedia | null {
     artist: textOf(event.artist),
     artworkUrl: typeof event.artworkUrl === "string" && event.artworkUrl.startsWith("https://") ? event.artworkUrl : null,
     duration,
-    position: Math.max(0, finiteOr(event.position, 0)),
+    position: duration === null ? rawPosition : Math.min(rawPosition, duration),
     rate: Math.max(0, finiteOr(event.rate, 1)),
     at: finiteOr(event.at, 0),
     startedAt: finiteOr(event.startedAt, 0),
@@ -109,13 +110,19 @@ export function skipControls(media: Pick<PlayingMedia, "canPrevious" | "canNext"
 
 export function positionAt(media: Pick<PlayingMedia, "state" | "position" | "rate" | "at" | "duration">, now: number): number {
   const moved = media.state === "playing" ? Math.max(0, (now - media.at) / 1000) * media.rate : 0;
-  const position = media.position + moved;
+  const position = Math.max(0, media.position + moved);
   return media.duration === null ? position : Math.min(position, media.duration);
 }
 
 export function withOptimisticState(media: PlayingMedia, state: "playing" | "paused", now: number): PlayingMedia {
   if (media.state === state) return media;
   return { ...media, state, position: positionAt(media, now), at: now };
+}
+
+export function withOptimisticSkip(media: PlayingMedia, seconds: number, now: number): PlayingMedia {
+  const raw = Math.max(0, positionAt(media, now) + seconds);
+  const position = media.duration === null ? raw : Math.min(raw, media.duration);
+  return { ...media, position, at: now };
 }
 
 const TITLE_SEPARATOR = "[\\s\\-\u2013\u2014:|\u00b7\u2022]";
@@ -166,15 +173,32 @@ export function controlsThatFit(plateWidth: number, fontScale: number, offered: 
   return shown;
 }
 
-export type PendingState = { state: "playing" | "paused"; until: number };
+export type PendingState = { state?: "playing" | "paused"; position?: number; at?: number; until: number };
 
 export function withPending(shelf: MediaShelf, pending: Readonly<Record<string, PendingState>>, now: number): MediaShelf {
   let next: Record<string, PlayingMedia> | null = null;
   for (const [pageId, hold] of Object.entries(pending)) {
     const media = shelf[pageId];
-    if (!media || hold.until <= now || media.state === hold.state) continue;
+    if (!media || hold.until <= now) continue;
+    let updated = hold.state !== undefined ? withOptimisticState(media, hold.state, now) : media;
+    if (hold.position !== undefined && Number.isFinite(hold.position)) {
+      const clamped = Math.max(0, updated.duration === null ? hold.position : Math.min(hold.position, updated.duration));
+      const at = hold.at !== undefined && Number.isFinite(hold.at) ? hold.at : now;
+      if (clamped !== updated.position || at !== updated.at) updated = { ...updated, position: clamped, at };
+    }
+    if (updated === media) continue;
     next ??= { ...shelf };
-    next[pageId] = withOptimisticState(media, hold.state, now);
+    next[pageId] = updated;
   }
   return next ?? shelf;
+}
+
+export function pruneMediaRecords<T>(records: Readonly<Record<string, T>>, liveIds: ReadonlySet<string>): Readonly<Record<string, T>> {
+  let next: Record<string, T> | null = null;
+  for (const id of Object.keys(records)) {
+    if (liveIds.has(id)) continue;
+    next ??= { ...records };
+    delete next[id];
+  }
+  return next ?? records;
 }

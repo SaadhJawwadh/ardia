@@ -89,7 +89,10 @@ object PageMediaSessionHub {
     fun shown(): PageMediaShown? = item?.let { PageMediaShown(it.pageId, it.frame, it.playback) }
 
     fun sendFor(shown: PageMediaShown, name: String, seconds: Double? = null): Boolean {
-        if (shown() != shown) return false
+        if (shown.frame.isEmpty() || shown.playback <= 0) return false
+        val current = item ?: return false
+        if (PageMediaShown(current.pageId, current.frame, current.playback) != shown) return false
+        if (name == "play" && (current.playing || current.bare)) return false
         return command(shown, name, seconds)
     }
 
@@ -97,6 +100,13 @@ object PageMediaSessionHub {
         shown?.let { sendFor(it, "pause") }
         pauseAll()
     }
+
+    fun stopEverywhere(shown: PageMediaShown?) {
+        pauseEverywhere(shown)
+        shown?.let { command(it, DISMISS_COMMAND, null) }
+    }
+
+    const val DISMISS_COMMAND = "dismiss"
 }
 
 data class PageMediaShown(val pageId: String, val frame: String, val playback: Int)
