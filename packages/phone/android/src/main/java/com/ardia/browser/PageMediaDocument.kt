@@ -11,7 +11,7 @@ internal class PageMediaDocument<R : Any>(
     private val retire: (R) -> Unit,
     private val receive: (R, Boolean, String) -> Unit,
 ) {
-    private class Frame(val document: String) {
+    private class Frame(val document: String, var origin: String? = null) {
         var probe: Probe? = null
         var admitted = false
         val queued = ArrayList<String>()
@@ -34,6 +34,7 @@ internal class PageMediaDocument<R : Any>(
     private val documents = mutableMapOf<String, R>()
     private val joins = PageMediaBudget.Joins<R>(perFrame = 2, perPage = MAX_FRAMES)
     private var main: R? = null
+    private var mainOrigin: String? = null
     private var mainProbe: Probe? = null
     private var wakePending = false
     private var nextBatchAt = 0L
@@ -61,6 +62,7 @@ internal class PageMediaDocument<R : Any>(
         committed = false
         mainProbe = null
         main = null
+        mainOrigin = null
         frames.clear()
         documents.clear()
         joins.clear()
@@ -68,19 +70,23 @@ internal class PageMediaDocument<R : Any>(
 
     fun admits(reply: R): Boolean = main === reply || frames[reply]?.admitted == true
 
-    fun heard(reply: R, isMain: Boolean, data: String?): Boolean {
+    fun originOf(reply: R): String? = if (main === reply) mainOrigin else frames[reply]?.origin
+
+    fun heard(reply: R, isMain: Boolean, data: String?, origin: String? = null): Boolean {
         if (data == null) return false
         if (data.startsWith(PREFIX)) {
-            lifecycle(reply, isMain, data)
+            lifecycle(reply, isMain, data, origin)
             return true
         }
-        if (!data.startsWith(PageMediaScript.PREFIX) && !data.startsWith(PageSound.PREFIX)) return false
+        if (!data.startsWith(PageMediaScript.PREFIX) && !data.startsWith(PageSound.PREFIX) && !data.startsWith(PageMediaRestore.PREFIX)) return false
         if (data.length > MAX_REPORT_LENGTH) return true
         if (main === reply) {
+            if (origin != null) mainOrigin = origin
             receive(reply, true, data)
         } else {
             val frame = frames[reply]
             if (frame?.admitted == true && frame.queued.size < MAX_QUEUED_REPORTS) {
+                if (origin != null) frame.origin = origin
                 frame.queued += data
                 if (frame.probe == null) probeFrame(frame)
             } else if (committed && main == null && mainProbe == null) {
@@ -90,7 +96,7 @@ internal class PageMediaDocument<R : Any>(
         return true
     }
 
-    private fun lifecycle(reply: R, isMain: Boolean, data: String) {
+    private fun lifecycle(reply: R, isMain: Boolean, data: String, origin: String?) {
         if (!isMain && data.startsWith(LEAVE)) {
             if (frames[reply]?.document == data.removePrefix(LEAVE)) forget(reply)
             return
@@ -103,6 +109,7 @@ internal class PageMediaDocument<R : Any>(
             val nonce = mainProbe?.nonce ?: return
             if (main != null || data != MAIN_ANSWER + nonce) return
             main = reply
+            if (origin != null) mainOrigin = origin
             mainProbe = null
             post(reply, REFRESH)
             val now = clock()
@@ -111,12 +118,13 @@ internal class PageMediaDocument<R : Any>(
             return
         }
         if (data.startsWith(JOIN)) {
-            register(reply, data.removePrefix(JOIN))
+            register(reply, data.removePrefix(JOIN), origin)
             return
         }
         val frame = frames[reply] ?: return
         val nonce = frame.probe?.nonce ?: return
         if (data != FRAME_ANSWER + nonce) return
+        if (origin != null) frame.origin = origin
         frame.probe = null
         if (!frame.admitted) {
             frame.admitted = true
@@ -126,11 +134,11 @@ internal class PageMediaDocument<R : Any>(
         frame.queued.clear()
     }
 
-    private fun register(reply: R, document: String) {
+    private fun register(reply: R, document: String, origin: String?) {
         if (!committed || !DOCUMENT_ID.matches(document) || document in documents || frames.size >= MAX_FRAMES) return
         if (!joins.allows(reply, clock())) return
         forget(reply)
-        val frame = Frame(document)
+        val frame = Frame(document, origin)
         frames[reply] = frame
         documents[document] = reply
         if (main != null) probeFrame(frame)

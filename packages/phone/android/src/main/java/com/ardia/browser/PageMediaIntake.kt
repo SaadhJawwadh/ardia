@@ -25,7 +25,7 @@ class PageMediaIntake<R : Any> {
         answeredUntil = until
     }
 
-    fun offer(sender: R, data: String, now: Long, wallMs: Double, fromTop: Boolean = false): Heard<R>? {
+    fun offer(sender: R, data: String, now: Long, wallMs: Double, fromTop: Boolean = false, origin: String? = null): Heard<R>? {
         val replaced = fromTop && replaceTop(sender)
         val dropped = { if (replaced) heard(renewed = false, answering = false) else null }
         val holds = frames.holds(sender)
@@ -36,7 +36,7 @@ class PageMediaIntake<R : Any> {
         }
         val message = PageMediaMessage.parse(data) ?: return dropped()
         frames.settle(now)
-        frames.heard(message, sender, now, wallMs)
+        frames.heard(message, sender, now, wallMs, origin)
         if (message is PageMediaMessage.Report) {
             owed -= sender
             unheard -= sender

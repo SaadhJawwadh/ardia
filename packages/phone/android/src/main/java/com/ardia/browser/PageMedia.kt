@@ -1,8 +1,13 @@
 package com.ardia.browser
 
+import android.annotation.SuppressLint
+import android.os.Bundle
 import android.os.Handler
 import android.os.SystemClock
+import android.webkit.WebView
 import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
 
 internal class PageMedia(
     override val pageId: String,
@@ -11,10 +16,12 @@ internal class PageMedia(
     heardBy: (pageId: String, heard: PageMediaIntake.Heard<*>) -> Unit,
     emit: (Map<String, Any?>) -> Unit,
     keepsPlaying: () -> Boolean,
-    isCurrentFrame: (JavaScriptReplyProxy) -> Boolean,
+    private val isCurrentFrame: (JavaScriptReplyProxy) -> Boolean,
     documentStarting: () -> Unit,
 ) : PageMediaAwayTarget {
     private val runs: Map<PageMediaPublisher.Timer, Runnable> = PageMediaPublisher.Timer.values().associateWith { timer -> Runnable { publisher.fire(timer) } }
+    private var restorable: PageMediaRestore? = null
+    private var restoreHandler: ScriptHandler? = null
 
     private val publisher: PageMediaPublisher<JavaScriptReplyProxy> = PageMediaPublisher(
         pageId = pageId,
@@ -36,7 +43,70 @@ internal class PageMedia(
 
     val generation: Int get() = publisher.currentGeneration
 
-    fun heard(data: String?, reply: JavaScriptReplyProxy, from: Int, fromTop: Boolean): Boolean = publisher.heard(data, reply, from, fromTop)
+    fun heard(
+        data: String?,
+        reply: JavaScriptReplyProxy,
+        from: Int,
+        fromTop: Boolean,
+        origin: String? = null,
+        pageUrl: String? = null,
+    ): Boolean {
+        if (data == PageMediaRestore.HELLO) {
+            val pending = restorable?.takeIf { it.matchesOrigin(origin, fromTop, pageUrl) } ?: return true
+            if (isCurrentFrame(reply)) runCatching { reply.postMessage(pending.message()) }
+            return true
+        }
+        if (data == PageMediaRestore.DONE) {
+            if (isCurrentFrame(reply) && restorable?.matchesOrigin(origin, fromTop, pageUrl) == true) {
+                restorable = null
+                clearRestoreScript()
+            }
+            return true
+        }
+        return publisher.heard(data, reply, from, fromTop, origin)
+    }
+
+    fun saveInto(bundle: Bundle, url: String?) {
+        val current = publisher.bestSnapshot(url) ?: restorable?.takeIf { it.matchesUrl(url) }
+        current?.writeTo(bundle)
+    }
+
+    fun captureForDiscard(url: String?) {
+        restorable = publisher.bestSnapshot(url) ?: restorable?.takeIf { it.matchesUrl(url) }
+    }
+
+    fun restoreFrom(bundle: Bundle?, pendingUrl: String?, fallbackUrl: String?) {
+        val target = pendingUrl ?: fallbackUrl
+        if (restorable == null && bundle != null) {
+            restorable = PageMediaRestore.readFrom(bundle)?.takeIf { target == null || it.matchesUrl(target) }
+        } else if (pendingUrl != null && restorable?.matchesUrl(pendingUrl) == false) {
+            restorable = null
+        }
+    }
+
+    fun navigatingTo(url: String?) {
+        if (restorable?.matchesUrl(url) == false) {
+            restorable = null
+            clearRestoreScript()
+        }
+    }
+
+    @SuppressLint("RequiresFeature")
+    fun prepareRestore(web: WebView, supportsScripts: Boolean) {
+        clearRestoreScript()
+        if (restorable == null || !supportsScripts) return
+        restoreHandler = WebViewCompat.addDocumentStartJavaScript(web, PageMediaRestore.script, setOf("*"))
+    }
+
+    fun clearRestoreScript() {
+        runCatching { restoreHandler?.remove() }
+        restoreHandler = null
+    }
+
+    fun forgetRestore() {
+        restorable = null
+        clearRestoreScript()
+    }
 
     fun forget(reply: JavaScriptReplyProxy) = publisher.forget(reply)
 

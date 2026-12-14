@@ -226,6 +226,7 @@ internal class WebViewPage(
     override fun makeLive() {
         if (webView != null || released) return
         if (!processRecovery.loadsWhenMadeLive(isShownNow())) return
+        media.restoreFrom(savedBundle, pendingUrl, mutableState.value.url)
         val web = engine.createWebView(isPrivate)
         configure(web)
         sizeLikeShownPage(web)
@@ -268,6 +269,7 @@ internal class WebViewPage(
     override fun discard() {
         val web = webView ?: return
         savedBundle = Bundle().also { saveInto(web, it) }
+        media.captureForDiscard(currentPageUrl())
         scrollAtDiscard = web.scrollY
         Log.i(LOG_TAG, "discard $id at scroll ${web.scrollY} of ${(web.contentHeight * web.resources.displayMetrics.density).toInt()}")
         tearDown(web)
@@ -276,9 +278,12 @@ internal class WebViewPage(
     internal fun release() {
         released = true
         webView?.let(::tearDown)
+        media.forgetRestore()
         savedBundle = null
         popup = null
     }
+
+    private fun currentPageUrl(): String? = lastCommittedUrl ?: webView?.url ?: mutableState.value.url
 
     override fun close() = engine.close(id)
 
@@ -738,7 +743,7 @@ internal class WebViewPage(
                     media.forget(reply)
                     sound.forget(reply)
                 },
-                receive = { reply, isMainFrame, data -> if (!media.heard(data, reply, generation, isMainFrame)) sound.heard(data, reply) },
+                receive = { reply, isMainFrame, data -> if (!media.heard(data, reply, generation, isMainFrame, mediaDocument?.originOf(reply), currentPageUrl())) sound.heard(data, reply) },
             ).also { mediaDocument = it }
         } else null
         if (documents != null) {
@@ -748,6 +753,7 @@ internal class WebViewPage(
             PageVideoButton.load(engine.appContext.assets)?.let { WebViewCompat.addDocumentStartJavaScript(web, it, setOf("*")) }
             WebViewCompat.addDocumentStartJavaScript(web, PageSound.script, setOf("*"))
             WebViewCompat.addDocumentStartJavaScript(web, PageMediaDocument.script, setOf("*"))
+            media.prepareRestore(web, true)
             PageMediaParking.watch(web) {
                 media.transferring()
                 engine.mediaSettleSoon()
@@ -759,7 +765,7 @@ internal class WebViewPage(
                 val data = if (message.type == WebMessageCompat.TYPE_STRING) message.data else null
                 when {
                     blobs.heard(data, origin.toString(), isMainFrame, reply) { reply.postMessage(it) } -> Unit
-                    documents?.heard(reply, isMainFrame, data) == true -> Unit
+                    documents?.heard(reply, isMainFrame, data, origin.toString()) == true -> Unit
                     data == PageScripts.NIGHT_SHADE_MESSAGE -> {
                         val host = BrowserUrl.host(origin.toString())
                         val sites = engine.sitePreferences
@@ -812,6 +818,7 @@ internal class WebViewPage(
     }
 
     private fun navigate(web: WebView, url: String, kind: VisitKind) {
+        media.navigatingTo(url)
         clearHistoryNavigationGuard()
         pendingVisit = kind
         val host = BrowserUrl.host(url)
@@ -847,6 +854,7 @@ internal class WebViewPage(
             bundle.putString(UNVISITED_URL_KEY, url)
             bundle.putString(UNVISITED_KIND_KEY, kind.name)
         }
+        media.saveInto(bundle, currentPageUrl())
     }
 
     private fun readUnvisited(bundle: Bundle): Pair<String, VisitKind>? {
@@ -863,6 +871,7 @@ internal class WebViewPage(
         mediaDocument?.close()
         mediaDocument = null
         media.ended()
+        media.clearRestoreScript()
         mutableRequest.value?.dismiss()
         mutableRequest.value = null
         mutableFullscreen.value?.exit()
@@ -1089,6 +1098,7 @@ internal class WebViewPage(
 
     internal fun historyUpdated(web: WebView, url: String, isReload: Boolean) {
         if (web !== webView) return
+        media.navigatingTo(url)
         coverNavigation.legacyHistoryUpdated(url, isReload)
         mediaDocument?.committed()
         processRecovery.pageCommitted(PageHost.key(url))
@@ -1143,6 +1153,7 @@ internal class WebViewPage(
     }
 
     internal fun startRendererNavigation(web: WebView, url: String, isRedirect: Boolean, hasGesture: Boolean) {
+        media.navigatingTo(url)
         if (isRedirect) coverNavigation.legacyRedirect(url)
         val kind = if (isRedirect) null else rendererNavigationKind(hasGesture)
         if (kind == VisitKind.Link) clearHistoryNavigationGuard()
