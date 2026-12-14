@@ -12,9 +12,12 @@ import com.google.common.util.concurrent.SettableFuture
 import com.google.common.util.concurrent.ListenableFuture
 
 class PageMediaPlayer(looper: Looper) : SimpleBasePlayer(looper) {
+    internal data class PublishedPosition(val shown: PageMediaShown, val playing: Boolean, val positionMs: Long)
+
     private val changed: () -> Unit = { invalidateState() }
     private var pending: SettableFuture<Boolean>? = null
     private var displayed: PageMediaShown? = null
+    private var lastPublished: PublishedPosition? = null
 
     init {
         PageMediaSessionHub.watch(changed)
@@ -22,7 +25,15 @@ class PageMediaPlayer(looper: Looper) : SimpleBasePlayer(looper) {
 
     override fun getState(): State {
         val view = PageMediaSessionHub.view(System.currentTimeMillis().toDouble())
-        displayed = view?.let { PageMediaSessionHub.shown() }
+        val shown = view?.let { PageMediaSessionHub.shown() }
+        displayed = shown
+        val current = if (view != null && shown != null) PublishedPosition(shown, view.playing, view.positionMs) else null
+        val discontinuity = pausedPositionDiscontinuity(lastPublished, current)
+        lastPublished = current
+        return buildState(view, discontinuity)
+    }
+
+    private fun buildState(view: PageMediaSessionView?, discontinuityPositionMs: Long?): State {
         if (view == null) {
             return State.Builder().setAvailableCommands(commandsOf(PageMediaPlayerCommands.of(null))).setPlaybackState(Player.STATE_IDLE).build()
         }
@@ -44,12 +55,21 @@ class PageMediaPlayer(looper: Looper) : SimpleBasePlayer(looper) {
             .setContentPositionMs(if (view.moving) PositionSupplier.getExtrapolating(view.positionMs, view.speed) else PositionSupplier.getConstant(view.positionMs))
             .setSeekBackIncrementMs(view.skipMs)
             .setSeekForwardIncrementMs(view.skipMs)
+            .apply {
+                if (discontinuityPositionMs != null) {
+                    setPositionDiscontinuity(Player.DISCONTINUITY_REASON_INTERNAL, discontinuityPositionMs)
+                }
+            }
             .build()
     }
 
     private fun commandsOf(commands: Set<Int>): Player.Commands = Player.Commands.Builder().addAll(*commands.toIntArray()).build()
 
-    override fun getPlaceholderState(suggestedPlaceholderState: State): State = getState().buildUpon().setPlayWhenReady(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST).build()
+    override fun getPlaceholderState(suggestedPlaceholderState: State): State {
+        val view = PageMediaSessionHub.view(System.currentTimeMillis().toDouble())
+        displayed = view?.let { PageMediaSessionHub.shown() }
+        return buildState(view, null).buildUpon().setPlayWhenReady(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST).build()
+    }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         if (!playWhenReady) {
@@ -96,7 +116,16 @@ class PageMediaPlayer(looper: Looper) : SimpleBasePlayer(looper) {
         displayed?.let { PageMediaSessionHub.checked(it, "cancelSystem") { } }
         pending?.set(false)
         pending = null
+        lastPublished = null
         PageMediaSessionHub.unwatch(changed)
         return Futures.immediateVoidFuture()
+    }
+
+    companion object {
+        internal fun pausedPositionDiscontinuity(previous: PublishedPosition?, current: PublishedPosition?): Long? {
+            if (previous == null || current == null) return null
+            if (previous.shown != current.shown || previous.playing || current.playing) return null
+            return current.positionMs.takeIf { it != previous.positionMs }
+        }
     }
 }
