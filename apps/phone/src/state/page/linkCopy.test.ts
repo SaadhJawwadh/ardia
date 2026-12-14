@@ -19,3 +19,8 @@ test("dropping only an empty query segment is not removing a tracker, so it says
 test("a tracker removed alongside an empty segment still says Without Trackers", () => {
   assert.deepEqual(linkToCopy("https://example.com/?q=abc&&utm_source=mail"), { text: "https://example.com/?q=abc", acknowledgement: "Copied Link Without Trackers" });
 });
+
+test("surrounding whitespace is trimmed before cleaning and copying", () => {
+  assert.deepEqual(linkToCopy("  https://shop.example/item?id=7&utm_source=mail  "), { text: "https://shop.example/item?id=7", acknowledgement: "Copied Link Without Trackers" });
+  assert.deepEqual(linkToCopy(" https://example.com/ "), { text: "https://example.com/", acknowledgement: "Copied Link" });
+});

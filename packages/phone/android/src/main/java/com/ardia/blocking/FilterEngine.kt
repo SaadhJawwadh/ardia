@@ -108,15 +108,20 @@ class FilterEngine internal constructor(
             val cosmetic = CosmeticIndex.Builder()
             var unindexedRegex = 0
             var overCap = 0
-            val scriptlets = sources.filter { it.list.scriptlets.hasRules }.sortedBy { it.list.id }.map { it.categoryBit to it.list.scriptlets }
+            val scriptlets = sources.filter { it.list.scriptlets.hasRules && (ScriptletTable.trusts(it.list.id) || it.list.scriptlets.isEmpty) }
+                .sortedBy { it.list.id }
+                .map { it.categoryBit to it.list.scriptlets }
             for (source in sources) {
                 val target = if (source.isOwner) owner else lists
                 val bit = source.categoryBit
+                var listUnindexed = 0
                 for (filter in source.list.network) {
                     if (filter.key in badfilters) continue
-                    if (ListRegex.isUnindexed(filter) && ++unindexedRegex > ListRegex.MAX_UNINDEXED_TOTAL) {
-                        overCap++
-                        continue
+                    if (ListRegex.isUnindexed(filter)) {
+                        if (++listUnindexed > ListRegex.MAX_UNINDEXED_PER_LIST || ++unindexedRegex > ListRegex.MAX_UNINDEXED_TOTAL) {
+                            overCap++
+                            continue
+                        }
                     }
                     target.add(filter, bit)
                 }

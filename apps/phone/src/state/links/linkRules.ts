@@ -1,5 +1,8 @@
 export type IncomingLink = (
-  | { kind: "open"; url: string; source?: string }
+  | { kind: "open"; url: string; spaceId?: string; source?: string }
+  | { kind: "openBatch"; urls: string[]; spaceId?: string; source?: string }
+  | { kind: "openLocalHtml"; html: string; title: string; baseUrl: string; source?: string }
+  | { kind: "savedShares" }
   | { kind: "search"; query: string | null }
   | { kind: "voiceSearch" }
   | { kind: "incognito" }
@@ -17,7 +20,10 @@ export type LinkState = { onboarding: boolean; syncEnabled: boolean; canSearchBy
 
 export type LinkAction =
   | { kind: "hold" }
-  | { kind: "openUrl"; url: string; origin: "link" | "share"; fromAnotherApp: boolean }
+  | { kind: "openUrl"; url: string; origin: "link" | "share"; fromAnotherApp: boolean; spaceId?: string }
+  | { kind: "openUrls"; urls: string[]; origin: "link" | "share"; fromAnotherApp: boolean; spaceId?: string }
+  | { kind: "openLocalHtml"; html: string; title: string; baseUrl: string; fromAnotherApp: boolean }
+  | { kind: "savedShares" }
   | { kind: "searchNow"; query: string }
   | { kind: "tray"; query: string; incognito: boolean }
   | { kind: "voice" }
@@ -34,16 +40,42 @@ const WEB = /^https?:\/\//i;
 const FROM_ANOTHER_APP = new Set(["web", "share", "intent"]);
 
 export function linkAction(link: IncomingLink, state: LinkState): LinkAction {
-  if (state.onboarding && link.kind !== "inbox") return { kind: "hold" };
+  if (state.onboarding && link.kind !== "inbox" && link.kind !== "savedShares") return { kind: "hold" };
   switch (link.kind) {
-    case "open":
+    case "open": {
       if (!WEB.test(link.url.trim())) return { kind: "none" };
+      const spaceId = link.spaceId?.trim() || undefined;
       return {
         kind: "openUrl",
         url: link.url.trim(),
         origin: state.sharesAsShare && link.source === "share" ? "share" : "link",
         fromAnotherApp: !link.replayed && link.source !== undefined && FROM_ANOTHER_APP.has(link.source),
+        ...(spaceId ? { spaceId } : {}),
       };
+    }
+    case "openBatch": {
+      const urls = link.urls.map((u) => u.trim()).filter((u) => WEB.test(u));
+      if (!urls.length) return { kind: "none" };
+      const spaceId = link.spaceId?.trim() || undefined;
+      return {
+        kind: "openUrls",
+        urls,
+        origin: state.sharesAsShare && link.source === "share" ? "share" : "link",
+        fromAnotherApp: !link.replayed && link.source !== undefined && FROM_ANOTHER_APP.has(link.source),
+        ...(spaceId ? { spaceId } : {}),
+      };
+    }
+    case "openLocalHtml":
+      if (typeof link.html !== "string" || !WEB.test(link.baseUrl.trim())) return { kind: "none" };
+      return {
+        kind: "openLocalHtml",
+        html: link.html,
+        title: typeof link.title === "string" ? link.title : "",
+        baseUrl: link.baseUrl.trim(),
+        fromAnotherApp: !link.replayed && link.source !== undefined && FROM_ANOTHER_APP.has(link.source),
+      };
+    case "savedShares":
+      return { kind: "savedShares" };
     case "search": {
       const query = link.query?.trim() ?? "";
       return query ? { kind: "searchNow", query } : { kind: "tray", query: "", incognito: false };
@@ -79,6 +111,7 @@ export function coversToClose(action: LinkAction): readonly Cover[] {
     case "hold":
     case "none":
     case "inbox":
+    case "savedShares":
       return [];
     case "tray":
       return ALL_COVERS.filter((cover) => cover !== "tray");
@@ -90,7 +123,7 @@ export function coversToClose(action: LinkAction): readonly Cover[] {
 }
 
 export function heldAfterOnboarding(held: readonly IncomingLink[]): IncomingLink[] {
-  const last = held.filter((link) => link.kind !== "inbox").at(-1);
+  const last = held.filter((link) => link.kind !== "inbox" && link.kind !== "savedShares").at(-1);
   return last ? [last] : [];
 }
 
@@ -106,7 +139,15 @@ function keptLink(value: unknown): IncomingLink | null {
   const source = isText(link.source) ? { source: link.source } : {};
   switch (link.kind) {
     case "open":
-      return isText(link.url) ? { kind: "open", url: link.url, ...source } : null;
+      return isText(link.url) ? { kind: "open", url: link.url, ...(isText(link.spaceId) ? { spaceId: link.spaceId } : {}), ...source } : null;
+    case "openBatch":
+      return Array.isArray(link.urls) && link.urls.every(isText)
+        ? { kind: "openBatch", urls: link.urls, ...(isText(link.spaceId) ? { spaceId: link.spaceId } : {}), ...source }
+        : null;
+    case "openLocalHtml":
+      return isText(link.html) && isText(link.title) && isText(link.baseUrl)
+        ? { kind: "openLocalHtml", html: link.html, title: link.title, baseUrl: link.baseUrl, ...source }
+        : null;
     case "search":
       return link.query === null || isText(link.query) ? ({ kind: "search", query: link.query, ...source } as IncomingLink) : null;
     case "tab":
@@ -116,6 +157,7 @@ function keptLink(value: unknown): IncomingLink | null {
     case "incognito":
     case "macTabs":
     case "inbox":
+    case "savedShares":
       return { kind: link.kind, ...source } as IncomingLink;
     default:
       return null;

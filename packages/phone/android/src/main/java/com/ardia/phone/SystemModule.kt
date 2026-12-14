@@ -134,6 +134,11 @@ class SystemModule : Module() {
 
         AsyncFunction("initialLink") { -> PhoneSystemLinks.takeInitial() }
 
+        AsyncFunction("takeSavedShares") { ->
+            val context = appContext.reactContext ?: return@AsyncFunction emptyList<Map<String, Any?>>()
+            ShareSends.takeSaved(context).map { it.toMap() }
+        }
+
         AsyncFunction("setHidesFromRecents") { hidden: Boolean ->
             val activity = appContext.currentActivity ?: return@AsyncFunction false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

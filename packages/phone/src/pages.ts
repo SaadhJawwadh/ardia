@@ -118,6 +118,11 @@ type PagesNative = {
   pictureInPictureSupported?(): boolean;
   mediaCommand?(pageId: string, command: PageMediaCommand, seconds: number | null): Promise<boolean>;
   setMediaSettings?(settings: PageMediaSettings): Promise<void>;
+  hiddenItemsCount?(pageId: string): Promise<number>;
+  startHideItems?(pageId: string): Promise<boolean>;
+  clearHiddenItems?(pageId: string): Promise<boolean>;
+  canOpenInApp?(pageId: string): Promise<boolean>;
+  openInApp?(pageId: string): Promise<boolean>;
 };
 
 let loaded: PagesNative | undefined;
@@ -257,6 +262,25 @@ export const pages = {
   setMediaSettings: async (settings: PageMediaSettings): Promise<void> => {
     await native().setMediaSettings?.(settings);
   },
+  canHideItems: (): boolean => {
+    try {
+      return typeof native().startHideItems === "function";
+    } catch {
+      return false;
+    }
+  },
+  hiddenItemsCount: async (pageId: string): Promise<number> => (await native().hiddenItemsCount?.(pageId)) ?? 0,
+  startHideItems: async (pageId: string): Promise<boolean> => (await native().startHideItems?.(pageId)) === true,
+  clearHiddenItems: async (pageId: string): Promise<boolean> => (await native().clearHiddenItems?.(pageId)) === true,
+  canCheckOpenInApp: (): boolean => {
+    try {
+      return typeof native().canOpenInApp === "function";
+    } catch {
+      return false;
+    }
+  },
+  canOpenInApp: async (pageId: string): Promise<boolean> => (await native().canOpenInApp?.(pageId)) === true,
+  openInApp: async (pageId: string): Promise<boolean> => (await native().openInApp?.(pageId)) === true,
   addListener: (listener: (event: PageEngineEvent) => void): Subscription =>
     native().addListener("onPageEngineEvent", (event) =>
       listener(event.name === "page.state" ? { ...event, state: normalizeState(event.state, false) } : event),

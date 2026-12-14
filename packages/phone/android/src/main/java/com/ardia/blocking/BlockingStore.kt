@@ -38,13 +38,14 @@ class InMemoryBlockingStore : BlockingStore {
 }
 
 class SharedPreferencesBlockingStore(private val preferences: SharedPreferences) : BlockingStore {
-    override fun boolean(key: String): Boolean? = if (preferences.contains(key)) preferences.getBoolean(key, false) else null
+    override fun boolean(key: String): Boolean? =
+        if (preferences.contains(key)) runCatching { preferences.getBoolean(key, false) }.getOrNull() else null
 
     override fun setBoolean(key: String, value: Boolean) {
         preferences.edit().putBoolean(key, value).apply()
     }
 
-    override fun string(key: String): String? = preferences.getString(key, null)
+    override fun string(key: String): String? = runCatching { preferences.getString(key, null) }.getOrNull()
 
     override fun setString(key: String, value: String) {
         preferences.edit().putString(key, value).apply()

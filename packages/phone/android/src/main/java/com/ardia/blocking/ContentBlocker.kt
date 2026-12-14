@@ -1,6 +1,7 @@
 package com.ardia.blocking
 
 import java.io.File
+import java.nio.file.Files
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,9 +59,8 @@ class ContentBlocker(
     suspend fun prepare() {
         prepareLock.withLock {
             if (prepared) return
-            prepared = true
             val directory = filterLists.directory
-            val ready = withContext(Dispatchers.IO) { directory.isDirectory || directory.mkdirs() }
+            val ready = withContext(Dispatchers.IO) { !Files.isSymbolicLink(directory.toPath()) && (directory.isDirectory || directory.mkdirs()) }
             if (!ready) {
                 mutableState.value = ContentBlockerState.Failed("Ardia couldn’t set up content blocking. Restart Ardia to try again.")
                 return
@@ -69,12 +69,14 @@ class ContentBlocker(
             filterLists.loadCompiled()
             syncEngine()
             scope.launch { filterLists.compiled.filterNotNull().collect { install(it) } }
+            prepared = true
             mutableState.value = ContentBlockerState.Ready(filterLists.state.value.lastUpdated)
         }
     }
 
     suspend fun refreshIfDue(now: Long = System.currentTimeMillis(), force: Boolean = false) {
         prepare()
+        if (mutableState.value is ContentBlockerState.Failed) return
         if (force) filterLists.updateNow() else filterLists.updateIfNeeded(now)
         syncEngine()
         if (mutableState.value is ContentBlockerState.Ready) mutableState.value = ContentBlockerState.Ready(filterLists.state.value.lastUpdated)

@@ -84,6 +84,7 @@ class PageDragDecisionTest {
         assertEquals(PageDragDecision.Settle.Yield, settle(scroller = true, travelledDp = 40f, millis = 500L))
         assertEquals(PageDragDecision.Settle.Wait, settle(scroller = null, travelledDp = 14f, millis = 90L))
         assertEquals(PageDragDecision.Settle.Claim, settle(scroller = null, travelledDp = 14f, millis = PageDragDecision.REPORT_WAIT_MILLIS))
+        assertEquals(PageDragDecision.Settle.Claim, PageDragDecision.settle(contentClaimed = false, scrollerTakes = null, travelledPx = 14f * 2.75f, millisSinceSlop = 90L, density = 2.75f, pageReports = false))
         assertEquals(PageDragDecision.Settle.Claim, settle(scroller = false, travelledDp = 14f, millis = 90L))
     }
 
@@ -136,5 +137,22 @@ class PageDragDecisionTest {
         assertNull(TouchScrollers.parseInnerScroll("innerScroll:a:12:2"))
         assertNull(TouchScrollers.parseInnerScroll("innerScroll:a:12"))
         assertNull(TouchScrollers.parseInnerScroll("touchScroller:100"))
+    }
+
+    @Test
+    fun pendingSwipeYieldsWhenDirectionReversesOrTurnsVertical() {
+        assertEquals(true, com.ardia.browsing.PageSwipe.continues(SwipeDirection.Back, 60f, 10f))
+        assertEquals(false, com.ardia.browsing.PageSwipe.continues(SwipeDirection.Back, -20f, 5f))
+        assertEquals(false, com.ardia.browsing.PageSwipe.continues(SwipeDirection.Back, 40f, 40f))
+        assertEquals(true, com.ardia.browsing.PageSwipe.continues(SwipeDirection.Forward, -60f, 10f))
+        assertEquals(false, com.ardia.browsing.PageSwipe.continues(SwipeDirection.Forward, 10f, 0f))
+    }
+
+    @Test
+    fun pendingPullYieldsWhenDirectionReversesOrTurnsSidewaysOrCannotScrollUp() {
+        assertEquals(true, com.ardia.browsing.PullToRefreshRules.continues(5f, 50f, false))
+        assertEquals(false, com.ardia.browsing.PullToRefreshRules.continues(5f, -10f, false))
+        assertEquals(false, com.ardia.browsing.PullToRefreshRules.continues(60f, 50f, false))
+        assertEquals(false, com.ardia.browsing.PullToRefreshRules.continues(5f, 50f, true))
     }
 }

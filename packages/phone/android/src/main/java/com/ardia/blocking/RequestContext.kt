@@ -31,10 +31,14 @@ internal class RequestContext {
     val regexScratch = RegexScratch()
 
     fun loadRequest(url: String): Boolean {
+        if (!hasWebScheme(url)) return false
         val count = url.length
         if (raw.size < count) {
             raw = CharArray(count + count / 2)
             lower = CharArray(raw.size)
+        } else if (raw.size > MAX_RETAINED_CHARS && count <= MAX_RETAINED_CHARS) {
+            raw = CharArray(MAX_RETAINED_CHARS)
+            lower = CharArray(MAX_RETAINED_CHARS)
         }
         url.toCharArray(raw, 0, 0, count)
         val source = raw
@@ -60,6 +64,12 @@ internal class RequestContext {
         tokenize()
         return true
     }
+
+    private fun hasWebScheme(url: String): Boolean =
+        url.startsWith("https://", ignoreCase = true) ||
+            url.startsWith("http://", ignoreCase = true) ||
+            url.startsWith("wss://", ignoreCase = true) ||
+            url.startsWith("ws://", ignoreCase = true)
 
     fun loadPage(pageUrl: String?, isMainFrame: Boolean) {
         if (isMainFrame) {
@@ -274,6 +284,7 @@ internal class RequestContext {
         const val GLOB_STEPS_PER_REQUEST = 2_000_000
         const val PARTY_UNKNOWN = -1
         private const val PARTY_UNCOMPUTED = -2
+        private const val MAX_RETAINED_CHARS = 65_536
 
         private val extensionTable = listOf(
             "js" to RequestType.SCRIPT, "mjs" to RequestType.SCRIPT, "css" to RequestType.STYLESHEET,

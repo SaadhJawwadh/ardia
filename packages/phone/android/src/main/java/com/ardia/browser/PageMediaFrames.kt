@@ -21,6 +21,7 @@ class PageMediaFrames<R : Any> {
 
     private val frames = LinkedHashMap<R, Frame<R>>()
     private val known = LinkedHashMap<R, String>()
+    private val origins = HashMap<R, String>()
     private val held = LinkedHashMap<R, Held>()
     private val continuing = LinkedHashMap<R, Continuing>()
     private var transferUntil = Long.MIN_VALUE
@@ -37,8 +38,9 @@ class PageMediaFrames<R : Any> {
         }
     }
 
-    fun heard(message: PageMediaMessage, owner: R, now: Long, wallMs: Double) {
+    fun heard(message: PageMediaMessage, owner: R, now: Long, wallMs: Double, origin: String? = null) {
         if (known.any { it.key != owner && it.value == message.token }) return
+        if (origin != null) origins[owner] = origin
         when (message) {
             is PageMediaMessage.Hello -> remember(owner, message.token)
             is PageMediaMessage.Gone -> if (known[owner] == message.token) forget(owner)
@@ -49,6 +51,8 @@ class PageMediaFrames<R : Any> {
             is PageMediaMessage.Left, is PageMediaMessage.Undone, is PageMediaMessage.Answer -> Unit
         }
     }
+
+    fun originOf(owner: R): String? = origins[owner]
 
     fun owns(owner: R, token: String): Boolean = known[owner] == token
 
@@ -89,6 +93,7 @@ class PageMediaFrames<R : Any> {
     private fun forget(owner: R) {
         continuing.remove(owner)
         known.remove(owner)
+        origins.remove(owner)
         frames.remove(owner)
         held.remove(owner)
     }
@@ -137,6 +142,7 @@ class PageMediaFrames<R : Any> {
     fun order(command: String, seconds: Double?, playback: Int? = null, token: String? = null): Order<R>? {
         val frame = (if (token.isNullOrEmpty()) best() else frames.values.firstOrNull { it.report.token == token }) ?: return null
         val report = frame.report
+        if (playback != null && playback > 0 && report.playback > 0 && report.playback != playback) return null
         val accepted = when (command) {
             "play", "pause" -> true
             "skip" -> skipSeconds(seconds) != null
@@ -169,6 +175,7 @@ class PageMediaFrames<R : Any> {
     fun clear() {
         frames.clear()
         known.clear()
+        origins.clear()
         held.clear()
         continuing.clear()
         transferUntil = Long.MIN_VALUE

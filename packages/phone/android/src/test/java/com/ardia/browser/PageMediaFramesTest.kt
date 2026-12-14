@@ -123,4 +123,19 @@ class PageMediaFramesTest {
         assertEquals("player", refresh.reply)
         assertEquals("report", JSONObject(refresh.message.removePrefix(PageMediaScript.PREFIX)).getString("name"))
     }
+
+    @Test
+    fun orderRefusesStalePlaybackIdsWhenTheFramesPlaybackChanged() {
+        val frames = PageMediaFrames<String>()
+        heard(frames, "player", """{"type":"media","token":"aaaaaaaa","state":"paused","plays":1,"playback":7}""", 1)
+        assertNotNullOrder(frames.order("play", null, playback = 7, token = "aaaaaaaa"))
+        assertNull(frames.order("play", null, playback = 6, token = "aaaaaaaa"))
+        heard(frames, "player", """{"type":"media","token":"aaaaaaaa","state":"paused","plays":1,"playback":8}""", 2)
+        assertNull(frames.order("play", null, playback = 7, token = "aaaaaaaa"))
+        assertNotNullOrder(frames.order("play", null, playback = 8, token = "aaaaaaaa"))
+    }
+
+    private fun assertNotNullOrder(order: PageMediaFrames.Order<String>?) {
+        assertTrue(order != null)
+    }
 }

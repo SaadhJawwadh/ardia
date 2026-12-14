@@ -27,6 +27,10 @@ type PageUi = {
   readerTabId: string | null;
   press: Press | null;
   zoomLevels: number[];
+  hiddenItemsCount: number;
+  hiddenItemsTabId: string | null;
+  canOpenInApp: boolean;
+  openInAppTabId: string | null;
 };
 
 export const usePageUi = create<PageUi>()(() => ({
@@ -44,6 +48,14 @@ export const usePageUi = create<PageUi>()(() => ({
   readerTabId: null,
   press: null,
   zoomLevels: [],
+  hiddenItemsCount: 0,
+  hiddenItemsTabId: null,
+  canOpenInApp: false,
+  openInAppTabId: null,
 }));
 
 export const pageUi = () => usePageUi.getState();
+
+export const useHiddenItemsCount = (tabId: string) => usePageUi((s) => (s.hiddenItemsTabId === tabId ? s.hiddenItemsCount : 0));
+
+export const useCanOpenInApp = (tabId: string) => usePageUi((s) => s.openInAppTabId === tabId && s.canOpenInApp);

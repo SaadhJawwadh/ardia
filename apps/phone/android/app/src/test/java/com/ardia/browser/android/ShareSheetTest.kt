@@ -4,6 +4,7 @@ import com.ardia.browser.android.share.ShareSheetModel
 import com.ardia.browser.android.share.SharedPage
 import com.ardia.browser.android.system.SystemDevice
 import com.ardia.browser.android.system.SystemSnapshot
+import com.ardia.browser.android.system.SystemSpace
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -21,7 +22,17 @@ import org.robolectric.RobolectricTestRunner
 @OptIn(ExperimentalCoroutinesApi::class)
 class ShareSheetTest {
     private val mac = SystemDevice("mac-1", "MacBook Pro", SystemDevice.MAC)
+    private val studio = SystemDevice("mac-2", "Mac Studio", SystemDevice.MAC)
+    private val personal = SystemSpace("personal", "Personal", isDefault = true, sendTargets = listOf("mac-1"))
+    private val work = SystemSpace("work", "Work", isDefault = false, sendTargets = listOf("mac-2"))
     private val synced = SystemSnapshot(isSyncEnabled = true, sendTargets = listOf(mac))
+    private val multiSpaceSnapshot = SystemSnapshot(
+        isSyncEnabled = true,
+        sendTargets = listOf(mac, studio),
+        spaces = listOf(personal, work),
+        selectedSpaceId = "personal",
+        macSpaces = listOf(personal, work),
+    )
 
     @Test
     fun aSharedLinkKeepsItsSubjectAsTheTitle() {
@@ -110,6 +121,85 @@ class ShareSheetTest {
         scope.runCurrent()
         assertEquals(ShareSheetModel.Phase.Done(ShareSheetModel.Message.CouldNotSend("MacBook Pro"), false), model.phase)
         assertEquals(1, model.failures)
+    }
+
+    @Test
+    fun extractsMultipleDeduplicatedLinksAndAllowsPickingSingleOrAll() {
+        val page = SharedPage.from("Read https://a.example/one, https://b.example/two?x=1 and https://a.example/one.", "Links")
+        assertTrue(page.hasMultipleLinks)
+        assertEquals(listOf("https://a.example/one", "https://b.example/two?x=1"), page.urls)
+
+        val openedBatches = ArrayList<Pair<List<String>, String?>>()
+        val model = ShareSheetModel(
+            page = page,
+            snapshot = multiSpaceSnapshot,
+            scope = TestScope(),
+            open = { true },
+            send = { _, _ -> true },
+            finish = {},
+            cancel = {},
+            openBatch = { urls, space -> openedBatches.add(urls to space); true },
+        )
+        assertTrue(model.selectAllLinks)
+        assertEquals(listOf("https://a.example/one", "https://b.example/two?x=1"), model.activeUrls)
+
+        model.pickLink("https://b.example/two?x=1")
+        assertFalse(model.selectAllLinks)
+        assertEquals(listOf("https://b.example/two?x=1"), model.activeUrls)
+
+        model.pickAllLinks()
+        assertTrue(model.selectAllLinks)
+        model.selectPhoneSpace(work)
+        model.openInArdia()
+        assertEquals(listOf(listOf("https://a.example/one", "https://b.example/two?x=1") to "work"), openedBatches)
+    }
+
+    @Test
+    fun saveForLaterUsesChosenPhoneSpaceAndConfirmsWithoutOpening() {
+        val scope = TestScope(StandardTestDispatcher())
+        val savedCalls = ArrayList<Triple<List<String>, String, String?>>()
+        var finished = 0
+        val model = ShareSheetModel(
+            page = SharedPage.from("https://one.example/ and https://two.example/", "Bundle"),
+            snapshot = multiSpaceSnapshot,
+            scope = scope,
+            open = { false },
+            send = { _, _ -> true },
+            finish = { finished++ },
+            cancel = {},
+            saveLater = { urls, title, space -> savedCalls.add(Triple(urls, title, space)); true },
+        )
+        model.selectPhoneSpace(work)
+        model.saveForLater()
+        assertEquals(ShareSheetModel.Phase.Saving, model.phase)
+        scope.runCurrent()
+        assertEquals(listOf(Triple(listOf("https://one.example/", "https://two.example/"), "Bundle", "work")), savedCalls)
+        assertEquals(ShareSheetModel.Phase.Done(ShareSheetModel.Message.Saved(2, "Work"), true), model.phase)
+        scope.advanceTimeBy(ShareSheetModel.CONFIRMATION_DELAY_MILLIS + 1)
+        assertEquals(1, finished)
+    }
+
+    @Test
+    fun macSpacePickerFiltersSendTargetsAndPassesSpaceToSend() {
+        val scope = TestScope(StandardTestDispatcher())
+        val sentCalls = ArrayList<Triple<List<String>, String, String?>>()
+        val model = ShareSheetModel(
+            page = SharedPage.from("https://work.example/doc", "Doc"),
+            snapshot = multiSpaceSnapshot,
+            scope = scope,
+            open = { true },
+            send = { _, _ -> true },
+            finish = {},
+            cancel = {},
+            sendToSpace = { page, device, spaceId -> sentCalls.add(Triple(page.urls, device.id, spaceId)); true },
+        )
+        assertEquals(listOf(mac), model.sendTargets)
+        model.selectMacSpace(work)
+        assertEquals(listOf(studio), model.sendTargets)
+        model.send(studio)
+        scope.runCurrent()
+        assertEquals(listOf(Triple(listOf("https://work.example/doc"), "mac-2", "work")), sentCalls)
+        assertEquals(ShareSheetModel.Phase.Done(ShareSheetModel.Message.Sent("Mac Studio", 1, "Work"), true), model.phase)
     }
 
     private fun model(page: SharedPage, snapshot: SystemSnapshot, opened: MutableList<String> = ArrayList()) =

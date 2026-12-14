@@ -8,8 +8,10 @@ import { actionWords, blockingWords } from "../../lib/sharedWords";
 import type { MaterialScheme } from "../../lib/material/schemes";
 import type { Design } from "../../lib/design";
 import {
+  canHideDistractingItems,
   canPrintPages,
   canSummarizePages,
+  clearHiddenDistractingItems,
   printCurrentPage,
   closeMenuSubpage,
   closePageMenu,
@@ -20,6 +22,7 @@ import {
   menuForward,
   menuReload,
   menuStop,
+  openCurrentInApp,
   openInDefaultBrowser,
   pinCurrentToMac,
   sendCurrentTab,
@@ -33,15 +36,16 @@ import {
   showFind,
   showDockedFind,
   showReader,
+  startHideDistractingItems,
   summarizeCurrentPage,
   askTranslation,
   cancelTranslationAsk,
   confirmTranslation,
 } from "../../state/page/actions";
-import { menuSwitchHint, type MenuModel, type MenuSwitch } from "../../state/page/pageMenu";
+import { hiddenItemsDetail, menuSwitchHint, withMenuExtras, type MenuModel, type MenuSwitch } from "../../state/page/pageMenu";
 import { useMenuDocked, useMenuModel, useMenuOpen, useMenuOpening, useMenuPage, usePageQuiet, useTitleFeedback, useTranslationAsk } from "../../state/page/hooks";
 import { endMenuTiming, markMenuPhase } from "../../state/page/menuTiming";
-import { pageUi, type MenuPage } from "../../state/page/store";
+import { pageUi, useCanOpenInApp, useHiddenItemsCount, type MenuPage } from "../../state/page/store";
 import { ThisSiteSections } from "../settings/ThisSite";
 import { useIsPinned, useSendTargets } from "../../state/sync/hooks";
 import { useSearchFromDockedMenu, useSearchOpen, useSearchSession } from "../../state/search/hooks";
@@ -289,44 +293,74 @@ function MenuMain({ tabId, model, onTranslate }: { tabId: string; model: MenuMod
   const large = fontScale >= copy().menuLargeTextScale;
   const offersSummary = usePageSummariesEnabled() && canSummarizePages();
   const offersPasswords = usePasswordFillOffered(tabId);
+  const canHide = canHideDistractingItems();
+  const hiddenCount = useHiddenItemsCount(tabId);
+  const canOpenApp = useCanOpenInApp(tabId);
+  const fullModel = withMenuExtras(model, { canHideItems: canHide, hiddenItemsCount: hiddenCount, canOpenInApp: canOpenApp });
+  const showHideRow = fullModel.pageRows && canHide;
+  const showClearRow = fullModel.pageRows && fullModel.clearHiddenItems;
+  const hasTrailingGroup2 = showHideRow || showClearRow || fullModel.isWebPage || fullModel.openInApp || fullModel.offersDefaultBrowser;
   return (
     <ScrollView contentContainerStyle={styles.column} bounces={false}>
       <NavigationCapsule tabId={tabId} />
       {large ? (
         <Group>
-          <Row icon="docPlaintext" title="Reader" enabled={model.tiles} onPress={showReader} />
-          <Row icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={model.tiles} onPress={copyCurrentLink} />
-          <Row icon={iconRoles.share} title={actionWords.share} enabled={model.tiles} divider={false} onPress={shareCurrentPage} />
+          <Row icon="docPlaintext" title="Reader" enabled={fullModel.tiles} onPress={showReader} />
+          <Row icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={fullModel.tiles} onPress={copyCurrentLink} />
+          <Row icon={iconRoles.share} title={actionWords.share} enabled={fullModel.tiles} divider={false} onPress={shareCurrentPage} />
         </Group>
       ) : (
         <View style={styles.tiles}>
-          <Tile icon="docPlaintext" title="Reader" enabled={model.tiles} onPress={showReader} />
-          <Tile icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={model.tiles} onPress={copyCurrentLink} />
-          <Tile icon={iconRoles.share} title={actionWords.share} enabled={model.tiles} onPress={shareCurrentPage} />
+          <Tile icon="docPlaintext" title="Reader" enabled={fullModel.tiles} onPress={showReader} />
+          <Tile icon={iconRoles.copyLink} title={actionWords.copyLink} enabled={fullModel.tiles} onPress={copyCurrentLink} />
+          <Tile icon={iconRoles.share} title={actionWords.share} enabled={fullModel.tiles} onPress={shareCurrentPage} />
         </View>
       )}
       <Group>
-        <Row icon="textMagnifyingglass" title="Find on Page" enabled={model.find} divider={offersPasswords || offersSummary || model.pageRows} onPress={showFind} />
-        {offersPasswords ? <Row icon="lockFill" title="Fill Password" enabled divider={offersSummary || model.pageRows} onPress={fillCurrentPassword} /> : null}
-        {offersSummary ? <Row icon="sparkles" title="Summarize Page" enabled={model.summarize} divider={model.pageRows} onPress={summarizeCurrentPage} /> : null}
-        {model.pageRows ? <SendRow tabId={tabId} enabled={model.isWebPage} /> : null}
-        {model.pageRows ? <Row icon="translate" title={model.translateTitle} enabled={model.translate} divider={canPrintPages()} onPress={onTranslate} /> : null}
-        {model.pageRows && canPrintPages() ? <Row icon="printer" title="Print" enabled={model.print} divider={false} onPress={printCurrentPage} /> : null}
+        <Row icon="textMagnifyingglass" title="Find on Page" enabled={fullModel.find} divider={offersPasswords || offersSummary || fullModel.pageRows} onPress={showFind} />
+        {offersPasswords ? <Row icon="lockFill" title="Fill Password" enabled divider={offersSummary || fullModel.pageRows} onPress={fillCurrentPassword} /> : null}
+        {offersSummary ? <Row icon="sparkles" title="Summarize Page" enabled={fullModel.summarize} divider={fullModel.pageRows} onPress={summarizeCurrentPage} /> : null}
+        {fullModel.pageRows ? <SendRow tabId={tabId} enabled={fullModel.isWebPage} /> : null}
+        {fullModel.pageRows ? <Row icon="translate" title={fullModel.translateTitle} enabled={fullModel.translate} divider={canPrintPages()} onPress={onTranslate} /> : null}
+        {fullModel.pageRows && canPrintPages() ? <Row icon="printer" title="Print" enabled={fullModel.print} divider={false} onPress={printCurrentPage} /> : null}
       </Group>
-      {model.pageRows ? (
+      {fullModel.pageRows ? (
         <>
           <Group>
             <ToggleRow
               which="blockers"
-              icon={model.blockersEnabled ? "handRaised" : "handRaisedSlash"}
+              icon={fullModel.blockersEnabled ? "handRaised" : "handRaisedSlash"}
               title={blockingWords.blockAdsAndTrackers}
-              value={model.blockersEnabled}
-              enabled={model.siteSwitches}
-              detail={model.blockedCount}
+              value={fullModel.blockersEnabled}
+              enabled={fullModel.siteSwitches}
+              detail={fullModel.blockedCount}
+              divider={hasTrailingGroup2}
               onChange={setBlockersOn}
             />
-            {model.isWebPage ? <Row icon="gearshape" title="Site Settings" enabled divider={model.offersDefaultBrowser} onPress={openSiteSettings} /> : null}
-            {model.offersDefaultBrowser ? (
+            {showHideRow ? (
+              <Row
+                icon="eraserFill"
+                title="Hide Distracting Items"
+                enabled={fullModel.hideItems}
+                divider={showClearRow || fullModel.isWebPage || fullModel.openInApp || fullModel.offersDefaultBrowser}
+                onPress={startHideDistractingItems}
+              />
+            ) : null}
+            {showClearRow ? (
+              <Row
+                icon="arrowUturnBackward"
+                title="Show Hidden Items"
+                detail={hiddenItemsDetail(fullModel.hiddenItemsCount)}
+                enabled
+                divider={fullModel.isWebPage || fullModel.openInApp || fullModel.offersDefaultBrowser}
+                onPress={clearHiddenDistractingItems}
+              />
+            ) : null}
+            {fullModel.isWebPage ? <Row icon="gearshape" title="Site Settings" enabled divider={fullModel.openInApp || fullModel.offersDefaultBrowser} onPress={openSiteSettings} /> : null}
+            {fullModel.openInApp ? (
+              <Row icon="arrowUpForwardAppFill" title="Open in App" enabled divider={fullModel.offersDefaultBrowser} onPress={openCurrentInApp} />
+            ) : null}
+            {fullModel.offersDefaultBrowser ? (
               <Row icon="safariFill" title="Open in Default Browser" enabled divider={false} onPress={openInDefaultBrowser} />
             ) : null}
           </Group>
@@ -472,18 +506,19 @@ function Divider() {
   return <View style={[styles.divider, { backgroundColor: theme.separator }]} />;
 }
 
-type RowProps = { icon: SymbolName; title: string; enabled: boolean; divider?: boolean; onPress: () => void };
+type RowProps = { icon: SymbolName; title: string; enabled: boolean; detail?: string | null; divider?: boolean; onPress: () => void };
 
-function Row({ icon, title, enabled, divider = true, onPress }: RowProps) {
+function Row({ icon, title, enabled, detail, divider = true, onPress }: RowProps) {
   const theme = useTheme();
   const rowStyle = usePressStyle("row", { style: styles.row });
   return (
     <View>
-      <Pressable accessibilityRole="button" accessibilityState={{ disabled: !enabled }} disabled={!enabled} onPress={onPress} style={rowStyle}>
+      <Pressable testID={`pageMenuRow:${title}`} accessibilityRole="button" accessibilityState={{ disabled: !enabled }} disabled={!enabled} onPress={onPress} style={rowStyle}>
         <View style={styles.icon}>
           <Symbol name={icon} size={classicPageMenu.rowGlyph} color={theme.secondaryLabel} />
         </View>
         <Text style={[font.body, styles.rowTitle, { color: enabled ? theme.label : theme.tertiaryLabel }]}>{title}</Text>
+        {detail ? <Text style={[font.subheadline, styles.digits, { color: theme.secondaryLabel }]}>{detail}</Text> : null}
       </Pressable>
       {divider ? <Divider /> : null}
     </View>

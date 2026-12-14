@@ -164,6 +164,42 @@ class PendingCountsConsentTest {
         assertEquals(emptyMap<String, Int>(), PendingCounts.take(app))
         assertEquals(mapOf("tabs_sent" to 1), kept)
     }
+
+    @Test
+    fun nonPositiveIncrementsAreIgnoredAndLargeAdditionsSaturateWithoutOverflow() {
+        UsageConsent.set(app, true)
+        PendingCounts.clear(app)
+        val window = UsageConsent.window(app)
+        PendingCounts.add(app, PendingCounts.TABS_SENT, window, by = 0)
+        PendingCounts.add(app, PendingCounts.TABS_SENT, window, by = -5)
+        assertEquals(emptyMap<String, Int>(), PendingCounts.peek(app))
+
+        PendingCounts.add(app, PendingCounts.TABS_SENT, window, by = Int.MAX_VALUE - 2)
+        PendingCounts.add(app, PendingCounts.TABS_SENT, window, by = 10)
+        assertEquals(mapOf("tabs_sent" to Int.MAX_VALUE), PendingCounts.take(app))
+
+        val overBudget = PendingCounts.blockerRegexRulesOverBudget(app) { it() }
+        overBudget(0)
+        overBudget(-3)
+        overBudget(4)
+        assertEquals(mapOf(PendingCounts.BLOCKER_REGEX_RULES_OVER_BUDGET to 4), PendingCounts.take(app))
+    }
+
+    @Test
+    fun corruptPreferenceTypesAndStaleCountsWhileSharingIsOffNeverCrashOrLeak() {
+        val countsPrefs = app.getSharedPreferences("ardia-pending-counts", android.content.Context.MODE_PRIVATE)
+        val consentPrefs = app.getSharedPreferences("ardia-usage-consent", android.content.Context.MODE_PRIVATE)
+        UsageConsent.set(app, false)
+        countsPrefs.edit().clear().putString("tabs_sent", "not-an-int").putInt("stale", 5).commit()
+        assertEquals(emptyMap<String, Int>(), PendingCounts.peek(app))
+        assertEquals(emptyMap<String, Int>(), PendingCounts.take(app))
+
+        consentPrefs.edit().putString("sharing", "corrupt").putInt("generation", 3).commit()
+        assertEquals(false to 0L, UsageConsent.state(app))
+        UsageConsent.set(app, true)
+        PendingCounts.add(app, PendingCounts.TABS_SENT, UsageConsent.window(app), by = 2)
+        assertEquals(mapOf("tabs_sent" to 2), PendingCounts.take(app))
+    }
 }
 
 private object Monitors {

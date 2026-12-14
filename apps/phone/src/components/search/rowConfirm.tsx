@@ -1,11 +1,13 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { RowAction } from "../../state/browse/tabMenus";
 import { haptics } from "../../state/app/haptics";
 import { copy } from "../../lib/platformCopy";
+import { coverTray } from "../../state/search/trayBack";
 import { ConfirmDialog, showActionSheet, type Confirmation } from "../ui";
 
 export function useRowConfirm() {
   const [asking, setAsking] = useState<Confirmation | null>(null);
+  useEffect(() => (asking ? coverTray() : undefined), [asking]);
   const choose = useCallback((action: RowAction) => {
     if (!action.confirm) return action.run();
     const confirmation = {

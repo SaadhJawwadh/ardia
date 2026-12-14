@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ComponentProps } from "react";
-import { Platform, TextInput, type StyleProp, type TextStyle, type TextInputInstance } from "react-native";
+import { TextInput, type StyleProp, type TextStyle, type TextInputInstance } from "react-native";
 import Animated, { useAnimatedProps, type SharedValue } from "react-native-reanimated";
 import { withAlpha } from "../../lib/color";
 import { inlineOffer } from "../../lib/inlineOffer";
@@ -64,7 +64,6 @@ const CompletingInput = forwardRef<TrayInputHandle, Props>(function CompletingIn
       focus: () => field.current?.focus(),
       blur: () => field.current?.blur(),
       clearsInPlace: () => {
-        if (Platform.OS !== "ios") return false;
         field.current?.setText("", false);
         setTyped("");
         typedNow.current("");
@@ -124,7 +123,11 @@ const PlainInput = forwardRef<TrayInputHandle, Props>(function PlainInput({ star
     () => ({
       focus: () => input.current?.focus(),
       blur: () => input.current?.blur(),
-      clearsInPlace: () => false,
+      clearsInPlace: () => {
+        input.current?.clear();
+        typedNow.current("");
+        return true;
+      },
       discardDraft: () => {
         input.current?.clear();
         typedNow.current("");

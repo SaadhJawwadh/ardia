@@ -19,6 +19,9 @@ export type MenuInput = {
   canOfferDefaultBrowser?: boolean;
   translationLanguageName?: string | null;
   siteKnown?: boolean;
+  canHideItems?: boolean;
+  hiddenItemsCount?: number;
+  canOpenInApp?: boolean;
 };
 
 export type MenuModel = {
@@ -43,6 +46,10 @@ export type MenuModel = {
   siteSwitches: boolean;
   blockedCount: string | null;
   offersDefaultBrowser: boolean;
+  hideItems: boolean;
+  hiddenItemsCount: number;
+  clearHiddenItems: boolean;
+  openInApp: boolean;
 };
 
 export const zoomPercent = (zoom: number) => `${Math.round(zoom * 100)}%`;
@@ -55,10 +62,16 @@ export function nightShadeIsOn(mode: NightShadeMode, systemDark: boolean): boole
 
 const grouped = (count: number) => String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 
+const safeCount = (count: number | undefined): number => {
+  if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) return 0;
+  return Math.floor(count);
+};
+
 export function menuModel(input: MenuInput): MenuModel {
   const isWebPage = isSyncableUrl(input.url);
   const levels = input.zoomLevels.length ? input.zoomLevels : [1];
   const web = isWebPage && input.hasPage;
+  const hiddenItemsCount = safeCount(input.hiddenItemsCount);
   return {
     isWebPage,
     back: input.canGoBack,
@@ -81,8 +94,31 @@ export function menuModel(input: MenuInput): MenuModel {
     siteSwitches: isWebPage && (input.siteKnown ?? true),
     blockedCount: input.blockersEnabled && input.blockedRequests > 0 ? grouped(input.blockedRequests) : null,
     offersDefaultBrowser: (input.canOfferDefaultBrowser ?? true) && !input.isDefaultBrowser,
+    hideItems: web && (input.canHideItems ?? false),
+    hiddenItemsCount,
+    clearHiddenItems: web && hiddenItemsCount > 0,
+    openInApp: web && (input.canOpenInApp ?? false),
   };
 }
+
+export type MenuExtras = { canHideItems: boolean; hiddenItemsCount: number; canOpenInApp: boolean };
+
+export function withMenuExtras(model: MenuModel, extras: MenuExtras): MenuModel {
+  const web = model.isWebPage && model.pageRows;
+  const hiddenItemsCount = safeCount(extras.hiddenItemsCount);
+  return {
+    ...model,
+    hideItems: web && extras.canHideItems,
+    hiddenItemsCount,
+    clearHiddenItems: web && hiddenItemsCount > 0,
+    openInApp: web && extras.canOpenInApp,
+  };
+}
+
+export const hiddenItemsDetail = (count: number): string | null => {
+  const safe = safeCount(count);
+  return safe > 0 ? `${grouped(safe)} hidden` : null;
+};
 
 export function menuTitle(title: string, url: string, host: string | null, searchQuery: string | null): string {
   if (searchQuery) return searchQuery;

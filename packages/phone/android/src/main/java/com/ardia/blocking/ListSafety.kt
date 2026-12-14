@@ -85,7 +85,7 @@ internal object ListRegex {
                 source[index] == '\\' -> index += 2
                 source.startsWith("[:", index) -> {
                     val close = source.indexOf(":]", index + 2)
-                    index = if (close in 0 until to) close + 2 else index + 1
+                    index = if (close in 0 until to - 1) close + 2 else index + 1
                 }
                 source[index] == ']' -> return index
                 else -> index++
@@ -137,10 +137,12 @@ internal object ListRegex {
                     continue
                 }
                 char == '(' && (source.startsWith("(?P<", index) || (source.startsWith("(?<", index) && index + 3 < source.length && source[index + 3].isLetter())) -> {
-                    val close = source.indexOf('>', index)
-                    if (close > 0) {
+                    val nameStart = if (source.startsWith("(?P<", index)) index + 4 else index + 3
+                    var nameEnd = nameStart
+                    while (nameEnd < source.length && (source[nameEnd].isLetterOrDigit() || source[nameEnd] == '_')) nameEnd++
+                    if (nameEnd > nameStart && nameEnd < source.length && source[nameEnd] == '>') {
                         out.append("(?:")
-                        index = close + 1
+                        index = nameEnd + 1
                         continue
                     }
                 }

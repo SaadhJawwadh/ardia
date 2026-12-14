@@ -3,10 +3,6 @@ package com.ardia.blocking
 import java.io.File
 import java.io.IOException
 import java.net.URI
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
-import java.security.MessageDigest
 import java.util.Locale
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -19,93 +15,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
-
-sealed class FilterListState {
-    data object Ready : FilterListState()
-
-    data object Downloading : FilterListState()
-
-    data object Compiling : FilterListState()
-
-    data class Failed(val message: String) : FilterListState()
-
-    data object Offline : FilterListState()
-
-    data object TooLarge : FilterListState()
-}
-
-data class FilterListInfo(
-    val id: String,
-    val title: String,
-    val group: FilterListGroup,
-    val category: BlockingCategory,
-    val sourceUrl: String?,
-    val supportUrl: String?,
-    val languages: List<String>,
-    val isEnabled: Boolean,
-    val isDefault: Boolean,
-    val isCustom: Boolean,
-    val ruleCount: Int,
-    val skippedCount: Int,
-    val updatedAt: Long?,
-    val state: FilterListState,
-)
-
-data class MyFiltersResult(val ruleCount: Int, val skippedCount: Int, val isTooLarge: Boolean = false)
-
-data class FilterListsState(
-    val lists: List<FilterListInfo> = emptyList(),
-    val isUpdating: Boolean = false,
-    val isOffline: Boolean = false,
-    val lastUpdated: Long? = null,
-    val myFilters: String = "",
-    val myFiltersResult: MyFiltersResult = MyFiltersResult(0, 0),
-    val buildError: String? = null,
-) {
-    val enabledLists: List<FilterListInfo> get() = lists.filter { it.isEnabled }
-    val customListCount: Int get() = lists.count { it.isCustom }
-    val enabledRuleCount: Int get() = enabledLists.sumOf { it.ruleCount } + myFiltersResult.ruleCount
-
-    fun list(id: String): FilterListInfo? = lists.firstOrNull { it.id == id }
-}
-
-sealed class FilterListError(val message: String) {
-    data object InvalidAddress : FilterListError("Enter an address that starts with https://.")
-
-    data object AlreadyAdded : FilterListError("This list is already in your lists.")
-
-    class Unreachable(reason: String) : FilterListError(reason)
-
-    data object TooLarge : FilterListError("This list is too large for Ardia to use.")
-
-    data object NotAFilterList : FilterListError("This doesn’t look like a filter list. Check the address and try again.")
-}
-
-class FilterListException(val error: FilterListError) : Exception(error.message)
-
-@Serializable
-internal data class CustomFilterList(val id: String, val url: String, val title: String)
-
-@Serializable
-internal data class FilterListRecord(
-    val etag: String? = null,
-    val lastModified: String? = null,
-    val downloadedAt: Long? = null,
-    val ruleCount: Int = 0,
-    val skipped: Int = 0,
-)
-
-@Serializable
-internal data class FilterBuildRecord(
-    val lists: Map<String, FilterListRecord> = emptyMap(),
-    val builtAt: Long? = null,
-    val signature: String? = null,
-)
-
-class CompiledFilters internal constructor(val sources: List<EngineSource>, val revision: Long)
 
 class FilterLists(
     val directory: File,
@@ -120,6 +33,8 @@ class FilterLists(
     val budget: ListBudget = ListBudget(),
 ) {
     private val serial = Dispatchers.Default.limitedParallelism(1)
+    private val downloadLock = Mutex()
+    private val buildLock = Mutex()
     private var selection: MutableSet<String>
     private var custom: MutableList<CustomFilterList>
     private var myFilters: String
@@ -130,6 +45,7 @@ class FilterLists(
     private var isOffline = false
     private var lastUpdated: Long?
     private var buildError: String? = null
+    private val buildFailures = HashSet<String>()
     private var building: Deferred<Unit>? = null
     private var needsBuild = false
     private var revision = 0L
@@ -152,7 +68,7 @@ class FilterLists(
     init {
         val saved = store.strings(KEY_SELECTION)
         selection = if (saved != null) {
-            saved.toMutableSet()
+            saved.filter(::isSafeId).toMutableSet()
         } else {
             catalog.defaultSelection(languages, isMobile).toMutableSet().also { store.setStrings(KEY_SELECTION, it.sorted()) }
         }
@@ -162,9 +78,9 @@ class FilterLists(
         }
         custom = store.string(KEY_CUSTOM)?.let { text ->
             runCatching { blockingJson.decodeFromString(ListSerializer(CustomFilterList.serializer()), text) }.getOrNull()
-        }.orEmpty().toMutableList()
-        myFilters = store.string(KEY_MINE).orEmpty()
-        record = runCatching { blockingJson.decodeFromString(FilterBuildRecord.serializer(), recordFile.readText()) }.getOrNull() ?: FilterBuildRecord()
+        }.orEmpty().filter { isSafeCustomId(it.id) }.toMutableList()
+        myFilters = store.string(KEY_MINE)?.takeIf { it.length <= MAX_LIST_BYTES }.orEmpty()
+        record = FilterListFiles.loadRecord(recordFile)
         lastUpdated = record.lists.values.mapNotNull { it.downloadedAt }.maxOrNull()
         publish()
     }
@@ -178,8 +94,13 @@ class FilterLists(
     fun list(id: String): FilterListInfo? = mutableState.value.list(id)
 
     fun setEnabled(id: String, enabled: Boolean): Job = scope.launch(serial) {
+        if (!isSafeId(id)) return@launch
         val changed = if (enabled) selection.add(id) else selection.remove(id)
         if (!changed) return@launch
+        if (!enabled) {
+            states.remove(id)
+            buildFailures.remove(id)
+        }
         store.setStrings(KEY_SELECTION, selection.sorted())
         publish()
         if (enabled && record.lists[id]?.downloadedAt == null) download(listOf(id), allowExpensive = true, force = false)
@@ -219,7 +140,9 @@ class FilterLists(
     suspend fun addCustomList(url: String): FilterListInfo = withContext(serial) {
         val parsedUrl = runCatching { URI(url.trim()) }.getOrNull()
         val host = parsedUrl?.host
-        if (parsedUrl == null || parsedUrl.scheme?.lowercase() != "https" || host.isNullOrEmpty()) throw FilterListException(FilterListError.InvalidAddress)
+        if (parsedUrl == null || parsedUrl.scheme?.lowercase() != "https" || host.isNullOrEmpty() || !host.contains('.') || !parsedUrl.userInfo.isNullOrEmpty()) {
+            throw FilterListException(FilterListError.InvalidAddress)
+        }
         val address = parsedUrl.toString()
         val known = catalog.lists.flatMap { it.urls }.toSet() + custom.map { it.url }
         if (address in known) throw FilterListException(FilterListError.AlreadyAdded)
@@ -235,6 +158,8 @@ class FilterLists(
             fetch(address, null, allowExpensive = true) ?: throw FilterListException(FilterListError.NotAFilterList)
         } catch (error: FilterListException) {
             throw error
+        } catch (error: ResponseTooLargeException) {
+            throw FilterListException(FilterListError.TooLarge)
         } catch (error: Exception) {
             throw FilterListException(FilterListError.Unreachable(DownloadMessages.forError(error)))
         }
@@ -249,17 +174,26 @@ class FilterLists(
         } ?: throw FilterListException(FilterListError.TooLarge)
         if (parsed.convertedLines == 0) throw FilterListException(FilterListError.NotAFilterList)
         val title = title(fetched.text) ?: host
-        runCatching { writeText(sourceFile(id), fetched.text) }
-        record = record.copy(
-            lists = record.lists + (
-                id to FilterListRecord(fetched.etag, fetched.lastModified, clock(), ruleCount = 0, skipped = parsed.skippedLines)
-                ),
-        )
-        custom += CustomFilterList(id, address, title)
-        selection += id
-        saveCustom()
-        store.setStrings(KEY_SELECTION, selection.sorted())
-        saveRecord()
+        buildLock.withLock {
+            try {
+                withContext(Dispatchers.IO) {
+                    writeText(sourceFile(id), fetched.text)
+                    compiledFile(id).delete()
+                }
+            } catch (error: IOException) {
+                throw FilterListException(FilterListError.Unreachable(DownloadMessages.GENERIC))
+            }
+            record = record.copy(
+                lists = record.lists + (
+                    id to FilterListRecord(fetched.etag, fetched.lastModified, clock(), ruleCount = 0, skipped = parsed.skippedLines.coerceAtLeast(0))
+                    ),
+            )
+            custom += CustomFilterList(id, address, title)
+            selection += id
+            saveCustom()
+            store.setStrings(KEY_SELECTION, selection.sorted())
+            saveRecord()
+        }
         publish()
         rebuildOnSerial()
         list(id) ?: mutableState.value.lists.last()
@@ -267,23 +201,34 @@ class FilterLists(
 
     fun removeList(id: String): Job = scope.launch(serial) {
         if (custom.none { it.id == id }) return@launch
-        custom.removeAll { it.id == id }
-        selection.remove(id)
-        record = record.copy(lists = record.lists - id)
-        sourceFile(id).delete()
-        compiledFile(id).delete()
-        loaded.remove(id)
-        saveCustom()
-        store.setStrings(KEY_SELECTION, selection.sorted())
-        saveRecord()
+        buildLock.withLock {
+            custom.removeAll { it.id == id }
+            selection.remove(id)
+            states.remove(id)
+            buildFailures.remove(id)
+            record = record.copy(lists = record.lists - id)
+            withContext(Dispatchers.IO) {
+                sourceFile(id).delete()
+                compiledFile(id).delete()
+            }
+            loaded.remove(id)
+            saveCustom()
+            store.setStrings(KEY_SELECTION, selection.sorted())
+            saveRecord()
+        }
         publish()
         rebuildOnSerial()
     }
 
     suspend fun applyMyFilters(text: String): MyFiltersResult = withContext(serial) {
+        if (text.length > MAX_LIST_BYTES) {
+            myFiltersResult = MyFiltersResult(0, 0, isTooLarge = true)
+            publish()
+            return@withContext myFiltersResult
+        }
         myFilters = text
         store.setString(KEY_MINE, text)
-        val parsed = withContext(workDispatcher) { parseMine(text) }
+        val parsed = withContext(workDispatcher) { FilterListFiles.parseMine(text, budget) }
         myFiltersResult = parsed?.let { MyFiltersResult(it.convertedLines, it.skippedLines) } ?: MyFiltersResult(0, 0, isTooLarge = true)
         publish()
         rebuildOnSerial()
@@ -291,15 +236,21 @@ class FilterLists(
     }
 
     suspend fun resetToDefaults() = withContext(serial) {
-        selection = catalog.defaultSelection(languages, isMobile).toMutableSet()
-        for (list in custom) {
-            sourceFile(list.id).delete()
-            compiledFile(list.id).delete()
-            loaded.remove(list.id)
+        buildLock.withLock {
+            selection = catalog.defaultSelection(languages, isMobile).toMutableSet()
+            for (list in custom) {
+                states.remove(list.id)
+                buildFailures.remove(list.id)
+                withContext(Dispatchers.IO) {
+                    sourceFile(list.id).delete()
+                    compiledFile(list.id).delete()
+                }
+                loaded.remove(list.id)
+            }
+            custom = mutableListOf()
+            saveCustom()
+            store.setStrings(KEY_SELECTION, selection.sorted())
         }
-        custom = mutableListOf()
-        saveCustom()
-        store.setStrings(KEY_SELECTION, selection.sorted())
         publish()
         download(enabledIds().filter { record.lists[it]?.downloadedAt == null }, allowExpensive = true, force = false)
         rebuildOnSerial()
@@ -307,17 +258,26 @@ class FilterLists(
 
     suspend fun loadCompiled() = withContext(serial) {
         if (isDemo) return@withContext
-        val ids = enabledIds().filter { sourceFile(it).isFile }
-        val mine = myFilters
-        val previous = HashMap(loaded)
-        val started = System.nanoTime()
-        val output = withContext(workDispatcher) { compile(ids, mine, previous) }
-        lastBuildStats = BuildStats(output.reused, output.parsed, (System.nanoTime() - started) / 1_000_000)
-        replaceLoaded(ids, output)
-        myFiltersResult = output.mine?.let { MyFiltersResult(it.convertedLines, it.skippedLines) } ?: MyFiltersResult(0, 0, output.mineTooLarge)
-        for (id in output.tooLarge) states[id] = FilterListState.TooLarge
-        publishCompiled(ids, output.mine)
-        publish()
+        buildLock.withLock {
+            val ids = enabledIds().filter { FilterListFiles.isExistingRegularFile(sourceFile(it)) }
+            val mine = myFilters
+            val previous = HashMap(loaded)
+            val started = System.nanoTime()
+            val output = withContext(workDispatcher) { FilterListFiles.compile(ids, mine, previous, budget, ::sourceFile, ::compiledFile) }
+            lastBuildStats = BuildStats(output.reused, output.parsed, (System.nanoTime() - started) / 1_000_000)
+            replaceLoaded(output)
+            myFiltersResult = output.mine?.let { MyFiltersResult(it.convertedLines, it.skippedLines) } ?: MyFiltersResult(0, 0, output.mineTooLarge)
+            for (id in output.tooLarge) {
+                states[id] = FilterListState.TooLarge
+                buildFailures += id
+            }
+            for (id in output.failed) {
+                states[id] = FilterListState.Failed("Ardia couldn’t use this list’s rules. It keeps the last version that worked.")
+                buildFailures += id
+            }
+            publishCompiled(ids, output.mine)
+            publish()
+        }
     }
 
     suspend fun rebuild() = withContext(serial) { rebuildOnSerial() }
@@ -341,10 +301,12 @@ class FilterLists(
         }
         val task = scope.async(serial) {
             try {
-                do {
-                    needsBuild = false
-                    build()
-                } while (needsBuild)
+                buildLock.withLock {
+                    do {
+                        needsBuild = false
+                        build()
+                    } while (needsBuild)
+                }
             } finally {
                 building = null
             }
@@ -355,37 +317,46 @@ class FilterLists(
 
     private suspend fun build() {
         if (isDemo) return
-        val ids = enabledIds().filter { sourceFile(it).isFile }
+        val ids = enabledIds().filter { FilterListFiles.isExistingRegularFile(sourceFile(it)) }
         val signature = buildSignature(ids)
         if (signature == record.signature && (mutableCompiled.value != null || (ids.isEmpty() && myFilters.isEmpty()))) {
             lastBuildStats = BuildStats(ids.size, 0, 0)
             return
         }
-        val downloadStates = HashMap(states)
-        for (id in ids) if (states[id] == null) states[id] = FilterListState.Compiling
+        for (id in ids) if (states[id] == null || id in buildFailures) states[id] = FilterListState.Compiling
         publish()
         val started = System.nanoTime()
         val mine = myFilters
         val previous = HashMap(loaded)
-        val output = withContext(workDispatcher) { compile(ids, mine, previous) }
+        val output = withContext(workDispatcher) { FilterListFiles.compile(ids, mine, previous, budget, ::sourceFile, ::compiledFile) }
         var counts = record.lists
-        replaceLoaded(ids, output)
+        replaceLoaded(output)
         for ((id, list) in output.lists) {
             val entry = counts[id] ?: FilterListRecord()
-            counts = counts + (id to entry.copy(ruleCount = list.convertedLines, skipped = list.skippedLines))
+            counts = counts + (id to entry.copy(ruleCount = list.convertedLines.coerceAtLeast(0), skipped = list.skippedLines.coerceAtLeast(0)))
         }
         myFiltersResult = output.mine?.let { MyFiltersResult(it.convertedLines, it.skippedLines) } ?: MyFiltersResult(0, 0, output.mineTooLarge)
         val complete = output.failed.isEmpty() && output.tooLarge.isEmpty() && !output.mineTooLarge
         record = record.copy(lists = counts, signature = if (complete) signature else null, builtAt = clock())
         saveRecord()
         for (id in ids) {
-            states.remove(id)
-            if (id in output.tooLarge) {
-                states[id] = FilterListState.TooLarge
-            } else if (id in output.failed) {
-                states[id] = FilterListState.Failed("Ardia couldn’t use this list’s rules. It keeps the last version that worked.")
-            } else {
-                downloadStates[id]?.let { states[id] = it }
+            when {
+                id !in selection -> {
+                    states.remove(id)
+                    buildFailures.remove(id)
+                }
+                id in output.tooLarge -> {
+                    states[id] = FilterListState.TooLarge
+                    buildFailures += id
+                }
+                id in output.failed -> {
+                    states[id] = FilterListState.Failed("Ardia couldn’t use this list’s rules. It keeps the last version that worked.")
+                    buildFailures += id
+                }
+                id in buildFailures || states[id] == FilterListState.Compiling -> {
+                    states.remove(id)
+                    buildFailures.remove(id)
+                }
             }
         }
         buildError = when {
@@ -398,9 +369,9 @@ class FilterLists(
         publish()
     }
 
-    private fun replaceLoaded(ids: List<String>, output: CompileOutput) {
+    private fun replaceLoaded(output: FilterCompileOutput) {
         val included = output.lists.map { it.first }.toSet()
-        for (id in ids) if (id !in included) loaded.remove(id)
+        loaded.keys.retainAll(included)
         output.lists.forEach { (id, list) -> loaded[id] = list }
     }
 
@@ -415,101 +386,45 @@ class FilterLists(
         mutableCompiled.value = CompiledFilters(sources, revision)
     }
 
-    private class CompileOutput(
-        val lists: List<Pair<String, ParsedFilterList>>,
-        val mine: ParsedFilterList?,
-        val failed: Set<String>,
-        val tooLarge: Set<String>,
-        val mineTooLarge: Boolean,
-        val reused: Int,
-        val parsed: Int,
-    )
-
-    private fun compile(ids: List<String>, mine: String, previous: Map<String, ParsedFilterList>): CompileOutput {
-        val lists = ArrayList<Pair<String, ParsedFilterList>>()
-        val failed = HashSet<String>()
-        val tooLarge = HashSet<String>()
-        var reused = 0
-        var parsedCount = 0
-        var rules = 0
-        var chars = 0L
-        for (id in ids) {
-            val limit = budget.copy(
-                maxRulesPerList = minOf(budget.maxRulesPerList, budget.maxRulesTotal - rules),
-                maxCharsPerList = minOf(budget.maxCharsPerList, budget.maxCharsTotal - chars),
-            )
-            val keepPrevious = { previous[id]?.takeIf { it.ruleUnits <= limit.maxRulesPerList && it.textChars <= limit.maxCharsPerList } }
-            val source = sourceFile(id)
-            val size = source.length()
-            val modified = source.lastModified()
-            var list = if (limit.maxRulesPerList > 0) CompiledListFile.read(compiledFile(id), id, size, modified, limit) else null
-            if (list != null) {
-                reused++
-            } else {
-                list = try {
-                    if (limit.maxRulesPerList <= 0) throw FilterListTooLargeException(id)
-                    val parsed = source.bufferedReader(Charsets.UTF_8).use { FilterParser.parse(it, id, limit.maxRulesPerList, limit.maxCharsPerList) }
-                    parsedCount++
-                    runCatching { CompiledListFile.write(compiledFile(id), parsed, size, modified) }
-                    parsed
-                } catch (error: FilterListTooLargeException) {
-                    tooLarge += id
-                    keepPrevious()
-                } catch (error: OutOfMemoryError) {
-                    tooLarge += id
-                    keepPrevious()
-                } catch (error: IOException) {
-                    failed += id
-                    keepPrevious()
-                }
-            }
-            if (list != null) {
-                lists += id to list
-                rules += list.ruleUnits
-                chars += list.textChars
-            }
-        }
-        val owner = if (mine.isBlank()) null else parseMine(mine)
-        return CompileOutput(lists, owner, failed, tooLarge, mineTooLarge = !mine.isBlank() && owner == null, reused, parsedCount)
-    }
-
-    private fun parseMine(text: String): ParsedFilterList? = try {
-        FilterParser.parse(text, MY_FILTERS_ID, budget.maxRulesPerList, budget.maxCharsPerList)
-    } catch (error: FilterListTooLargeException) {
-        null
-    } catch (error: OutOfMemoryError) {
-        null
-    }
-
     private class Fetched(val text: String, val etag: String?, val lastModified: String?)
 
-    private suspend fun download(ids: List<String>, allowExpensive: Boolean, force: Boolean): Boolean {
-        if (ids.isEmpty() || isDemo) return false
+    private suspend fun download(ids: List<String>, allowExpensive: Boolean, force: Boolean): Boolean = downloadLock.withLock {
+        if (ids.isEmpty() || isDemo) return@withLock false
         isUpdating = true
         var changed = false
         var offline = false
         try {
             for (id in ids) {
+                if (!isSafeId(id)) continue
+                buildFailures.remove(id)
                 states[id] = FilterListState.Downloading
                 publish()
                 var outcome: FilterListState? = FilterListState.Failed(DownloadMessages.GENERIC)
                 for (url in sourceUrls(id)) {
                     try {
-                        val previous = if (force || !sourceFile(id).isFile) null else record.lists[id]
+                        val previous = if (force || !FilterListFiles.isExistingRegularFile(sourceFile(id))) null else record.lists[id]
                         val fetched = fetch(url, previous, allowExpensive)
                         if (fetched == null) {
                             if (previous != null) {
-                                record = record.copy(lists = record.lists + (id to previous.copy(downloadedAt = clock())))
+                                buildLock.withLock {
+                                    val latest = record.lists[id] ?: previous
+                                    record = record.copy(lists = record.lists + (id to latest.copy(downloadedAt = clock())))
+                                }
                                 outcome = null
                                 break
                             }
                             continue
                         }
-                        withContext(Dispatchers.IO) { writeText(sourceFile(id), fetched.text) }
-                        val entry = record.lists[id] ?: FilterListRecord()
-                        record = record.copy(
-                            lists = record.lists + (id to entry.copy(etag = fetched.etag, lastModified = fetched.lastModified, downloadedAt = clock())),
-                        )
+                        buildLock.withLock {
+                            withContext(Dispatchers.IO) {
+                                writeText(sourceFile(id), fetched.text)
+                                compiledFile(id).delete()
+                            }
+                            val entry = record.lists[id] ?: FilterListRecord()
+                            record = record.copy(
+                                lists = record.lists + (id to entry.copy(etag = fetched.etag, lastModified = fetched.lastModified, downloadedAt = clock())),
+                            )
+                        }
                         changed = true
                         outcome = null
                         break
@@ -517,40 +432,58 @@ class FilterLists(
                         offline = true
                         outcome = FilterListState.Offline
                         break
+                    } catch (error: ResponseTooLargeException) {
+                        outcome = FilterListState.TooLarge
+                    } catch (error: FilterListException) {
+                        outcome = if (error.error == FilterListError.TooLarge) FilterListState.TooLarge else FilterListState.Failed(error.error.message)
                     } catch (error: Exception) {
                         outcome = FilterListState.Failed(DownloadMessages.forError(error))
                     }
                 }
-                if (outcome == null) states.remove(id) else states[id] = outcome
+                if (id in selection) {
+                    if (outcome == null) states.remove(id) else states[id] = outcome
+                } else {
+                    states.remove(id)
+                }
             }
         } finally {
             isUpdating = false
         }
         isOffline = offline
-        saveRecord()
+        buildLock.withLock { saveRecord() }
         lastUpdated = record.lists.values.mapNotNull { it.downloadedAt }.maxOrNull()
         publish()
-        return changed
+        changed
     }
 
     private suspend fun fetch(url: String, previous: FilterListRecord?, allowExpensive: Boolean): Fetched? {
         val response = downloader.fetch(url, previous?.etag, previous?.lastModified, allowExpensive)
         if (response.status == 304) return null
         if (response.status !in 200..299) throw FilterListException(FilterListError.Unreachable(DownloadMessages.SERVER))
-        if (response.body.size >= MAX_LIST_BYTES) throw FilterListException(FilterListError.NotAFilterList)
+        if (response.body.size >= MAX_LIST_BYTES) throw FilterListException(FilterListError.TooLarge)
         val text = decode(response.body)
         if (!looksLikeFilterList(text)) throw FilterListException(FilterListError.NotAFilterList)
         return Fetched(text, response.etag, response.lastModified)
     }
 
     private fun buildSignature(ids: List<String>): String {
-        val parts = mutableListOf("format=${CompiledListFile.FORMAT}", "mine=${hash(myFilters)}")
+        val parts = mutableListOf(
+            "format=${CompiledListFile.FORMAT}",
+            "policy=${ListRegex.POLICY}",
+            "budget=${budget.maxRulesPerList}:${budget.maxCharsPerList}:${budget.maxRulesTotal}:${budget.maxCharsTotal}",
+            "mine=${hash(myFilters)}",
+        )
         for (id in ids) {
             val file = sourceFile(id)
             parts += "$id:${file.length()}:${file.lastModified()}"
         }
         return hash(parts.joinToString("|"))
     }
+
+    private fun isSafeId(id: String): Boolean =
+        id.isNotEmpty() && id.length <= 128 && !id.contains('/') && !id.contains('\\') && !id.contains("..") && id.none { it.code < 0x20 }
+
+    private fun isSafeCustomId(id: String): Boolean = id.startsWith("custom-") && id.length > 7 && isSafeId(id)
 
     private fun enabledIds(): List<String> =
         catalog.lists.map { it.id }.filter { it in selection } + custom.map { it.id }.filter { it in selection }
@@ -577,8 +510,8 @@ class FilterLists(
                 isEnabled = entry.id in selection,
                 isDefault = entry.id in defaults,
                 isCustom = false,
-                ruleCount = saved?.ruleCount ?: 0,
-                skippedCount = saved?.skipped ?: 0,
+                ruleCount = (saved?.ruleCount ?: 0).coerceAtLeast(0),
+                skippedCount = (saved?.skipped ?: 0).coerceAtLeast(0),
                 updatedAt = saved?.downloadedAt,
                 state = states[entry.id] ?: FilterListState.Ready,
             )
@@ -596,8 +529,8 @@ class FilterLists(
                 isEnabled = list.id in selection,
                 isDefault = false,
                 isCustom = true,
-                ruleCount = saved?.ruleCount ?: 0,
-                skippedCount = saved?.skipped ?: 0,
+                ruleCount = (saved?.ruleCount ?: 0).coerceAtLeast(0),
+                skippedCount = (saved?.skipped ?: 0).coerceAtLeast(0),
                 updatedAt = saved?.downloadedAt,
                 state = states[list.id] ?: FilterListState.Ready,
             )
@@ -615,9 +548,7 @@ class FilterLists(
 
     private fun saveCustom() = store.setString(KEY_CUSTOM, blockingJson.encodeToString(ListSerializer(CustomFilterList.serializer()), custom))
 
-    private fun saveRecord() {
-        runCatching { writeText(recordFile, blockingJson.encodeToString(FilterBuildRecord.serializer(), record)) }
-    }
+    private fun saveRecord() = FilterListFiles.saveRecord(recordFile, record)
 
     companion object {
         const val MY_FILTERS_ID = "my-filters"
@@ -639,85 +570,20 @@ class FilterLists(
                 directory, store, offlineDownloader, languages = listOf("en-US"), isMobile = true, scope = scope,
             )
             lists.isDemo = true
-            val counts = mapOf(
-                "ublock-filters" to (9460 to 14490), "ublock-badware" to (4375 to 628), "ublock-privacy" to (1115 to 741),
-                "ublock-unbreak" to (1954 to 617), "ublock-quick-fixes" to (239 to 265), "adguard-mobile" to (7015 to 927),
-                "easylist" to (84792 to 1001), "easyprivacy" to (56280 to 103), "urlhaus-1" to (77295 to 0),
-                "fanboy-cookiemonster" to (25393 to 2767), "plowe-0" to (3563 to 0),
-            )
-            val records = HashMap<String, FilterListRecord>()
-            lists.catalog.lists.forEachIndexed { offset, entry ->
-                val count = counts[entry.id] ?: ((2000 + (offset * 7919) % 30000) to ((offset * 131) % 900))
-                records[entry.id] = FilterListRecord(downloadedAt = now - (3600 + offset * 1700) * 1000L, ruleCount = count.first, skipped = count.second)
-            }
-            lists.record = FilterBuildRecord(records)
+            lists.record = FilterBuildRecord(FilterListFiles.demoRecords(lists.catalog, now))
             lists.lastUpdated = now - 3_600_000
             lists.publish()
             return lists
         }
 
-        fun looksLikeFilterList(text: String): Boolean {
-            val head = text.take(200_000)
-            if (head.contains("[Adblock") || head.contains("! Title:")) return true
-            if (head.contains("<html", ignoreCase = true) || head.contains("<!doctype", ignoreCase = true)) return false
-            var rules = 0
-            for (line in head.lineSequence()) {
-                if (line.startsWith("||") || line.contains("##") || line.startsWith("@@") || line.startsWith("0.0.0.0 ") || line.startsWith("127.0.0.1 ")) rules++
-                if (rules >= 3) break
-            }
-            return rules >= 1
-        }
+        fun looksLikeFilterList(text: String): Boolean = FilterListFiles.looksLikeFilterList(text)
 
-        fun title(text: String): String? {
-            for (line in text.take(4000).lineSequence()) {
-                if (line.startsWith("! Title:")) return line.removePrefix("! Title:").trim().ifEmpty { null }
-            }
-            return null
-        }
+        fun title(text: String): String? = FilterListFiles.title(text)
 
-        fun hash(text: String): String =
-            MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        fun hash(text: String): String = FilterListFiles.hash(text)
 
-        internal fun decode(bytes: ByteArray): String = try {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes))
-                .toString()
-        } catch (error: CharacterCodingException) {
-            String(bytes, Charsets.ISO_8859_1)
-        }
+        internal fun decode(bytes: ByteArray): String = FilterListFiles.decode(bytes)
 
-        internal fun writeText(file: File, text: String) {
-            file.parentFile?.mkdirs()
-            val temporary = File(file.parentFile, file.name + ".tmp")
-            temporary.writeText(text, Charsets.UTF_8)
-            if (!temporary.renameTo(file)) {
-                file.delete()
-                if (!temporary.renameTo(file)) throw IOException("could not save ${file.name}")
-            }
-        }
-    }
-}
-
-object FilterListAddress {
-    sealed class Validation {
-        data class Valid(val address: String) : Validation()
-
-        data class Invalid(val message: String) : Validation()
-
-        val url: String? get() = (this as? Valid)?.address
-    }
-
-    fun validate(text: String): Validation {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return Validation.Invalid("Enter the list’s address.")
-        val uri = runCatching { URI(trimmed) }.getOrNull()
-        val scheme = uri?.scheme?.lowercase()
-        val host = uri?.host
-        if (uri == null || (scheme != "https" && scheme != "http") || host == null || !host.contains('.')) {
-            return Validation.Invalid(FilterListError.InvalidAddress.message)
-        }
-        return Validation.Valid(trimmed)
+        internal fun writeText(file: File, text: String) = FilterListFiles.writeText(file, text)
     }
 }

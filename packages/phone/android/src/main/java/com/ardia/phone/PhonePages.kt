@@ -473,6 +473,10 @@ object PhonePages {
     private fun watch(page: Page): Boolean {
         if (watchers[page.id]?.isActive == true) return false
         val id = page.id
+        (page as? WebViewPage)?.onHiddenItemsChanged = { count ->
+            send(id, "page.hiddenItems", "count" to count)
+            refreshSiblingDistractions(id, page)
+        }
         watchers[id] = scope.launch {
             launch {
                 page.state.collect {
@@ -498,6 +502,44 @@ object PhonePages {
             launch { page.events.collect { event(page, it) } }
         }
         return true
+    }
+
+    private fun refreshSiblingDistractions(sourceId: String, source: WebViewPage) {
+        val host = com.ardia.browser.PageDistractions.hostKey(source.currentPageUrl()) ?: return
+        val count = source.hiddenItemsCount()
+        for (liveId in livePageIds()) {
+            if (liveId == sourceId) continue
+            val other = page(liveId) as? WebViewPage ?: continue
+            if (other.isPrivate == source.isPrivate && com.ardia.browser.PageDistractions.hostKey(other.currentPageUrl()) == host) {
+                other.refreshHiddenItems()
+                send(liveId, "page.hiddenItems", "count" to count)
+            }
+        }
+    }
+
+    fun hiddenItemsCount(pageId: String): Int {
+        val current = page(pageId) ?: return 0
+        val url = (current as? WebViewPage)?.currentPageUrl() ?: current.state.value.url
+        return (current as? WebViewPage)?.hiddenItemsCount() ?: com.ardia.browser.PageDistractionStores.forContext(app).count(url, current.isPrivate)
+    }
+
+    fun startHideItems(pageId: String): Boolean = (page(pageId) as? WebViewPage)?.startHideItems() == true
+
+    fun clearHiddenItems(pageId: String): Boolean {
+        val webPage = page(pageId) as? WebViewPage ?: return false
+        return webPage.clearHiddenItems()
+    }
+
+    fun canOpenInApp(context: Context, pageId: String): Boolean {
+        val current = page(pageId) ?: return false
+        val url = (current as? WebViewPage)?.currentPageUrl() ?: current.state.value.url
+        return com.ardia.browser.ExternalAppOpener.canOpenInApp(context, url)
+    }
+
+    fun openInApp(context: Context, pageId: String): Boolean {
+        val current = page(pageId) ?: return false
+        val url = (current as? WebViewPage)?.currentPageUrl() ?: current.state.value.url
+        return com.ardia.browser.ExternalAppOpener.openInApp(context, url)
     }
 
     private fun event(page: Page, event: PageEvent) {
@@ -549,6 +591,7 @@ object PhonePages {
     private fun privateBrowsingEnded() {
         notices?.endPrivateSession(null)
         sitePreferences.endPrivateBrowsing()
+        if (::app.isInitialized) com.ardia.browser.PageDistractionStores.forContext(app).endPrivateBrowsing()
         blocking.endPrivateBrowsing()
         snapshots.endPrivateBrowsing()
         popups.entries.removeAll { it.value.isPrivate }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PageMediaEvent } from "@ardia/phone-native";
-import { controlsThatFit, frontMedia, frontMediaOnSide, mediaFromEvent, withPending, miniPlayerLines, titleWithoutArtist, miniPlayerShows, positionAt, sessionsAfter, shelve, skipControls, withOptimisticState, withSession, type MiniPlayerScene, type PlayingMedia } from "./nowPlaying.ts";
+import { controlsThatFit, frontMedia, frontMediaOnSide, mediaFromEvent, withPending, miniPlayerLines, titleWithoutArtist, miniPlayerShows, positionAt, pruneMediaRecords, sessionsAfter, shelve, skipControls, withOptimisticSkip, withOptimisticState, withSession, type MiniPlayerScene, type PlayingMedia } from "./nowPlaying.ts";
 
 const event = (pageId: string, fields: Partial<PageMediaEvent> = {}): PageMediaEvent => ({
   name: "pages.media",
@@ -171,4 +171,30 @@ test("a page's close and its shown count last for its session and end with it", 
   assert.equal(sessionsAfter(sessions, event("c", { startedAt: 900 })), sessions);
   assert.deepEqual(sessionsAfter(sessions, event("a", { startedAt: 900 })), { b: 700 });
   assert.deepEqual(sessionsAfter(sessions, event("b", { state: "none" })), { a: 500 });
+});
+
+test("paused position updates and optimistic skips clamp cleanly without resetting or waking dismissed cards", () => {
+  const paused = media("a", { state: "paused", position: 20, duration: 100, at: 1_000, startedAt: 500 });
+  const shelf = shelve({}, event("a", { state: "paused", position: 950, duration: 100, at: 2_000, startedAt: 500 }));
+  assert.equal(shelf.a?.position, 100);
+  assert.deepEqual(sessionsAfter({ a: 500 }, event("a", { state: "paused", position: 42, at: 3_000, startedAt: 500 })), { a: 500 });
+
+  const forward = withOptimisticSkip(paused, 15, 4_000);
+  assert.equal(forward.state, "paused");
+  assert.equal(forward.position, 35);
+  assert.equal(forward.at, 4_000);
+  assert.equal(withOptimisticSkip(paused, -50, 4_000).position, 0);
+  assert.equal(withOptimisticSkip(paused, 500, 4_000).position, 100);
+
+  const pendingShelf = withPending({ a: paused }, { a: { state: "playing", position: 35, at: 4_000, until: 6_000 } }, 4_500);
+  assert.equal(pendingShelf.a?.state, "playing");
+  assert.equal(pendingShelf.a?.position, 35);
+  assert.equal(pendingShelf.a?.at, 4_000);
+});
+
+test("closed tabs are pruned from media records without breaking referential identity when all stay live", () => {
+  const records = { a: media("a"), b: media("b") };
+  assert.equal(pruneMediaRecords(records, new Set(["a", "b", "c"])), records);
+  const pruned = pruneMediaRecords(records, new Set(["b"]));
+  assert.deepEqual(Object.keys(pruned), ["b"]);
 });

@@ -53,6 +53,11 @@ object PageSwipe {
 
     fun commits(signed: Float, signedVelocity: Float, commit: Float, flick: Float): Boolean =
         signed > commit && signedVelocity > -50f || signed > flick && signedVelocity > 600f
+
+    fun continues(direction: SwipeDirection, dx: Float, dy: Float): Boolean {
+        val forward = signed(dx, direction)
+        return forward > 0f && forward > abs(dy) * DOMINANCE
+    }
 }
 
 object PullToRefreshRules {
@@ -63,6 +68,8 @@ object PullToRefreshRules {
     const val TIMEOUT_MILLIS = 8_000L
 
     fun begins(dx: Float, dy: Float, canScrollUp: Boolean): Boolean = dy > 0f && dy > abs(dx) * DOMINANCE && !canScrollUp
+
+    fun continues(dx: Float, dy: Float, canScrollUp: Boolean): Boolean = begins(dx, dy, canScrollUp)
 
     fun distance(pulled: Float): Float {
         if (pulled <= 0f) return 0f

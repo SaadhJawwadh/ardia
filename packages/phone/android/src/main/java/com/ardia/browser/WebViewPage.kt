@@ -84,6 +84,9 @@ internal class WebViewPage(
     private val scriptlets = PageScriptlets(register = { script -> webView?.let { registerScriptlets(it, script) } }, post = { engine.mainHandler.post(it) }, policyFor = ::scriptletsFor)
     private var nightShadeSource: String? = null
     private var nightShadeUrl: String? = null
+    private val zoomSession = PageZoomSession(engine.supportsDocumentStartScripts)
+    private val distractions = PageDistractionsController(engine.appContext, isPrivate, engine.supportsDocumentStartScripts)
+    internal var onHiddenItemsChanged: ((Int) -> Unit)? = null
     private var desktopRewritesShown = 0
     private var desktopStartShown = false
     private var desktopFinishedWidth: Double? = null
@@ -161,15 +164,6 @@ internal class WebViewPage(
     override fun makeLive() {
         if (webView != null || released) return
         if (!processRecovery.loadsWhenMadeLive(isShownNow())) return
-        val web = engine.createWebView(isPrivate)
-        configure(web)
-        webView = web
-        mutableView.value = web
-        viewMoved()
-        val zoom = engine.sitePreferences.pageZoom(mutableState.value.host, isPrivate) ?: 1.0
-        web.settings.textZoom = (zoom * 100).roundToInt()
-        update { it.copy(isLive = true, pageZoom = zoom, isDesktopSite = desktopSite) }
-        processRecovery.reloadStarted()
         val popup = popup
         this.popup = null
         val saved = savedBundle
@@ -177,6 +171,17 @@ internal class WebViewPage(
         val url = mutableState.value.url
         val pending = pendingUrl
         pendingUrl = null
+        media.restoreFrom(saved, pending, url)
+        val web = engine.createWebView(isPrivate)
+        configure(web)
+        webView = web
+        mutableView.value = web
+        viewMoved()
+        val zoom = PageZoomCss.clamp(engine.sitePreferences.pageZoom(mutableState.value.host, isPrivate) ?: 1.0)
+        zoomSession.install(web, zoom)
+        distractions.install(web, url)
+        update { it.copy(isLive = true, pageZoom = zoom, isDesktopSite = desktopSite) }
+        processRecovery.reloadStarted()
         when {
             popup != null -> {
                 pendingVisit = VisitKind.Link
@@ -200,6 +205,7 @@ internal class WebViewPage(
 
     override fun discard() {
         val web = webView ?: return
+        media.captureForDiscard(lastCommittedUrl ?: web.url ?: mutableState.value.url)
         savedBundle = Bundle().also { saveInto(web, it) }
         scrollAtDiscard = web.scrollY
         Log.i(LOG_TAG, "discard $id at scroll ${web.scrollY} of ${(web.contentHeight * web.resources.displayMetrics.density).toInt()}")
@@ -208,6 +214,7 @@ internal class WebViewPage(
 
     internal fun release() {
         released = true
+        media.forgetRestore()
         webView?.let(::tearDown)
         savedBundle = null
         popup = null
@@ -314,9 +321,9 @@ internal class WebViewPage(
     }
 
     override fun setPageZoom(zoom: Double) {
-        val clamped = PageZoom.clamp(zoom)
+        val clamped = PageZoomCss.clamp(zoom)
         applyZoom(clamped)
-        mutableState.value.host?.let { engine.sitePreferences.setPageZoom(it, isPrivate, if (clamped == 1.0) null else clamped) }
+        mutableState.value.host?.let { engine.sitePreferences.setPageZoom(it, isPrivate, if (PageZoomCss.isBaseline(clamped)) null else clamped) }
     }
 
     override fun zoomIn() {
@@ -479,6 +486,7 @@ internal class WebViewPage(
         installNightShade(web, nightShadeUrl ?: web.url)
         applyNightShade(web, engine.sitePreferences.nightShade(host, isPrivate))
         applyZoom(engine.sitePreferences.pageZoom(host, isPrivate) ?: 1.0)
+        distractions.onCommitOrFinished(web, currentPageUrl())
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility", "RequiresFeature")
@@ -546,6 +554,7 @@ internal class WebViewPage(
             WebViewCompat.addDocumentStartJavaScript(web, TouchScrollers.script, setOf("*"))
             WebViewCompat.addDocumentStartJavaScript(web, PageBlobs.script, setOf("*"))
             PageMediaScript.load(engine.appContext.assets, engine.mediaKeepsPlaying())?.let { WebViewCompat.addDocumentStartJavaScript(web, it, setOf("*")) }
+            media.prepareRestore(web, true)
             WebViewCompat.addDocumentStartJavaScript(web, PageSound.script, setOf("*"))
             PageMediaParking.watch(web) {
                 media.transferring()
@@ -559,8 +568,11 @@ internal class WebViewPage(
                 val data = if (message.type == WebMessageCompat.TYPE_STRING) message.data else null
                 when {
                     blobs.heard(data, origin.toString(), isMainFrame, reply) { reply.postMessage(it) } -> Unit
-                    media.heard(data, reply, mediaGeneration) -> Unit
+                    media.heard(data, reply, mediaGeneration, origin.toString(), isMainFrame, lastCommittedUrl ?: web.url ?: mutableState.value.url) -> Unit
                     sound.heard(data, reply) -> Unit
+                    distractions.heard(data, origin.toString(), isMainFrame, web, lastCommittedUrl ?: web.url ?: mutableState.value.url) { count ->
+                        onHiddenItemsChanged?.invoke(count)
+                    } -> Unit
                     data == PageScripts.NIGHT_SHADE_MESSAGE -> {
                         val host = BrowserUrl.host(origin.toString())
                         val sites = engine.sitePreferences
@@ -612,6 +624,7 @@ internal class WebViewPage(
     }
 
     private fun navigate(web: WebView, url: String, kind: VisitKind) {
+        media.navigatingTo(url)
         clearHistoryNavigationGuard()
         pendingVisit = kind
         val host = BrowserUrl.host(url)
@@ -642,10 +655,12 @@ internal class WebViewPage(
             web.saveState(bundle)
         }
         bundle.putBoolean(DESKTOP_SITE_KEY, desktopSite)
+        media.saveInto(bundle, lastCommittedUrl ?: web.url ?: mutableState.value.url)
     }
 
     private fun tearDown(web: WebView) {
         media.ended()
+        media.clearRestoreScript()
         mutableRequest.value?.dismiss()
         mutableRequest.value = null
         mutableFullscreen.value?.exit()
@@ -656,6 +671,8 @@ internal class WebViewPage(
         desktopViewportHandler = null
         nightShadeHandler = null
         scriptlets.forget()
+        zoomSession.forget()
+        distractions.forget()
         nightShadeSource = null
         nightShadeUrl = null
         blobs.reset()
@@ -682,6 +699,8 @@ internal class WebViewPage(
     internal fun prepareNavigation(web: WebView, url: String) {
         filterPageUrl = url
         installNightShade(web, url)
+        zoomSession.install(web, engine.sitePreferences.pageZoom(BrowserUrl.host(url), isPrivate) ?: 1.0)
+        distractions.install(web, url)
         installFilterScripts(web, url)
         if (web === webView && engine.supportsDocumentStartScripts) scriptlets.navigate(url)
     }
@@ -758,6 +777,7 @@ internal class WebViewPage(
         if (web !== webView) return
         logins.navigated()
         media.documentChanged()
+        distractions.resetPicker()
         viewMoved()
         filterPageUrl = url
         reportsContent = false
@@ -792,8 +812,9 @@ internal class WebViewPage(
             scrollTracker.reset()
         }
         scrollSource = ROOT_SCROLLER
-        val zoom = engine.sitePreferences.pageZoom(host, isPrivate) ?: 1.0
-        web.settings.textZoom = (zoom * 100).roundToInt()
+        val zoom = PageZoomCss.clamp(engine.sitePreferences.pageZoom(host, isPrivate) ?: 1.0)
+        zoomSession.install(web, zoom)
+        distractions.install(web, url)
         val keepsFailure = failedUrl != null && BrowserUrl.withoutFragment(failedUrl!!) == BrowserUrl.withoutFragment(url)
         if (!keepsFailure) failedUrl = null
         update {
@@ -824,14 +845,17 @@ internal class WebViewPage(
         if (isNavigatingHistory) {
             scheduleClearHistoryNavigation(HISTORY_SETTLE_GUARD_MILLIS)
         }
+        val finishedUrl = web.url ?: url
+        zoomSession.onDocumentCommitOrFinished(web, engine.sitePreferences.pageZoom(BrowserUrl.host(finishedUrl), isPrivate) ?: 1.0)
+        distractions.onCommitOrFinished(web, finishedUrl)
         update {
             it.copy(
-                url = web.url ?: url,
+                url = finishedUrl,
                 isLoading = false,
                 progress = 0f,
                 canGoBack = web.canGoBack(),
                 canGoForward = web.canGoForward(),
-                security = PageSecurity.of(web.url ?: url, sawInsecureContent),
+                security = PageSecurity.of(finishedUrl, sawInsecureContent),
             )
         }
         if (ErrorPages.takesFromPage(failedUrl)) readPageLook(web)
@@ -852,11 +876,14 @@ internal class WebViewPage(
 
     internal fun historyUpdated(web: WebView, url: String, isReload: Boolean) {
         if (web !== webView) return
+        media.navigatingTo(url)
         processRecovery.pageCommitted(PageHost.key(url))
         viewMoved()
         val previous = lastCommittedUrl
         lastCommittedUrl = url
         if (previous == null || BrowserUrl.withoutFragment(previous) != BrowserUrl.withoutFragment(url)) logins.navigated()
+        zoomSession.onDocumentCommitOrFinished(web, engine.sitePreferences.pageZoom(BrowserUrl.host(url), isPrivate) ?: 1.0)
+        distractions.onCommitOrFinished(web, url)
         val kind = pendingVisit
         pendingVisit = null
         val now = SystemClock.elapsedRealtime()
@@ -882,6 +909,7 @@ internal class WebViewPage(
     }
 
     internal fun startRendererNavigation(web: WebView, url: String, kind: VisitKind?) {
+        media.navigatingTo(url)
         if (kind == VisitKind.Link) clearHistoryNavigationGuard()
         failedUrl = null
         if (mutableState.value.failure != null) update { it.copy(failure = null) }
@@ -1029,6 +1057,18 @@ internal class WebViewPage(
     }
 
     internal fun currentHost(): String = mutableState.value.host ?: ""
+
+    internal fun currentPageUrl(): String? = lastCommittedUrl ?: webView?.url ?: mutableState.value.url
+
+    internal fun hiddenItemsCount(): Int = distractions.count(currentPageUrl())
+
+    internal fun startHideItems(): Boolean = webView?.let { distractions.startPicker(it, currentPageUrl()) } == true
+
+    internal fun clearHiddenItems(): Boolean = distractions.clear(webView, currentPageUrl()) { count -> onHiddenItemsChanged?.invoke(count) }
+
+    internal fun refreshHiddenItems() {
+        webView?.let { distractions.onCommitOrFinished(it, currentPageUrl()) }
+    }
 
     private fun launch(intent: Intent): Boolean {
         val activity = engine.hostActivity()
@@ -1246,9 +1286,10 @@ internal class WebViewPage(
     }
 
     private fun applyZoom(zoom: Double) {
-        webView?.settings?.textZoom = (zoom * 100).roundToInt()
+        val clamped = PageZoomCss.clamp(zoom)
+        webView?.let { zoomSession.applyInteractive(it, clamped) }
         viewMoved()
-        if (mutableState.value.pageZoom != zoom) update { it.copy(pageZoom = zoom) }
+        if (mutableState.value.pageZoom != clamped) update { it.copy(pageZoom = clamped) }
     }
 
     private fun applyNightShade(web: WebView, mode: NightShadeMode) {

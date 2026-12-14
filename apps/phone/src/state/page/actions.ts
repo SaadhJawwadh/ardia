@@ -121,10 +121,24 @@ function followOpenMenuHost() {
   if (!now || !pageUi().menuOpen || !tab || tab.id !== now.tabId) return;
   const url = tabUrl(tab);
   const host = hostOf(url);
-  if (host === now.host) return;
+  if (host === now.host) {
+    void refreshMenuExtras(now, url);
+    return;
+  }
   const moved: MenuOpening = { ...now, host };
   opening = moved;
   void readOpeningSite(moved, url).catch(() => undefined);
+  void refreshMenuExtras(moved, url);
+}
+
+async function refreshMenuExtras(forOpening: MenuOpening, url: string) {
+  const webPage = isSyncableUrl(url);
+  const [hiddenCount, openInApp] = await Promise.all([
+    webPage ? settled(() => pages.hiddenItemsCount(forOpening.tabId), 0) : Promise.resolve(0),
+    webPage ? settled(() => pages.canOpenInApp(forOpening.tabId), false) : Promise.resolve(false),
+  ]);
+  if (opening?.id !== forOpening.id || !showsHost(forOpening.tabId, forOpening.host)) return;
+  usePageUi.setState({ hiddenItemsTabId: forOpening.tabId, hiddenItemsCount: hiddenCount, openInAppTabId: forOpening.tabId, canOpenInApp: openInApp });
 }
 
 function writeSite(site: MenuSite): number {
@@ -182,13 +196,29 @@ async function showPageMenu(menuDocked: boolean) {
   const shown = pageUi().menuSite;
   const known = tab.isPrivate || !host ? null : (knownSites.get(host) ?? null);
   const startSite = known && sameSite(shown, known) ? shown : known;
-  usePageUi.setState({ menuOpen: true, menuOpening: thisOpening.id, menuPage: "main", menuDocked, titleFeedback: null, menuSite: startSite, translationAsk: null });
+  const sameTab = pageUi().hiddenItemsTabId === tab.id;
+  usePageUi.setState({
+    menuOpen: true,
+    menuOpening: thisOpening.id,
+    menuPage: "main",
+    menuDocked,
+    titleFeedback: null,
+    menuSite: startSite,
+    translationAsk: null,
+    hiddenItemsTabId: tab.id,
+    hiddenItemsCount: sameTab ? pageUi().hiddenItemsCount : 0,
+    openInAppTabId: tab.id,
+    canOpenInApp: false,
+  });
   markMenuPhase("open");
   if (menuDocked && !tab.isPrivate) countUsage("site_settings_sheet_opened");
-  const [, capabilities, translation] = await Promise.all([
+  const webPage = isSyncableUrl(url);
+  const [, capabilities, translation, hiddenCount, openInApp] = await Promise.all([
     readOpeningSite(thisOpening, url),
     settled(async () => pages.capabilities(), null),
     settled(() => pages.translation(), null),
+    webPage ? settled(() => pages.hiddenItemsCount(tab.id), 0) : Promise.resolve(0),
+    webPage ? settled(() => pages.canOpenInApp(tab.id), false) : Promise.resolve(false),
   ]);
   if (!tab.isPrivate) preparedSite = host;
   if (opening?.id !== thisOpening.id || !showsHost(tab.id, opening.host)) return;
@@ -196,7 +226,16 @@ async function showPageMenu(menuDocked: boolean) {
   const levels = capabilities?.pageZoomLevels;
   const menuTranslation = translation && !sameTranslation(ui.menuTranslation, translation) ? { languageName: translation.languageName, confirmed: translation.confirmed } : ui.menuTranslation;
   const zoomLevels = levels && !sameLevels(levels, ui.zoomLevels) ? levels : ui.zoomLevels;
-  if (menuTranslation !== ui.menuTranslation || zoomLevels !== ui.zoomLevels) usePageUi.setState({ menuTranslation, zoomLevels });
+  if (
+    menuTranslation !== ui.menuTranslation ||
+    zoomLevels !== ui.zoomLevels ||
+    ui.hiddenItemsTabId !== tab.id ||
+    ui.hiddenItemsCount !== hiddenCount ||
+    ui.openInAppTabId !== tab.id ||
+    ui.canOpenInApp !== openInApp
+  ) {
+    usePageUi.setState({ menuTranslation, zoomLevels, hiddenItemsTabId: tab.id, hiddenItemsCount: hiddenCount, openInAppTabId: tab.id, canOpenInApp: openInApp });
+  }
 }
 
 function menuSiteTarget() {
@@ -353,6 +392,46 @@ export function openInDefaultBrowser() {
   closePageMenu();
   const url = tab ? (usePages.getState().navigation[tab.id]?.url ?? tab.url) : null;
   if (url && isSyncableUrl(url)) quietly(() => openExternal(url));
+}
+
+export function canHideDistractingItems(): boolean {
+  try {
+    return pages.canHideItems();
+  } catch {
+    return false;
+  }
+}
+
+export function startHideDistractingItems() {
+  const tab = selectedTab();
+  const url = tab ? tabUrl(tab) : null;
+  if (!tab || !url || !isSyncableUrl(url)) return;
+  afterPageMenu(() => quietly(() => pages.startHideItems(tab.id)));
+}
+
+export function clearHiddenDistractingItems() {
+  const tab = selectedTab();
+  const url = tab ? tabUrl(tab) : null;
+  if (!tab || !url || !isSyncableUrl(url)) return;
+  afterPageMenu(() =>
+    quietly(async () => {
+      if (await pages.clearHiddenItems(tab.id)) {
+        usePageUi.setState({ hiddenItemsTabId: tab.id, hiddenItemsCount: 0 });
+        showToast("Hidden items restored", "checkmark");
+      }
+    }),
+  );
+}
+
+export function openCurrentInApp() {
+  const tab = selectedTab();
+  const url = tab ? tabUrl(tab) : null;
+  if (!tab || !url || !isSyncableUrl(url)) return;
+  afterPageMenu(() =>
+    quietly(async () => {
+      if (!(await pages.openInApp(tab.id))) showToast(NO_APP_FOR_LINK, "warning");
+    }),
+  );
 }
 
 export function pinCurrentToMac() {
@@ -762,6 +841,9 @@ function pageEvent(event: PageEngineEvent) {
       return;
     case "page.externalAppMissing":
       showToast(NO_APP_FOR_LINK, "warning");
+      return;
+    case "page.hiddenItems":
+      if (event.pageId === selectedId()) usePageUi.setState({ hiddenItemsTabId: event.pageId, hiddenItemsCount: event.count });
       return;
     case "page.summaryOpened": {
       const field = event.isPrivate ? null : pageSummaryOpenedCount(event.trigger);

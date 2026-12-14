@@ -8,13 +8,22 @@ import com.ardia.browser.BrowserUrl
 
 object PhoneSystemLinks {
     const val SOURCE_EXTRA = "com.ardia.SOURCE"
+    const val EXTRA_OPEN_URLS = "com.ardia.phone.OPEN_URLS"
+    const val EXTRA_SPACE_ID = "com.ardia.phone.SPACE_ID"
     private const val HANDLED_EXTRA = "com.ardia.phone.LINK_HANDLED"
     private const val HELD_SOURCE = "held"
     private const val INBOX_HOST = "inbox"
     private const val QUEUE_LIMIT = 20
+    private const val BATCH_LIMIT = 25
 
     private val sharedLink = Regex("(?i)\\bhttps?://[^\\s<>\"]+")
     private const val TRAILING = ".,;:!?)]}'\""
+
+    data class LocalHtml(val html: String, val title: String, val baseUrl: String)
+
+    fun interface LocalHtmlReader {
+        fun read(uri: Uri, mimeType: String?): LocalHtml?
+    }
 
     fun interface Listener {
         fun link(payload: Map<String, Any?>)
@@ -62,10 +71,10 @@ object PhoneSystemLinks {
         waiting.forEach { runCatching { current.link(it) } }
     }
 
-    fun link(intent: Intent?): Map<String, Any?>? {
+    fun link(intent: Intent?, localHtmlReader: LocalHtmlReader? = null): Map<String, Any?>? {
         intent ?: return null
         return when (intent.action) {
-            Intent.ACTION_VIEW -> intent.data?.let { view(it, intent.getStringExtra(SOURCE_EXTRA)) }
+            Intent.ACTION_VIEW -> intent.data?.let { view(it, intent, intent.getStringExtra(SOURCE_EXTRA), localHtmlReader) }
             Intent.ACTION_WEB_SEARCH, Intent.ACTION_SEARCH -> words(intent.getStringExtra(SearchManager.QUERY), "intent") ?: payload(SystemLink.Search(null), "intent")
             Intent.ACTION_PROCESS_TEXT -> words(intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString(), "intent")
             Intent.ACTION_SEND -> shared(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
@@ -73,18 +82,23 @@ object PhoneSystemLinks {
         }
     }
 
-    fun receive(intent: Intent?, restored: Boolean = false) {
+    fun receive(intent: Intent?, restored: Boolean = false, localHtmlReader: LocalHtmlReader? = null) {
         intent ?: return
         if (restored || intent.getBooleanExtra(HANDLED_EXTRA, false)) return
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-        val payload = link(intent) ?: return
+        val payload = link(intent, localHtmlReader) ?: return
         intent.putExtra(HANDLED_EXTRA, true)
         deliver(payload)
     }
 
-    fun activityStarted(intent: Intent?, restored: Boolean) {
+    fun activityStarted(intent: Intent?, restored: Boolean, localHtmlReader: LocalHtmlReader? = null) {
         if (!restored) synchronized(lock) { queued.clear() }
-        receive(intent, restored)
+        receive(intent, restored, localHtmlReader)
+    }
+
+    fun notifySavedShares() {
+        val current = synchronized(lock) { listener?.takeUnless { holding() } } ?: return
+        runCatching { current.link(mapOf("kind" to "savedShares", "source" to "share")) }
     }
 
     fun takeInitial(): Map<String, Any?>? = if (holding()) null else synchronized(lock) {
@@ -129,13 +143,51 @@ object PhoneSystemLinks {
         current?.let { runCatching { it.link(payload) } }
     }
 
-    private fun view(uri: Uri, declaredSource: String?): Map<String, Any?>? {
+    private fun view(uri: Uri, intent: Intent, declaredSource: String?, localHtmlReader: LocalHtmlReader?): Map<String, Any?>? {
         val scheme = uri.scheme?.lowercase() ?: return null
         if (scheme == "http" || scheme == "https") return mapOf("kind" to "open", "url" to uri.toString(), "source" to "web")
+        if (scheme == "content" || scheme == "file") {
+            val local = localHtmlReader?.read(uri, intent.type) ?: return null
+            return mapOf(
+                "kind" to "openLocalHtml",
+                "html" to local.html,
+                "title" to local.title,
+                "baseUrl" to local.baseUrl,
+                "source" to "intent",
+            )
+        }
         if (scheme != SystemLink.SCHEME) return null
-        val source = if (declaredSource == "shortcut") "shortcut" else "system"
+        val source = when (declaredSource) {
+            "shortcut" -> "shortcut"
+            "share" -> "share"
+            else -> "system"
+        }
         if (uri.host?.lowercase() == INBOX_HOST) return mapOf("kind" to "inbox", "source" to source)
-        return SystemLink.parse(uri.toString())?.takeIf(SyncOffer::allows)?.let { payload(it, source) }
+        val parsed = SystemLink.parse(uri.toString())?.takeIf(SyncOffer::allows) ?: return null
+        val spaceId = intent.getStringExtra(EXTRA_SPACE_ID)?.trim()?.ifEmpty { null }
+        val batch = intent.getStringArrayListExtra(EXTRA_OPEN_URLS)
+            ?.map { it.trim() }
+            ?.filter(BrowserUrl::isWeb)
+            ?.distinct()
+            ?.take(BATCH_LIMIT)
+            .orEmpty()
+        if (parsed is SystemLink.Open && batch.size > 1) {
+            return buildMap {
+                put("kind", "openBatch")
+                put("urls", batch)
+                if (spaceId != null) put("spaceId", spaceId)
+                put("source", source)
+            }
+        }
+        if (parsed is SystemLink.Open && (spaceId != null || batch.size == 1)) {
+            return buildMap {
+                put("kind", "open")
+                put("url", batch.firstOrNull() ?: parsed.url)
+                if (spaceId != null) put("spaceId", spaceId)
+                put("source", source)
+            }
+        }
+        return payload(parsed, source)
     }
 
     private fun words(text: String?, source: String): Map<String, Any?>? {

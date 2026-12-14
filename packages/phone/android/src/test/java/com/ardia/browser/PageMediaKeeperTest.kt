@@ -64,4 +64,23 @@ class PageMediaKeeperTest {
         keeper.claim("video", playing(startedAt = 310), now = 310)
         assertTrue(keeper.parks("video", 310 + PageMediaKeeper.PLAY_CONFIRM_MS))
     }
+
+    @Test
+    fun playAskedHoldsVideoWindowEvenAfterPausedGraceAndClearsOnNullClaim() {
+        val keeper = PageMediaKeeper()
+        keeper.claim("video", paused(at = 0), now = 0)
+        val afterGrace = SoundHold.GRACE_MILLIS + 100
+        assertNull(keeper.visibleHold(afterGrace, keepsPlaying = true))
+        assertFalse(keeper.hasPlayAsked(afterGrace))
+        keeper.playAsked("video", afterGrace)
+        assertTrue(keeper.hasPlayAsked(afterGrace + 100))
+        assertEquals("video", keeper.visibleHold(afterGrace + 100, keepsPlaying = true))
+        assertNull(keeper.visibleHold(afterGrace + 100, keepsPlaying = false))
+        assertNull(keeper.visibleHold(afterGrace + PageMediaKeeper.PLAY_CONFIRM_MS, keepsPlaying = true))
+        assertFalse(keeper.hasPlayAsked(afterGrace + PageMediaKeeper.PLAY_CONFIRM_MS))
+        keeper.playAsked("video", afterGrace + 5_000)
+        keeper.claim("video", null, now = afterGrace + 5_100)
+        assertFalse(keeper.hasPlayAsked(afterGrace + 5_100))
+        assertFalse(keeper.parks("video", afterGrace + 5_100))
+    }
 }

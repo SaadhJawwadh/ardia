@@ -51,7 +51,7 @@ class BlockingSettings(private val store: BlockingStore) {
             blocksAds = store.boolean(KEY_ADS) ?: true,
             blocksTrackers = store.boolean(KEY_TRACKERS) ?: true,
             hidesCookieBanners = store.boolean(KEY_COOKIES) ?: true,
-            exemptHosts = store.strings(KEY_EXEMPT)?.toSet() ?: emptySet(),
+            exemptHosts = store.strings(KEY_EXEMPT)?.mapNotNull { normalize(it).takeIf(String::isNotEmpty) }?.toSet() ?: emptySet(),
         ),
     )
 
@@ -94,6 +94,10 @@ class BlockingSettings(private val store: BlockingStore) {
         val exempt = exemptHosts
         val overrides = synchronized(lock) { if (isPrivate) HashMap(privateExemptions) else emptyMap() }
         if (exempt.isEmpty() && overrides.isEmpty()) return false
+        return matchesExempt(normalized, exempt, overrides)
+    }
+
+    private fun matchesExempt(normalized: String, exempt: Set<String>, overrides: Map<String, Boolean>): Boolean {
         var candidate = normalized
         while (true) {
             overrides[candidate]?.let { return it }
@@ -108,10 +112,11 @@ class BlockingSettings(private val store: BlockingStore) {
         val key = normalize(host)
         if (key.isEmpty()) return
         if (isPrivate) {
-            if (isExempt(host, isPrivate = true) == exempt) return
             synchronized(lock) {
+                val state = mutableState.value
+                if (matchesExempt(key, state.exemptHosts, privateExemptions) == exempt) return
                 privateExemptions[key] = exempt
-                snapshot = makeSnapshot(mutableState.value)
+                snapshot = makeSnapshot(state)
             }
             return
         }
@@ -187,7 +192,8 @@ class BlockedResourceCounter {
         if (amount <= 0) return
         while (true) {
             val current = mutableCount.value
-            if (mutableCount.compareAndSet(current, current + amount)) return
+            val next = if (amount > Int.MAX_VALUE - current) Int.MAX_VALUE else current + amount
+            if (mutableCount.compareAndSet(current, next)) return
         }
     }
 }

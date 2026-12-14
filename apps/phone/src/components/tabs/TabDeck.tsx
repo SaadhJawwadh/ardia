@@ -1035,13 +1035,15 @@ export const TabDeck = memo(function TabDeck() {
 
   const finishLeaving = (id: string, closesDeck: boolean) => {
     leavingIds.current.delete(id);
-    setLeavingCards((now) => now.filter((card) => card.id !== id));
-    runOnUI((gone: string) => {
-      "worklet";
-      const { [gone]: _left, ...rest } = leaving.value;
-      leaving.value = rest;
-      if (Object.keys(rest).length === 0) cancelAnimation(flyClock);
-    })(id);
+    if (deckMounted.current) {
+      setLeavingCards((now) => now.filter((card) => card.id !== id));
+      runOnUI((gone: string) => {
+        "worklet";
+        const { [gone]: _left, ...rest } = leaving.value;
+        leaving.value = rest;
+        if (Object.keys(rest).length === 0) cancelAnimation(flyClock);
+      })(id);
+    }
     if (closesDeck) closeTabFromDeck(id);
   };
 
@@ -1217,11 +1219,11 @@ export const TabDeck = memo(function TabDeck() {
         }
         scroll.value = deckScrollDuringDrag(g, startScroll.value, e.absoluteX - scrollFrom.value, count);
       })
-      .onEnd((e) => {
+      .onEnd((e, success) => {
         if (vertical.value) {
           touching.value = false;
           const card = dragIndex.value;
-          if (deckShouldClose(e.absoluteY - touchDown.value.absoluteY, e.velocityY, g.cardHeight)) {
+          if (success && deckShouldClose(e.absoluteY - touchDown.value.absoluteY, e.velocityY, g.cardHeight)) {
             runOnJS(flickTick)();
             const ids = orderIds.value;
             const id = ids[card];
@@ -1242,7 +1244,7 @@ export const TabDeck = memo(function TabDeck() {
           }
           return;
         }
-        const target = deckSettleTarget(g, scroll.value, e.velocityX, count);
+        const target = deckSettleTarget(g, scroll.value, success ? e.velocityX : 0, count);
         const settled = () => {
           "worklet";
           touching.value = false;
@@ -1251,7 +1253,7 @@ export const TabDeck = memo(function TabDeck() {
         };
         scroll.value = reduceMotion
           ? withTiming(target, { duration: tabsMotion.fade, easing: tabsCurve.easeOut }, settled)
-          : withSpring(target, { ...tabsMotion.settle, velocity: deckSettleVelocity(g, scroll.value, target, e.velocityX) }, settled);
+          : withSpring(target, { ...tabsMotion.settle, velocity: deckSettleVelocity(g, scroll.value, target, success ? e.velocityX : 0) }, settled);
       });
     const longPress = Gesture.LongPress()
       .withTestId("deckLongPress")
@@ -1269,11 +1271,15 @@ export const TabDeck = memo(function TabDeck() {
     const tap = Gesture.Manual()
       .withTestId("deckTap")
       .hitSlop(barBand)
-      .onTouchesDown((e) => {
+      .onTouchesDown((e, manager) => {
+        if (!deckOwnsInput() || deckPhase.value === DECK_PHASE.closing) {
+          manager.fail();
+          return;
+        }
         const touch = e.allTouches[0];
         if (!touch) return;
         tapFrom.value = { x: touch.x, y: touch.y };
-        if (!handsPageBar || grid || deckCommandPending() || deckPhase.value === DECK_PHASE.closing) return;
+        if (!handsPageBar || grid || deckCommandPending()) return;
         const pressed = deckCardAt(g, count, scroll.value, touch.x, touch.y, anchor, DECK_MOUNT_REACH);
         const pressedId = pressed >= 0 ? orderIds.value[pressed] : undefined;
         if (pressedId !== undefined) runOnJS(pressDestination)(pressedId);
@@ -1299,24 +1305,31 @@ export const TabDeck = memo(function TabDeck() {
   }, [g, count, anchor, reduceMotion, material, redesigned, grid, bottomRowTop, barBandBottom, panEnabled, longPressEnabled, measuresInteractions]);
 
   const cardMenuItems = (index: number): MenuItem[] => {
-    const tab = tabs.get(order[index] ?? "");
-    const closeCard = () => close(index, 0);
+    const id = order[index];
+    const tab = tabs.get(id ?? "");
+    const closeCard = () => {
+      const at = id ? latestActions.current.order.indexOf(id) : -1;
+      if (at >= 0) close(at, 0);
+    };
     if (!tab) return [{ label: "Close Tab", icon: "xmark", destructive: true, onPress: closeCard }];
     return deckCardMenu(tab, { devices: sendTargetsFor(tab), pinned: isTabPinned(tab), syncEnabled, spaces: redesigned ? spaceMoveTargets(tab) : [], icons: true }, closeCard);
   };
 
   const ask = (confirmation: Confirmation) => confirmInSheet(confirmation, () => setConfirmation(confirmation));
-  const confirmCloseAll = () =>
+  const totalCount = allTabs.length;
+  const confirmCloseAll = () => {
+    if (totalCount === 0) return;
     ask({
-      title: count === 1 ? "Close 1 Tab?" : `Close ${count} Tabs?`,
+      title: totalCount === 1 ? "Close 1 Tab?" : `Close ${totalCount} Tabs?`,
       message: privateCount ? "Incognito tabs aren’t saved. Other tabs stay in your Archive." : "They’ll stay in your Archive.",
-      action: count === 1 ? "Close Tab" : "Close All Tabs",
+      action: totalCount === 1 ? "Close Tab" : "Close All Tabs",
       run: () => {
         hideArchiveCard();
         haptics.press();
         closeAllFromDeck();
       },
     });
+  };
   const confirmLeaveIncognito = () =>
     ask({
       title: `${incognitoWords.closeIncognitoTabs}?`,
@@ -1525,7 +1538,7 @@ export const TabDeck = memo(function TabDeck() {
                 chromeStyle={chromeStyle}
                 onQuery={setNeedle}
                 onCloseIncognito={confirmLeaveIncognito}
-                onCloseAll={allTabs.length > 0 ? confirmCloseAll : undefined}
+                onCloseAll={!side && sideTabs.length > 0 ? confirmCloseAll : undefined}
                 menusShown={shown && phase.kind === "settled"}
                 onMenu={setChromeMenu}
               />
@@ -1565,7 +1578,7 @@ export const TabDeck = memo(function TabDeck() {
                       incognito={incognito}
                       privateCount={privateCount}
                       onCloseIncognito={confirmLeaveIncognito}
-                      onCloseAll={allTabs.length > 0 ? confirmCloseAll : undefined}
+                      onCloseAll={!side && sideTabs.length > 0 ? confirmCloseAll : undefined}
                       onQuery={setNeedle}
                       menusShown={shown && phase.kind === "settled"}
                       onMenu={setChromeMenu}

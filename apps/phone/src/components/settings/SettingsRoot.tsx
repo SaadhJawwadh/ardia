@@ -1,5 +1,6 @@
-import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import Animated, { FadeIn, FadeOut, LayoutAnimationConfig } from "react-native-reanimated";
+import { passwordsRowTitle } from "../../lib/passwords";
 import { destinationWords, dismissWords } from "../../lib/sharedWords";
 import { closeSettings, pushSettings } from "../../state/settings/nav";
 import { useSyncStatus } from "../../state/sync/hooks";
@@ -14,6 +15,7 @@ export function SettingsRoot() {
   const stacks = useWindowDimensions().fontScale >= settingsLayout.accessibilityFontScale;
   const material = useDesign() === "material";
   const passwords = usePasswordsOffered();
+  const passwordsTitle = passwordsRowTitle(Platform.OS === "ios" ? "ios" : "android");
   return (
     <SettingsPage
       title={destinationWords.settings}
@@ -28,7 +30,7 @@ export function SettingsRoot() {
       ) : null}
       {passwords ? (
         <Group>
-          <NavRow title="Passwords" icon="lockFill" tint={settingsTint.green} onPress={() => pushSettings({ page: "passwords" })} />
+          <NavRow title={passwordsTitle} icon="lockFill" tint={settingsTint.green} onPress={() => pushSettings({ page: "passwords" })} />
         </Group>
       ) : null}
       <SettingsPaneList />

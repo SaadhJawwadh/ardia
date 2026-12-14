@@ -22,11 +22,23 @@ class PageMediaPublisher<R : Any>(
 
     val currentGeneration: Int get() = generation
 
-    fun heard(data: String?, reply: R, from: Int): Boolean {
+    fun heard(data: String?, reply: R, from: Int, origin: String? = null): Boolean {
         if (data == null || !data.startsWith(PageMediaScript.PREFIX)) return false
         if (from != generation || data.length > PageMediaMessage.LONGEST_MESSAGE + PageMediaScript.PREFIX.length) return true
-        deliver(intake.offer(reply, data, clock(), wallClock()))
+        deliver(intake.offer(reply, data, clock(), wallClock(), origin))
         return true
+    }
+
+    fun bestSnapshot(url: String?, nowWallMs: Double = wallClock()): PageMediaRestore? {
+        val frame = intake.frames.best() ?: return null
+        val report = frame.report
+        val moved = if (report.state == PageMediaState.Playing && report.rate > 0.0) {
+            ((nowWallMs - frame.updatedWallMs).coerceAtLeast(0.0) / 1000.0) * report.rate
+        } else {
+            0.0
+        }
+        val position = report.position + moved
+        return PageMediaRestore.from(url, report, position, intake.frames.originOf(frame.reply))
     }
 
     fun fire(timer: Timer) {

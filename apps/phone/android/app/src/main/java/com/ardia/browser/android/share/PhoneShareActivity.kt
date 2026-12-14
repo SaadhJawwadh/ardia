@@ -13,6 +13,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.ardia.browser.android.BrowserActivity
+import com.ardia.browser.android.SystemIntents
 import com.ardia.browser.android.system.SystemDevice
 import com.ardia.browser.android.system.SystemStore
 import com.ardia.design.ArdiaTheme
@@ -49,6 +50,9 @@ class PhoneShareActivity : ComponentActivity() {
             finish = { session.shown?.get()?.finish() },
             cancel = { session.shown?.get()?.finish() },
             syncOffered = SyncOffer.isOffered,
+            saveLater = { urls, title, spaceId -> PhoneShare.saveForLater(app, session.key, urls, title, spaceId) },
+            sendToSpace = { shared, device, spaceId -> PhoneShare.send(app, session.key, shared, device, spaceId) },
+            openBatch = { urls, spaceId -> session.shown?.get()?.let { openBatchInMain(it, urls, spaceId) } ?: false },
         ).also { session.model = it }
         setContent {
             ArdiaTheme(darkTheme = isSystemInDarkTheme(), look = snapshot.look) {
@@ -68,6 +72,16 @@ class PhoneShareActivity : ComponentActivity() {
             false
         }
 
+        private fun openBatchInMain(activity: Activity, urls: List<String>, spaceId: String?): Boolean {
+            val intent = SystemIntents.shareOpen(activity, urls, spaceId) ?: return false
+            return try {
+                activity.startActivity(intent)
+                true
+            } catch (missing: ActivityNotFoundException) {
+                false
+            }
+        }
+
         fun sharedPage(intent: Intent?): SharedPage {
             if (intent?.action != Intent.ACTION_SEND || intent.type?.startsWith("text/") != true) return SharedPage.from(null, null)
             val text = runCatching { intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() }.getOrNull()?.take(TEXT_LIMIT)
@@ -80,13 +94,38 @@ class PhoneShareActivity : ComponentActivity() {
 object PhoneShare {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    suspend fun send(context: Context, key: String, page: SharedPage, device: SystemDevice): Boolean {
-        val url = page.url ?: return false
-        if (!PhoneBrowsingSource.isSyncable(url)) return false
-        val item = ShareSends.Pending(key, url, page.displayTitle, device.id, System.currentTimeMillis(), UsageConsent.window(context))
-        ShareSends.record(context, item)
-        val sent = ShareSends.send(context, item)
-        if (!sent) ShareSends.remove(context, key)
-        return sent
+    suspend fun send(context: Context, key: String, page: SharedPage, device: SystemDevice, profileSyncId: String? = null): Boolean {
+        val urls = page.urls.ifEmpty { listOfNotNull(page.url) }.filter(PhoneBrowsingSource::isSyncable)
+        if (urls.isEmpty()) return false
+        val window = UsageConsent.window(context)
+        val now = System.currentTimeMillis()
+        var allSent = true
+        urls.forEachIndexed { index, url ->
+            val itemKey = if (urls.size == 1) key else "$key-$index"
+            val title = if (urls.size == 1) page.displayTitle else ""
+            val item = ShareSends.Pending(itemKey, url, title, device.id, now, window, profileSyncId)
+            ShareSends.record(context, item)
+            val sent = ShareSends.send(context, item)
+            if (!sent) {
+                ShareSends.remove(context, itemKey)
+                allSent = false
+            }
+        }
+        return allSent
+    }
+
+    fun saveForLater(context: Context, key: String, urls: List<String>, title: String, spaceId: String?): Boolean {
+        val clean = urls.filter(PhoneBrowsingSource::isSyncable)
+        if (clean.isEmpty()) return false
+        return ShareSends.saveForLater(
+            context,
+            ShareSends.SavedShare(
+                key = key,
+                urls = clean,
+                title = if (clean.size == 1) title else "",
+                spaceId = spaceId,
+                at = System.currentTimeMillis(),
+            ),
+        )
     }
 }

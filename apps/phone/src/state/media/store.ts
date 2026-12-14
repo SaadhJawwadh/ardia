@@ -14,7 +14,7 @@ import { currentTabs, useTabs } from "../tabs/store";
 import { findTab } from "../tabs/tabsState";
 import { countUsage } from "../telemetry/telemetry";
 import { useVoice } from "../voice/store";
-import { frontMediaOnSide, miniPlayerShows, sessionsAfter, shelve, withPending, withSession, type MediaShelf, type PendingState, type PlayingMedia, type Sessions, type SkipControl } from "./nowPlaying";
+import { frontMediaOnSide, miniPlayerShows, pruneMediaRecords, sessionsAfter, shelve, withOptimisticSkip, withPending, withSession, type MediaShelf, type PendingState, type PlayingMedia, type Sessions, type SkipControl } from "./nowPlaying";
 
 type MediaState = { shelf: MediaShelf; pending: Readonly<Record<string, PendingState>>; dismissed: Sessions; counted: Sessions };
 
@@ -91,8 +91,13 @@ const tellPage = (media: PlayingMedia, command: PageMediaCommand, seconds?: numb
 
 export function toggleMediaPlayback(media: PlayingMedia) {
   const next = media.state === "playing" ? "paused" : "playing";
-  const until = Date.now() + PENDING_CONFIRM_MS;
-  useMedia.setState((state) => ({ pending: { ...state.pending, [media.pageId]: { state: next, until } } }));
+  const now = Date.now();
+  const until = now + PENDING_CONFIRM_MS;
+  useMedia.setState((state) => {
+    const existing = state.pending[media.pageId];
+    const kept = existing && existing.until > now ? existing : undefined;
+    return { pending: { ...state.pending, [media.pageId]: { ...kept, state: next, until } } };
+  });
   setTimeout(() => {
     if (useMedia.getState().pending[media.pageId]?.until === until) dropPending(media.pageId);
   }, PENDING_CONFIRM_MS);
@@ -103,8 +108,24 @@ export function toggleMediaPlayback(media: PlayingMedia) {
 }
 
 export function skipMedia(media: PlayingMedia, control: SkipControl) {
-  if (control.kind === "track") tellPage(media, control.command);
-  else tellPage(media, "skip", control.seconds);
+  if (control.kind === "track") {
+    void tellPage(media, control.command);
+  } else {
+    const now = Date.now();
+    const until = now + PENDING_CONFIRM_MS;
+    const optimistic = withOptimisticSkip(media, control.seconds, now);
+    useMedia.setState((state) => {
+      const existing = state.pending[media.pageId];
+      const kept = existing && existing.until > now ? existing : undefined;
+      return { pending: { ...state.pending, [media.pageId]: { ...kept, position: optimistic.position, at: now, until } } };
+    });
+    setTimeout(() => {
+      if (useMedia.getState().pending[media.pageId]?.until === until) dropPending(media.pageId);
+    }, PENDING_CONFIRM_MS);
+    void tellPage(media, "skip", control.seconds).then((accepted) => {
+      if (!accepted && useMedia.getState().pending[media.pageId]?.until === until) dropPending(media.pageId);
+    });
+  }
   countFor(media, "mini_player_controls_used");
 }
 
@@ -146,6 +167,17 @@ export function startMediaSettings() {
   push();
   usePreferences.subscribe(push);
 }
+
+useTabs.subscribe((tabs) => {
+  const live = new Set([...tabs.open, ...tabs.privates].map((tab) => tab.id));
+  useMedia.setState((state) => {
+    const shelf = pruneMediaRecords(state.shelf, live);
+    const pending = pruneMediaRecords(state.pending, live);
+    const dismissed = pruneMediaRecords(state.dismissed, live);
+    const counted = pruneMediaRecords(state.counted, live);
+    return shelf === state.shelf && pending === state.pending && dismissed === state.dismissed && counted === state.counted ? state : { shelf, pending, dismissed, counted };
+  });
+});
 
 export type MiniPlayerView = { media: PlayingMedia | null; shows: boolean; skipSeconds: number };
 

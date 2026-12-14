@@ -408,6 +408,16 @@ class PageViewModule : Module() {
 
         AsyncFunction("setInspectable") { inspectable: Boolean -> PhonePages.engine(context).isInspectable = inspectable }.runOnQueue(Queues.MAIN)
 
+        AsyncFunction("hiddenItemsCount") { pageId: String -> PhonePages.hiddenItemsCount(pageId) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("startHideItems") { pageId: String -> PhonePages.startHideItems(pageId) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("clearHiddenItems") { pageId: String -> PhonePages.clearHiddenItems(pageId) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("canOpenInApp") { pageId: String -> PhonePages.canOpenInApp(context, pageId) }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("openInApp") { pageId: String -> PhonePages.openInApp(context, pageId) }.runOnQueue(Queues.MAIN)
+
         View(PageView::class) {
             Events("onPageEvent")
 

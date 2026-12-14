@@ -24,7 +24,7 @@ class PageMediaIntake<R : Any> {
         answeredUntil = until
     }
 
-    fun offer(sender: R, data: String, now: Long, wallMs: Double): Heard<R>? {
+    fun offer(sender: R, data: String, now: Long, wallMs: Double, origin: String? = null): Heard<R>? {
         val holds = frames.holds(sender)
         val firstReport = if (holds) null else PageMediaMessage.firstReportToken(data)
         if (!budget.allows(sender, firstReport != null, now)) {
@@ -34,7 +34,7 @@ class PageMediaIntake<R : Any> {
         val message = PageMediaMessage.parse(data) ?: return null
         if (message.token in retired) return null
         frames.settle(now)
-        frames.heard(message, sender, now, wallMs)
+        frames.heard(message, sender, now, wallMs, origin)
         if (message is PageMediaMessage.Report) {
             owed -= sender
             unheard -= sender

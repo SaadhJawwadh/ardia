@@ -7,6 +7,7 @@ const browsing: LinkState = { onboarding: false, syncEnabled: true, canSearchByV
 
 test("a web link from another app opens in a new tab in front; anything else is ignored", () => {
   assert.deepEqual(linkAction({ kind: "open", url: " https://example.com/a " }, browsing), { kind: "openUrl", url: "https://example.com/a", origin: "link", fromAnotherApp: false });
+  assert.deepEqual(linkAction({ kind: "open", url: "https://example.com/a", spaceId: "work", source: "share" }, browsing), { kind: "openUrl", url: "https://example.com/a", origin: "link", fromAnotherApp: true, spaceId: "work" });
   assert.deepEqual(linkAction({ kind: "open", url: "javascript:alert(1)" }, browsing), { kind: "none" });
   assert.deepEqual(linkAction({ kind: "open", url: "file:///etc/hosts" }, browsing), { kind: "none" });
 });
@@ -30,6 +31,9 @@ test("a link held through onboarding or kept across a failed start is no longer 
 test("every kind of link survives being kept across a failed start", () => {
   const everyKind: { [Kind in IncomingLink["kind"]]: Extract<IncomingLink, { kind: Kind }> } = {
     open: { kind: "open", url: "https://example.com/", source: "web" },
+    openBatch: { kind: "openBatch", urls: ["https://a.example/", "https://b.example/"], spaceId: "work", source: "share" },
+    openLocalHtml: { kind: "openLocalHtml", html: "<h1>Hi</h1>", title: "hi.html", baseUrl: "https://local.invalid/", source: "intent" },
+    savedShares: { kind: "savedShares" },
     search: { kind: "search", query: "otters" },
     voiceSearch: { kind: "voiceSearch" },
     incognito: { kind: "incognito" },
@@ -39,7 +43,21 @@ test("every kind of link survives being kept across a failed start", () => {
     downloadFile: { kind: "downloadFile", id: "d1" },
   };
   const links = Object.values(everyKind);
-  assert.deepEqual(restoredLinks(keptLinks(links)), links);
+  for (const link of links) assert.deepEqual(restoredLinks(keptLinks([link])), [link]);
+});
+
+test("local html and batch share links validate urls and carry handoff flags", () => {
+  assert.deepEqual(
+    linkAction({ kind: "openLocalHtml", html: "<h1>Hi</h1>", title: "hi.html", baseUrl: "https://local.invalid/", source: "intent" }, browsing),
+    { kind: "openLocalHtml", html: "<h1>Hi</h1>", title: "hi.html", baseUrl: "https://local.invalid/", fromAnotherApp: true },
+  );
+  assert.deepEqual(linkAction({ kind: "openLocalHtml", html: "<h1>Hi</h1>", title: "hi.html", baseUrl: "file:///etc/passwd" }, browsing), { kind: "none" });
+  assert.deepEqual(
+    linkAction({ kind: "openBatch", urls: ["https://a.example/", "javascript:bad", "https://b.example/"], spaceId: "work", source: "share" }, browsing),
+    { kind: "openUrls", urls: ["https://a.example/", "https://b.example/"], origin: "link", fromAnotherApp: true, spaceId: "work" },
+  );
+  assert.deepEqual(linkAction({ kind: "openBatch", urls: ["javascript:bad"] }, browsing), { kind: "none" });
+  assert.deepEqual(linkAction({ kind: "savedShares" }, browsing), { kind: "savedShares" });
 });
 
 test("search, voice search and incognito open the tray, with the query filled when given", () => {
@@ -66,11 +84,12 @@ test("Mac tabs opens Spaces while syncing and Sync With Mac otherwise; the inbox
   assert.deepEqual(linkAction({ kind: "downloadFile", id: "d1" }, browsing), { kind: "previewFile", id: "d1" });
 });
 
-test("while onboarding is up a link waits, except the inbox, and only the last one runs after it ends", () => {
+test("while onboarding is up a link waits, except the inbox and saved shares, and only the last one runs after it ends", () => {
   const onboarding = { ...browsing, onboarding: true };
   assert.deepEqual(linkAction({ kind: "open", url: "https://example.com/" }, onboarding), { kind: "hold" });
   assert.deepEqual(linkAction({ kind: "macTabs" }, onboarding), { kind: "hold" });
   assert.deepEqual(linkAction({ kind: "inbox" }, onboarding), { kind: "inbox" });
+  assert.deepEqual(linkAction({ kind: "savedShares" }, onboarding), { kind: "savedShares" });
   assert.deepEqual(
     heldAfterOnboarding([
       { kind: "open", url: "https://a.example/" },
@@ -90,7 +109,7 @@ test("a link waiting at the end of onboarding is what shows, not the launch tray
 });
 
 test("a link leaves one surface: Spaces, Sync With Mac, a page or a tab close the tray, the voice screen and any sheet or menu first", () => {
-  for (const link of [{ kind: "macTabs" }, { kind: "open", url: "https://example.com" }, { kind: "tab", id: "t1" }] as const) {
+  for (const link of [{ kind: "macTabs" }, { kind: "open", url: "https://example.com" }, { kind: "tab", id: "t1" }, { kind: "openLocalHtml", html: "<b>hi</b>", title: "hi.html", baseUrl: "https://local.invalid/" }] as const) {
     assert.deepEqual(coversToClose(linkAction(link, browsing)), ALL_COVERS, link.kind);
     assert.deepEqual(coversToClose(linkAction(link, { ...browsing, syncEnabled: false })), ALL_COVERS, link.kind);
   }
@@ -105,6 +124,7 @@ test("an empty search link keeps the tray it reopens, voice keeps its screen, an
   assert.deepEqual(coversToClose(linkAction({ kind: "tab", id: "gone" }, browsing)), []);
   assert.deepEqual(coversToClose(linkAction({ kind: "macTabs" }, { ...browsing, onboarding: true })), []);
   assert.deepEqual(coversToClose(linkAction({ kind: "inbox" }, browsing)), []);
+  assert.deepEqual(coversToClose(linkAction({ kind: "savedShares" }, browsing)), []);
 });
 
 test("words from a link search at once, a page shared on iPhone keeps the share origin, and a tab link restores an archived tab but never opens a private one", () => {
