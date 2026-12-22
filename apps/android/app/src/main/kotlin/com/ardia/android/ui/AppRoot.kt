@@ -370,9 +370,9 @@ private fun BrowserRoot(browser: Browser, chooseFiles: (PageRequest) -> Unit, on
             val tab = selected
             if (pageMenu && tab != null && surface == Surface.Browsing) PageMenuSheet(browser, tab, page)
             linkMenu?.let { LinkMenuSheet(browser, it) }
-            if (request != null && surface == Surface.Browsing) PageRequestDialog(request, chooseFiles)
+            if (request != null && surface == Surface.Browsing) PageRequestDialog(request, chooseFiles, isPrivate = page?.isPrivate == true)
             if (request == null && surface == Surface.Browsing && !covered) page?.let { UntrustedCertificatePrompt(it, dismissedCertificates) }
-            if (peekRequest != null && surface == Surface.Browsing) PageRequestDialog(peekRequest, chooseFiles)
+            if (peekRequest != null && surface == Surface.Browsing) PageRequestDialog(peekRequest, chooseFiles, isPrivate = peek?.page?.isPrivate == true)
             if (peekRequest == null && surface == Surface.Browsing && !covered) peek?.page?.let { UntrustedCertificatePrompt(it, dismissedCertificates) }
             DownloadConfirmHost(browser)
             ReadingOverlays(browser.reading, page, browsing = surface == Surface.Browsing)

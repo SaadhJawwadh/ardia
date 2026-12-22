@@ -486,7 +486,7 @@ fun LinkMenuSheet(browser: Browser, menu: LinkMenu) {
 }
 
 @Composable
-fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit) {
+fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit, isPrivate: Boolean = false) {
     val context = LocalContext.current
     val title = remember(request.id) { runCatching { request.title(context) }.getOrDefault(request.host) }
     when (val kind = request.kind) {
@@ -511,7 +511,9 @@ fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (kind.message.isNotBlank()) Text(kind.message)
-                        OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true)
+                        NoPersonalizedLearning(isPrivate) {
+                            OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true)
+                        }
                     }
                 },
                 confirmButton = { TextButton(onClick = { request.answer(PageRequest.Answer.Text(text)) }) { Text("OK") } },
@@ -525,10 +527,12 @@ fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit
                 onDismissRequest = request::dismiss,
                 title = { Text(title) },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        runCatching { request.message(context) }.getOrNull()?.let { Text(it) }
-                        OutlinedTextField(value = user, onValueChange = { user = it }, singleLine = true, label = { Text("Username") })
-                        OutlinedTextField(value = password, onValueChange = { password = it }, singleLine = true, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation())
+                    NoPersonalizedLearning(isPrivate) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            runCatching { request.message(context) }.getOrNull()?.let { Text(it) }
+                            OutlinedTextField(value = user, onValueChange = { user = it }, singleLine = true, label = { Text("Username") })
+                            OutlinedTextField(value = password, onValueChange = { password = it }, singleLine = true, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation())
+                        }
                     }
                 },
                 confirmButton = { TextButton(onClick = { request.answer(PageRequest.Answer.Credential(user, password)) }) { Text("Sign In") } },

@@ -590,19 +590,21 @@ fun FindBar(page: Page, onClose: () -> Unit) {
         ) {
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 if (text.isEmpty()) Text("Find on Page", style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant)
-                BasicTextField(
-                    value = text,
-                    onValueChange = {
-                        text = it
-                        page.find(it)
-                    },
-                    singleLine = true,
-                    textStyle = MaterialType.bodyLarge.copy(color = scheme.onSurface),
-                    cursorBrush = SolidColor(scheme.secondary),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { page.findNext() }),
-                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                )
+                NoPersonalizedLearning(page.isPrivate) {
+                    BasicTextField(
+                        value = text,
+                        onValueChange = {
+                            text = it
+                            page.find(it)
+                        },
+                        singleLine = true,
+                        textStyle = MaterialType.bodyLarge.copy(color = scheme.onSurface),
+                        cursorBrush = SolidColor(scheme.secondary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { page.findNext() }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                    )
+                }
             }
             val found = result
             if (found != null && text.isNotEmpty()) {
