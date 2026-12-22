@@ -414,7 +414,7 @@ private fun PinnedTile(tile: ViewPinnedTile, modifier: Modifier, menu: String?, 
             Box(Modifier.fillMaxWidth().height(tileFaceHeight).clip(Corners.field).background(scheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
                 if (folder != null) Symbol(ArdiaSymbols.folderFill, size = 24.dp, tint = scheme.onSurfaceVariant) else TileIcon(tab.icon, tab.url, 24.dp)
             }
-            Text(title, style = MaterialType.labelSmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, style = MaterialType.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (folder != null) {
             ExpressiveMenu(expanded = menu == key, onDismissRequest = { onMenu(null) }) {

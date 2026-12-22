@@ -284,7 +284,7 @@ private fun InterfaceSpecimen(id: String, label: String, choice: ThemeChoice, se
                 .border(2.dp, if (selected) uiScheme.primary else Color.Transparent, Corners.field)
                 .padding(3.dp),
         ) {
-            StyleThumb(id = id, scheme = scheme, swatch = accent)
+            StyleThumb(id = id, scheme = scheme, swatch = accent, selected = selected)
         }
         Text(
             label,
@@ -307,7 +307,7 @@ private fun InterfaceSpecimen(id: String, label: String, choice: ThemeChoice, se
 }
 
 @Composable
-private fun StyleThumb(id: String, scheme: ColorScheme, swatch: Color) {
+private fun StyleThumb(id: String, scheme: ColorScheme, swatch: Color, selected: Boolean = false) {
     val barFill = when (id) {
         "material" -> scheme.surfaceContainerHighest
         "glass" -> androidx.compose.ui.graphics.lerp(swatch, Color.Black, 0.35f)
@@ -320,7 +320,7 @@ private fun StyleThumb(id: String, scheme: ColorScheme, swatch: Color) {
             .fillMaxWidth()
             .height(68.dp)
             .clip(Corners.control)
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), Corners.control),
+            .then(if (selected) Modifier else Modifier.border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), Corners.control)),
     ) {
         Column(
             Modifier
@@ -508,8 +508,8 @@ private fun ThemeSliderRow(
     val scheme = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(horizontal = SettingsLayout.rowInset, vertical = 8.dp).alpha(if (enabled) 1f else 0.38f)) {
         Row(Modifier.fillMaxWidth()) {
-            Text(title, Modifier.weight(1f), style = MaterialType.bodyLarge, color = scheme.onSurface)
-            Text(valueText, style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant)
+            Text(title, Modifier.weight(1f), style = MaterialType.bodyMedium, color = scheme.onSurface)
+            Text(valueText, style = MaterialType.bodyMedium.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
         }
         Slider(
             value = value,

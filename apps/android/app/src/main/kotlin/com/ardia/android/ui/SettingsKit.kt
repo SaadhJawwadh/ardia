@@ -396,7 +396,7 @@ internal fun SettingsNavRow(
             {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (value != null) {
-                        Text(value, style = MaterialType.bodySmall, color = valueColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(value, style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"), color = valueColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (dot) NoticeDot()
                     if (opensOutside) Symbol(ArdiaSymbols.arrowUpForward, size = 16.dp, tint = scheme.onSurfaceVariant)
@@ -564,7 +564,7 @@ internal fun SettingsHero(
         leading()
         Text(title, modifier = Modifier.semantics { heading() }, style = MaterialType.titleMedium, color = scheme.onSurface, textAlign = TextAlign.Center)
         if (!subtitle.isNullOrBlank()) {
-            Text(subtitle, style = MaterialType.bodySmall, color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            Text(subtitle, style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
         action?.let {
             Box(Modifier.padding(top = 6.dp), contentAlignment = Alignment.Center) { it() }

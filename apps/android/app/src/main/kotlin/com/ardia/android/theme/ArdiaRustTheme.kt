@@ -14,14 +14,21 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
-import androidx.compose.runtime.remember
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ardia.design.LocalArdiaDarkTheme
 import com.ardia.design.LocalProfileLook
 import com.ardia.design.LocalReduceMotion
@@ -235,23 +242,29 @@ object IncognitoInk {
 
 fun ColorScheme.incognito(): ColorScheme = copy(
     surface = IncognitoInk.sheet,
+    surfaceContainerLowest = IncognitoInk.backdropBottom,
+    surfaceContainerLow = IncognitoInk.sheet,
     surfaceContainer = IncognitoInk.card,
     surfaceContainerHigh = IncognitoInk.cardRaised,
+    surfaceContainerHighest = IncognitoInk.cardRaised,
+    surfaceVariant = IncognitoInk.card,
+    surfaceBright = IncognitoInk.cardRaised,
+    surfaceDim = IncognitoInk.backdropBottom,
     background = IncognitoInk.sheet,
 )
 
 object MaterialType {
-    val displaySmall = TextStyle(fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.Normal)
-    val headlineMedium = TextStyle(fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Normal)
-    val headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.Normal)
-    val titleLarge = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Normal)
+    val displaySmall = TextStyle(fontSize = 36.sp, lineHeight = 44.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.5).sp)
+    val headlineMedium = TextStyle(fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.5).sp)
+    val headlineSmall = TextStyle(fontSize = 24.sp, lineHeight = 32.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.25).sp)
+    val titleLarge = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.25).sp)
     val titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.15.sp)
     val titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.1.sp)
-    val bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.5.sp)
+    val bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.15.sp)
     val bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.25.sp)
-    val bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.4.sp)
+    val bodySmall = TextStyle(fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.25.sp)
     val labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.1.sp)
-    val labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.5.sp)
+    val labelMedium = TextStyle(fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.25.sp)
     val labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.5.sp)
 
     val typography = Typography(
@@ -315,6 +328,8 @@ fun classicScheme(accentHex: String, look: ProfileLook, dark: Boolean): ColorSch
     val primary = legible(if (neutral) accent.greyed else accent, canvas, toward)
     val lift = if (dark) LookRgb.white else LookRgb.black
     fun raised(amount: Double) = canvas.mixed(lift, amount).color
+    val raisedHigh = raised(if (dark) 0.12 else 0.05)
+    val muted = legible(label.mixed(canvas, 0.30), raisedHigh.lookRgb(), toward)
     return base.copy(
         primary = primary.color,
         onPrimary = readableOn(primary).color,
@@ -334,7 +349,7 @@ fun classicScheme(accentHex: String, look: ProfileLook, dark: Boolean): ColorSch
         surface = canvas.color,
         onSurface = label.color,
         surfaceVariant = raised(0.1),
-        onSurfaceVariant = label.mixed(canvas, 0.38).color,
+        onSurfaceVariant = muted.color,
         surfaceTint = primary.color,
         outline = label.mixed(canvas, 0.55).color,
         outlineVariant = label.mixed(canvas, 0.8).color,
@@ -343,9 +358,9 @@ fun classicScheme(accentHex: String, look: ProfileLook, dark: Boolean): ColorSch
         surfaceContainerLowest = canvas.mixed(if (dark) LookRgb.black else LookRgb.white, if (dark) 0.4 else 1.0).color,
         surfaceContainerLow = canvas.mixed(LookRgb.white, if (dark) 0.03 else 0.7).color,
         surfaceContainer = canvas.mixed(LookRgb.white, if (dark) 0.07 else 0.45).color,
-        surfaceContainerHigh = raised(if (dark) 0.12 else 0.05),
+        surfaceContainerHigh = raisedHigh,
         surfaceContainerHighest = raised(if (dark) 0.17 else 0.09),
-    )
+    ).withLegibleInverse()
 }
 
 @Immutable
@@ -358,7 +373,17 @@ fun barLookOf(choice: ThemeChoice, own: StoredTheme?, look: ProfileLook, dark: B
     if (choice.material) return BarLook()
     val tone = pageTone?.takeIf { choice.barMatchesPage && !incognito }?.let { Color(it) }
     val scheme = tone?.let {
-        it.lookRgb().luminance.let { luminance -> classicScheme(accentOf(own, look, luminance < PAGE_DARK_LUMINANCE), look, luminance < PAGE_DARK_LUMINANCE) }.copy(surfaceContainer = it.copy(alpha = 1f))
+        val barColor = it.copy(alpha = 1f)
+        val barRgb = barColor.lookRgb()
+        val isBarDark = barRgb.luminance < PAGE_DARK_LUMINANCE
+        val base = classicScheme(accentOf(own, look, isBarDark), look, isBarDark)
+        val ink = readableOn(barRgb)
+        val mutedInk = legible(ink.mixed(barRgb, 0.30), barRgb, ink)
+        base.copy(
+            surfaceContainer = barColor,
+            onSurface = ink.color,
+            onSurfaceVariant = mutedInk.color,
+        ).withLegibleInverse()
     }
     val tint = if (incognito) null else spaceTint(look, tone?.let { it.lookRgb().luminance < PAGE_DARK_LUMINANCE } ?: dark)
     return BarLook(
@@ -383,7 +408,16 @@ val LocalSyncedLook = staticCompositionLocalOf<SyncedLook?> { null }
 @Composable
 fun ArdiaRustTheme(choice: ThemeChoice, synced: SyncedLook? = null, incognito: Boolean = false, pageTone: Int? = null, content: @Composable () -> Unit) {
     val context = LocalContext.current
-    val reduceMotion = LocalReduceMotion.current || remember(context) { SystemAccessibility.reduceMotion(context) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var osReduceMotion by remember(context) { mutableStateOf(SystemAccessibility.reduceMotion(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) osReduceMotion = SystemAccessibility.reduceMotion(context)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val reduceMotion = LocalReduceMotion.current || osReduceMotion
     val system = isSystemInDarkTheme()
     val applied = remember(choice, synced, system) { choice.appliedDark(synced, system) }
     val own = remember(choice, synced, applied) { choice.themeAt(applied, synced) }
@@ -396,7 +430,7 @@ fun ArdiaRustTheme(choice: ThemeChoice, synced: SyncedLook? = null, incognito: B
     val bar = remember(choice, own, look, dark, incognito, pageTone) {
         barLookOf(choice, own, look, dark, incognito, pageTone)
     }
-    val motionScheme = remember { MotionScheme.expressive() }
+    val motionScheme = remember(reduceMotion) { if (reduceMotion) MotionScheme.standard() else MotionScheme.expressive() }
     CompositionLocalProvider(
         LocalAppDark provides dark,
         LocalArdiaDarkTheme provides dark,

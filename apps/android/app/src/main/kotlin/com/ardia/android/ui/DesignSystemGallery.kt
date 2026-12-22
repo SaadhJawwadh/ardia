@@ -158,7 +158,7 @@ private fun Swatch(color: Color, name: String, detail: String, modifier: Modifie
         Box(Modifier.size(GalleryLayout.swatch).clip(Corners.tile).background(color).border(1.dp, MaterialTheme.colorScheme.outlineVariant, Corners.tile))
         Column {
             Text(name, style = MaterialType.labelLarge, color = MaterialTheme.colorScheme.onSurface)
-            Text(detail, style = MaterialType.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(detail, style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -167,7 +167,7 @@ private fun Swatch(color: Color, name: String, detail: String, modifier: Modifie
 private fun ColorsGroup() {
     val semantic = SemanticColors.current
     val dark = LocalArdiaDarkTheme.current
-    GalleryCard("Colors", footer = "Twelve semantic roles lead. The neutral scale backs rest, hover and pressed fills.") {
+    GalleryCard("Colors", footer = "Twelve semantic roles lead. The neutral scale backs rest, focused and pressed fills.") {
         semantic.roles.chunked(2).forEach { pair ->
             Row(Modifier.fillMaxWidth()) {
                 pair.forEach { (name, color) -> Swatch(color, name, color.hex(), Modifier.weight(1f)) }
@@ -206,7 +206,7 @@ private fun ContrastGroup() {
                     Text(name, style = MaterialType.labelLarge, color = scheme.onSurface)
                     Text(
                         "%.2f:1 %s".format(ratio, if (ratio >= GalleryLayout.TEXT_AA) "AA" else "below AA"),
-                        style = MaterialType.bodySmall,
+                        style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"),
                         color = if (ratio >= GalleryLayout.TEXT_AA) scheme.onSurfaceVariant else scheme.error,
                     )
                 }
@@ -224,7 +224,7 @@ private fun RadiiGroup() {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Spacing.hairline)) {
                     Box(Modifier.size(GalleryLayout.tile).clip(shape.second).background(scheme.primaryContainer))
                     Text(shape.first, style = MaterialType.labelMedium, color = scheme.onSurface)
-                    Text(dpLabel(radius.second), style = MaterialType.bodySmall, color = scheme.onSurfaceVariant)
+                    Text(dpLabel(radius.second), style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
                 }
             }
         }
@@ -239,7 +239,7 @@ private fun SpacingGroup() {
     GalleryCard("Spacing") {
         Spacing.scale.forEach { step ->
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.small)) {
-                Text(dpLabel(step), modifier = Modifier.width(GalleryLayout.tile), style = MaterialType.bodySmall, color = scheme.onSurfaceVariant)
+                Text(dpLabel(step), modifier = Modifier.width(GalleryLayout.tile), style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
                 Box(Modifier.width(step * GalleryLayout.SPACING_SCALE).height(GalleryLayout.bar).clip(Corners.pill).background(scheme.primary))
             }
         }
@@ -270,7 +270,7 @@ private fun TypographyGroup() {
 private fun TypeSample(name: String, style: TextStyle) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(name, modifier = Modifier.weight(1f), style = style, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
-        Text("${style.fontSize.value.toInt()} sp", style = MaterialType.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("${style.fontSize.value.toInt()} sp", style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -302,7 +302,7 @@ private fun ButtonsGroup() {
 private fun ButtonStates(name: String, button: @Composable androidx.compose.foundation.layout.RowScope.(Boolean, Boolean) -> Unit) {
     Text(name, style = MaterialType.titleSmall, color = MaterialTheme.colorScheme.primary)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
-        listOf("Enabled", "Disabled", "Loading").forEach { label -> Text(label, modifier = Modifier.weight(1f), style = MaterialType.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        listOf("Enabled", "Disabled", "Loading").forEach { label -> Text(label, modifier = Modifier.weight(1f), style = MaterialType.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.tight), verticalAlignment = Alignment.CenterVertically) {
         button(true, false)

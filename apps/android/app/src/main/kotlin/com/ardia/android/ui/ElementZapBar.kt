@@ -39,16 +39,16 @@ import com.ardia.android.ArdiaRustApp
 import com.ardia.android.Launch
 import com.ardia.android.browse.ElementZapController
 import com.ardia.android.theme.ArdiaRustTheme
+import com.ardia.android.theme.MaterialType
 import com.ardia.android.theme.appearanceOf
 import com.ardia.android.browse.ZapState
 import com.ardia.design.ArdiaSymbols
-import com.ardia.design.ArdiaType
 import com.ardia.design.Corners
 import com.ardia.design.Motion
 import com.ardia.design.Spacing
 
 object ElementZapWords {
-    const val TITLE = "Hide Distracting Items"
+    const val TITLE = "Hide distracting items"
     const val PROMPT = "Tap something on the page to hide it"
     const val WIDER = "Wider"
     const val NARROWER = "Narrower"
@@ -86,7 +86,7 @@ fun ElementZapOverlay(controller: ElementZapController) {
         AnimatedVisibility(
             visible = state != null,
             enter = fadeIn(Motion.snappy.spec()) + slideInVertically(Motion.snappy.spec()) { it / 2 },
-            exit = fadeOut() + slideOutVertically { it / 2 },
+            exit = fadeOut(Motion.snappy.spec()) + slideOutVertically(Motion.snappy.spec()) { it / 2 },
         ) {
             state?.let { ElementZapBar(it, controller) }
         }
@@ -111,22 +111,22 @@ fun ElementZapBar(state: ZapState, controller: ElementZapController) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
             Symbol(ArdiaSymbols.eraserFill, tint = scheme.primary)
             Column(Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }) {
-                Text(ElementZapWords.TITLE, style = ArdiaType.headline, color = scheme.onSurface)
+                Text(ElementZapWords.TITLE, style = MaterialType.titleMedium, color = scheme.onSurface)
                 Text(
                     zapCaption(state),
-                    style = ArdiaType.footnote,
+                    style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"),
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            TextButton(onClick = controller::done) { Text(ElementZapWords.DONE, style = ArdiaType.headline) }
+            TextButton(onClick = controller::done) { Text(ElementZapWords.DONE, style = MaterialType.labelLarge) }
         }
         state.selector?.let { selector ->
             Text(
                 selector,
                 modifier = Modifier.fillMaxWidth().clip(Corners.tile).background(scheme.surfaceContainerHighest).padding(horizontal = Spacing.small, vertical = Spacing.hairline),
-                style = ArdiaType.caption.copy(fontFamily = FontFamily.Monospace),
+                style = MaterialType.bodySmall.copy(fontFamily = FontFamily.Monospace),
                 color = scheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -150,18 +150,26 @@ internal fun zapCaption(state: ZapState): String = when {
 @Composable
 private fun ZapButton(label: String, enabled: Boolean, modifier: Modifier, onClick: () -> Unit, primary: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
-    FilledTonalButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.heightIn(min = Bar.field),
-        shape = Corners.field,
-        contentPadding = PaddingValues(horizontal = Spacing.hairline),
-        colors = if (primary) {
-            ButtonDefaults.filledTonalButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary)
-        } else {
-            ButtonDefaults.filledTonalButtonColors()
-        },
-    ) {
-        Text(label, style = ArdiaType.footnote, maxLines = 1)
+    if (primary) {
+        FilledTonalButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = modifier.heightIn(min = Bar.field),
+            shape = Corners.field,
+            contentPadding = PaddingValues(horizontal = Spacing.hairline),
+            colors = ButtonDefaults.filledTonalButtonColors(containerColor = scheme.primary, contentColor = scheme.onPrimary),
+        ) {
+            Text(label, style = MaterialType.labelLarge, maxLines = 1)
+        }
+    } else {
+        TextButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = modifier.heightIn(min = Bar.field),
+            shape = Corners.field,
+            contentPadding = PaddingValues(horizontal = Spacing.hairline),
+        ) {
+            Text(label, style = MaterialType.labelLarge, maxLines = 1)
+        }
     }
 }

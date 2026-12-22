@@ -753,11 +753,9 @@ private fun GridTile(
                 }
                 groupName?.let { GroupBadge(it, Modifier.align(Alignment.BottomStart)) }
                 TabGroupMenu(menu, { menu = false }, browser, tab, groups, onNewGroup)
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .border(if (selected) TabGridGeometry.SELECTED_EDGE.dp else 1.dp, if (selected) scheme.primary else scheme.outlineVariant.copy(alpha = 0.5f), corner),
-                )
+                if (selected) {
+                    Box(Modifier.fillMaxSize().border(TabGridGeometry.SELECTED_EDGE.dp, scheme.primary, corner))
+                }
             }
             Box(
                 Modifier

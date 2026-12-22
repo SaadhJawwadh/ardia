@@ -675,7 +675,7 @@ internal fun AboutPane(browser: Browser, syncOffered: Boolean, open: (SettingsPa
         ArdiaLogoMark(Modifier.size(88.dp))
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text("Ardia", modifier = Modifier.semantics { heading() }, style = MaterialType.headlineMedium, color = scheme.onSurface)
-            Text("Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", style = MaterialType.bodyMedium, color = scheme.onSurfaceVariant)
+            Text("Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", style = MaterialType.bodyMedium.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
         }
     }
     if (AppUpdates.offered) AppUpdateGroup()

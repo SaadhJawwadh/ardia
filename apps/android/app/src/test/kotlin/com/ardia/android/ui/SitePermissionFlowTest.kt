@@ -51,7 +51,7 @@ class SitePermissionFlowTest {
         assertEquals("Camera and Microphone", SitePermissionWords.summary(listOf(SiteCapability.Microphone, SiteCapability.Camera)))
         assertEquals("Camera, Microphone, and Location", SitePermissionWords.summary(SiteCapability.entries))
         assertEquals("Revoke Location", SitePermissionWords.revoke(listOf(SiteCapability.Location)))
-        assertEquals("Revoke All", SitePermissionWords.revoke(listOf(SiteCapability.Camera, SiteCapability.Location)))
+        assertEquals("Revoke all", SitePermissionWords.revoke(listOf(SiteCapability.Camera, SiteCapability.Location)))
         assertEquals("Allowed: Camera and Microphone", SitePermissionWords.allowed(listOf(SiteCapability.Camera, SiteCapability.Microphone)))
     }
 }

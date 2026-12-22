@@ -255,7 +255,7 @@ private fun BrowsingScaffold(
         animationSpec = when {
             reduceMotion -> tween(0)
             docked -> tween(240, easing = Emphasized)
-            else -> tween(420, easing = FastOutSlowInEasing)
+            else -> tween(220, easing = EmphasizedDecelerate)
         },
         label = "dockTray",
     )
@@ -576,7 +576,7 @@ fun FindBar(page: Page, onClose: () -> Unit) {
             if (found != null && text.isNotEmpty()) {
                 Text(
                     if (found.total == 0) "0/0" else "${found.activeIndex + 1}/${found.total}",
-                    style = MaterialType.labelLarge,
+                    style = MaterialType.labelLarge.copy(fontFeatureSettings = "tnum"),
                     color = scheme.onSurfaceVariant,
                 )
             }

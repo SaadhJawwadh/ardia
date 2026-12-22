@@ -26,6 +26,9 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -186,7 +189,7 @@ private fun RuleEditor(
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = Corners.panel,
-        title = { Text(if (draft.id == null) "New Rule" else "Edit Rule", style = MaterialType.titleLarge) },
+        title = { Text(if (draft.id == null) "New rule" else "Edit rule", style = MaterialType.titleLarge) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.small)) {
                 Text("When a link matches", style = MaterialType.titleSmall, color = scheme.primary)
@@ -225,9 +228,22 @@ private fun RuleEditor(
 
 @Composable
 private fun ChoiceChips(options: List<Pair<String, Boolean>>, onPick: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
-        options.forEachIndexed { index, (label, selected) ->
-            FilterChip(selected = selected, onClick = { onPick(index) }, label = { Text(label, maxLines = 1) }, shape = Corners.pill)
+    if (options.size <= 3) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            options.forEachIndexed { index, (label, selected) ->
+                SegmentedButton(
+                    selected = selected,
+                    onClick = { onPick(index) },
+                    shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                )
+            }
+        }
+    } else {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+            options.forEachIndexed { index, (label, selected) ->
+                FilterChip(selected = selected, onClick = { onPick(index) }, label = { Text(label, maxLines = 1) }, shape = Corners.pill)
+            }
         }
     }
 }

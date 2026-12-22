@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -249,7 +251,7 @@ private fun ShelfTile(link: StartLink, plate: Color, ink: Color, onOpen: () -> U
     ) {
         Favicon(null, link.url, StartShelfLayout.favicon)
         Text(link.title.ifBlank { shownHost(link.url) }, style = MaterialType.bodyMedium, color = ink, maxLines = 2, minLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(shownHost(link.url), style = MaterialType.labelSmall, color = ink.copy(alpha = SECONDARY_INK), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(shownHost(link.url), style = MaterialType.bodySmall, color = ink.copy(alpha = SECONDARY_INK), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -284,11 +286,11 @@ fun StartCustomizeSheet(store: StartPreferencesStore, onAirTraffic: () -> Unit, 
             ToggleRow("Reading List", preferences.readingList) { on -> store.update { it.copy(readingList = on) } }
             ToggleRow("Bookmarks", preferences.bookmarks) { on -> store.update { it.copy(bookmarks = on) } }
             ToggleRow("Recent History", preferences.history) { on -> store.update { it.copy(history = on) } }
-            SheetHeading("Home Opens")
+            SheetHeading("Home opens")
             ChipRow(HomeBehavior.entries.map { it.label to (preferences.home == it) }) { index -> store.update { it.copy(home = HomeBehavior.entries[index]) } }
             SheetHeading("Backdrop")
             BackdropRow(preferences.backdropPreset) { preset -> store.update { it.copy(backdrop = preset?.key) } }
-            SheetHeading("Links From Other Apps")
+            SheetHeading("Links from other apps")
             Row(
                 Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onAirTraffic).padding(horizontal = Spacing.large, vertical = Spacing.small),
                 verticalAlignment = Alignment.CenterVertically,
@@ -326,9 +328,14 @@ private fun ToggleRow(title: String, on: Boolean, onChange: (Boolean) -> Unit) {
 
 @Composable
 private fun ChipRow(options: List<Pair<String, Boolean>>, onPick: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.large), horizontalArrangement = Arrangement.spacedBy(Spacing.tight)) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = Spacing.large)) {
         options.forEachIndexed { index, (label, selected) ->
-            FilterChip(selected = selected, onClick = { onPick(index) }, label = { Text(label) }, shape = Corners.pill)
+            SegmentedButton(
+                selected = selected,
+                onClick = { onPick(index) },
+                shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                label = { Text(label) },
+            )
         }
     }
 }
@@ -336,7 +343,7 @@ private fun ChipRow(options: List<Pair<String, Boolean>>, onPick: (Int) -> Unit)
 @Composable
 private fun BackdropRow(selected: ProfileLook.Preset?, onPick: (ProfileLook.Preset?) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.tight)) {
-        ChipRow(listOf("Space Theme" to (selected == null), "Palette" to (selected != null))) { index ->
+        ChipRow(listOf("Space theme" to (selected == null), "Palette" to (selected != null))) { index ->
             onPick(if (index == 0) null else selected ?: ProfileLook.Preset.entries.first())
         }
         if (selected != null) {

@@ -2,6 +2,8 @@ package com.ardia.android.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -12,15 +14,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.ardia.android.browse.SitePermissions
+import com.ardia.android.theme.MaterialType
 import com.ardia.phone.SiteCapability
 import com.ardia.phone.SiteGrant
 
 internal object SitePermissionWords {
     const val header = "Permissions"
     const val footer = "Sites you allowed to use your camera, microphone or location. Incognito tabs forget what you allow when they close."
-    const val revokeAll = "Revoke All"
+    const val revokeAll = "Revoke all"
+    const val revokeShort = "Revoke"
     const val cancel = "Cancel"
 
     fun name(capability: SiteCapability): String = when (capability) {
@@ -72,14 +78,17 @@ private fun RevokeSiteDialog(grant: SiteGrant, permissions: SitePermissions, clo
         onDismissRequest = close,
         title = { Text(grant.host) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(SitePermissionWords.allowed(kinds))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(SitePermissionWords.allowed(kinds), style = MaterialType.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (kinds.size > 1) {
                     kinds.forEach { kind ->
-                        TextButton(onClick = {
-                            close()
-                            permissions.revoke(grant.origin, kind)
-                        }) { Text(SitePermissionWords.revokeOne(kind), color = MaterialTheme.colorScheme.error) }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(SitePermissionWords.name(kind), Modifier.weight(1f), style = MaterialType.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                            TextButton(onClick = {
+                                close()
+                                permissions.revoke(grant.origin, kind)
+                            }) { Text(SitePermissionWords.revokeShort, color = MaterialTheme.colorScheme.error) }
+                        }
                     }
                 }
             }

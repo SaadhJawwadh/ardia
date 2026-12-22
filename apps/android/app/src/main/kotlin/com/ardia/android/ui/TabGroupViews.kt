@@ -139,7 +139,7 @@ internal fun GroupBadge(name: String, modifier: Modifier = Modifier) {
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Symbol(ArdiaSymbols.squareStack, size = 12.dp, tint = scheme.onSurfaceVariant)
-        Text(name, style = MaterialType.labelSmall, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(name, style = MaterialType.bodySmall, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -195,13 +195,10 @@ private fun TabGroupRow(browser: Browser, group: TabGroup, shape: Shape, onRenam
             Symbol(if (group.collapsed) ArdiaSymbols.chevronRight else ArdiaSymbols.chevronDown, tint = scheme.onSurfaceVariant)
             Column(Modifier.weight(1f)) {
                 Text(group.name, style = MaterialType.bodyLarge, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(TabGroupWords.tabCount(group.tabIds.size), style = MaterialType.bodyMedium, color = scheme.onSurfaceVariant, maxLines = 1)
+                Text(TabGroupWords.tabCount(group.tabIds.size), style = MaterialType.bodyMedium.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant, maxLines = 1)
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = { browser.setTabGroupCollapsed(group.id, !group.collapsed) }) {
-                Text(if (group.collapsed) TabGroupWords.expand else TabGroupWords.collapse, style = MaterialType.labelLarge, color = scheme.primary)
-            }
             TextButton(onClick = { onRename(group) }) {
                 Text(TabGroupWords.rename, style = MaterialType.labelLarge, color = scheme.primary)
             }

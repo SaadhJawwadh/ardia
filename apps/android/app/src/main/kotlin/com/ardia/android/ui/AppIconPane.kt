@@ -4,6 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.AdaptiveIconDrawable
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -199,12 +202,13 @@ private fun StyleSwitch(styles: List<AppIconStyle>, active: AppIconStyle, onShow
     ) {
         styles.forEach { style ->
             val selected = style == active
+            val fill by animateColorAsState(if (selected) scheme.primary else Color.Transparent, tween(180, easing = FastOutSlowInEasing), label = "iconSegment")
             Box(
                 Modifier
                     .weight(1f)
                     .heightIn(min = (SEGMENT_HEIGHT - SEGMENT_INSET * 2).dp)
                     .clip(thumb)
-                    .background(if (selected) scheme.primary else Color.Transparent)
+                    .background(fill)
                     .selectable(selected, role = Role.Tab) { onShow(style) },
                 contentAlignment = Alignment.Center,
             ) {

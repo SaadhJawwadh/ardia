@@ -158,7 +158,7 @@ private fun ReadingFilters(filter: ReadingFilter, shelf: ReadingShelf, onPick: (
             FilterChip(
                 selected = filter == option,
                 onClick = { onPick(option) },
-                label = { Text("${option.label} · ${shelf.count(option)}") },
+                label = { Text("${option.label} · ${shelf.count(option)}", style = MaterialType.labelLarge.copy(fontFeatureSettings = "tnum")) },
                 shape = Corners.pill,
                 leadingIcon = if (filter == option) ({ Symbol(ArdiaSymbols.checkmark, size = Bar.pillIcon) }) else null,
             )

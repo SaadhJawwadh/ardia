@@ -503,19 +503,19 @@ fun SuggestionRow(row: Suggestion, shape: Shape, onActivate: () -> Unit, onRefin
                 Text(row.query, modifier = Modifier.weight(1f), style = TextRole.Body.style, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 RefineSuggestion(row.query) { onRefine(row.query) }
             }
-            is Suggestion.Calc -> SuggestionText(row.value, row.expression, Modifier.weight(1f))
+            is Suggestion.Calc -> SuggestionText(row.value, row.expression, Modifier.weight(1f), tabular = true)
         }
     }
 }
 
 @Composable
-private fun SuggestionText(title: String, detail: String?, modifier: Modifier) {
+private fun SuggestionText(title: String, detail: String?, modifier: Modifier, tabular: Boolean = false) {
     val colors = SemanticColors.current
+    val titleStyle = if (tabular) TextRole.Label.style.copy(fontFeatureSettings = "tnum") else TextRole.Label.style
+    val detailStyle = if (tabular) TextRole.Caption.style.copy(fontFeatureSettings = "tnum") else TextRole.Caption.style
     Column(modifier, verticalArrangement = Arrangement.spacedBy(Spacing.micro)) {
-        Text(title, style = TextRole.Label.style, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (detail != null) {
-            Text(detail, style = TextRole.Caption.style, color = colors.supporting, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
+        Text(title, style = titleStyle, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (detail != null) Text(detail, style = detailStyle, color = colors.supporting, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

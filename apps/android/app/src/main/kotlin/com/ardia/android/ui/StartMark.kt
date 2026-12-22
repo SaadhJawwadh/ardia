@@ -2,7 +2,9 @@ package com.ardia.android.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import com.ardia.design.LocalReduceMotion
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -159,9 +161,10 @@ private object EyeShape {
 
 @Composable
 internal fun IncognitoMark(side: Dp, ink: Color, closed: Boolean = true) {
+    val reduceMotion = LocalReduceMotion.current
     val lidProgress by animateFloatAsState(
         targetValue = if (closed) 1f else 0f,
-        animationSpec = tween(220),
+        animationSpec = if (reduceMotion) snap() else tween(220, easing = SwiftEasing.easeOut),
         label = "incognitoLid",
     )
     Canvas(Modifier.size(side)) {

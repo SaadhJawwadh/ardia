@@ -17,6 +17,6 @@ object Spacing {
 }
 
 internal object SharedColors {
-    val formAccent = adaptive(ardiaColor(0x007AFF), ardiaColor(0x0A84FF))
-    val destructive = adaptive(ardiaColor(0xFF3B30), ardiaColor(0xFF453A))
+    val formAccent = adaptive(ardiaColor(0x0062CC), ardiaColor(0x0A84FF))
+    val destructive = adaptive(ardiaColor(0xC62828), ardiaColor(0xFF453A))
 }

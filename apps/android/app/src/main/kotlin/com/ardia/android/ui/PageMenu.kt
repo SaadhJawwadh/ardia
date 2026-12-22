@@ -399,7 +399,7 @@ internal fun ZoomRow(zoom: Double, onOut: () -> Unit, onIn: () -> Unit, onReset:
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BarIconButton(ArdiaSymbols.minus, "Zoom Out", onOut, enabled = PageZoom.previous(zoom) != null, size = 18.dp, width = 38.dp)
-            TextButton(onClick = onReset) { Text("${(zoom * 100).toInt()}%", style = MaterialType.labelLarge) }
+            TextButton(onClick = onReset) { Text("${(zoom * 100).toInt()}%", style = MaterialType.labelLarge.copy(fontFeatureSettings = "tnum")) }
             BarIconButton(ArdiaSymbols.plus, "Zoom In", onIn, enabled = PageZoom.next(zoom) != null, size = 18.dp, width = 38.dp)
         }
     }

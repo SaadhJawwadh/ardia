@@ -83,6 +83,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import com.ardia.android.R
+import com.ardia.design.LocalReduceMotion
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -185,9 +186,9 @@ private object OnboardingMotion {
     const val stepOutMs = 100
     const val reducedStepMs = 150
     const val closeMs = 150
-    const val riseDelayMs = 50L
-    const val riseMs = 360
-    const val riseReducedMs = 300
+    const val riseDelayMs = 0L
+    const val riseMs = 220
+    const val riseReducedMs = 160
     const val sheetStiffness = 305f
     const val reducedSheetInMs = 150
     const val reducedSheetOutMs = 100
@@ -217,7 +218,7 @@ private data class DefaultBrowserStatus(val isDefault: Boolean, val canAsk: Bool
 
 @Composable
 fun NativeOnboarding(browser: Browser, visible: Boolean) {
-    AnimatedVisibility(visible = visible, enter = EnterTransition.None, exit = fadeOut(tween(OnboardingMotion.closeMs))) {
+    AnimatedVisibility(visible = visible, enter = EnterTransition.None, exit = fadeOut(tween(OnboardingMotion.closeMs, easing = OnboardingMotion.easeOut))) {
         OnboardingFlow(browser)
     }
 }
@@ -239,18 +240,10 @@ private fun previousStep(step: OnboardingStep, steps: List<OnboardingStep>): Onb
 }
 
 @Composable
-private fun rememberReducedMotion(): Boolean {
-    val context = LocalContext.current
-    return remember(context) {
-        SystemSettings.Global.getFloat(context.contentResolver, SystemSettings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-    }
-}
-
-@Composable
 private fun OnboardingFlow(browser: Browser) {
     val store = browser.store
     val sync = rememberAndroidSync()
-    val reduced = rememberReducedMotion()
+    val reduced = LocalReduceMotion.current
     val keyboard = LocalSoftwareKeyboardController.current
     val steps = shownSteps(sync != null)
     var step by rememberSaveable { mutableStateOf(restoredStep(store.text(SettingKey.ONBOARDING_STEP), sync != null)) }
@@ -458,7 +451,7 @@ private fun ColumnScope.Page(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Heading(title, MaterialType.headlineMedium)
-        Crossfade(targetState = subtitle, animationSpec = tween(OnboardingMotion.closeMs), label = "onboardingSubtitle") { shown ->
+        Crossfade(targetState = subtitle, animationSpec = tween(OnboardingMotion.closeMs, easing = OnboardingMotion.easeOut), label = "onboardingSubtitle") { shown ->
             Text(shown, modifier = Modifier.fillMaxWidth(), style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
     }
@@ -526,7 +519,7 @@ private fun ColumnScope.Welcome(reduced: Boolean, advance: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Heading(AnnotatedString("Meet your new favorite browser"), MaterialType.headlineMedium)
-        Text("Get what you want twice as fast.", modifier = Modifier.fillMaxWidth(), style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        Text("Fast, private browsing with no ads or clutter.", modifier = Modifier.fillMaxWidth(), style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
     }
     Spacer(Modifier.weight(1f))
     Actions(top = OnboardingLayout.welcomeActionsTop, modifier = Modifier.graphicsLayer { alpha = appear.value.coerceIn(0f, 1f) }) {
@@ -609,19 +602,15 @@ private fun ColumnScope.DefaultBrowser(advance: () -> Unit) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(OnboardingLayout.browserWordsGap), horizontalAlignment = Alignment.CenterHorizontally) {
                 Heading(
                     AnnotatedString(if (status.isDefault) "Ardia is your default browser" else "Make Ardia your default browser"),
-                    TextStyle(fontSize = 28.sp, lineHeight = 34.sp),
+                    MaterialType.headlineMedium,
                 )
                 Text(
                     if (status.isDefault) "Links from other apps open in Ardia." else "Open links from other apps in Ardia.",
                     modifier = Modifier.fillMaxWidth(),
-                    style = TextStyle(fontSize = 17.sp, lineHeight = 22.sp),
+                    style = MaterialType.bodyLarge,
                     color = scheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
-            }
-            if (action != null) {
-                val second = if (status.canAsk) "Select Ardia" else "Choose Browser app"
-                OnboardingList(listOf(ListRow("1. Tap “$action”"), ListRow("2. $second")))
             }
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(OnboardingLayout.actionsGap)) {
                 if (action != null) {
@@ -655,12 +644,12 @@ private fun LinkBubble() {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     "The best tapas in Lisbon",
-                    style = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold),
+                    style = MaterialType.titleSmall.copy(fontWeight = FontWeight.Bold),
                     color = scheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text("timeout.com", style = TextStyle(fontSize = 12.sp, lineHeight = 16.sp), color = scheme.onSurfaceVariant)
+                Text("timeout.com", style = MaterialType.bodySmall, color = scheme.onSurfaceVariant)
             }
         }
         Box(Modifier.padding(bottom = 26.dp)) {
@@ -905,8 +894,8 @@ private fun ConnectSheet(sync: AndroidSync, visible: Boolean, reduced: Boolean, 
     val fade = spring<Float>(dampingRatio = 1f, stiffness = OnboardingMotion.sheetStiffness)
     AnimatedVisibility(
         visible = visible,
-        enter = if (reduced) fadeIn(tween(OnboardingMotion.reducedSheetInMs)) else slideInVertically(rise) { it } + fadeIn(fade),
-        exit = if (reduced) fadeOut(tween(OnboardingMotion.reducedSheetOutMs)) else slideOutVertically(rise) { it } + fadeOut(fade),
+        enter = if (reduced) fadeIn(tween(OnboardingMotion.reducedSheetInMs, easing = OnboardingMotion.easeOut)) else slideInVertically(rise) { it } + fadeIn(fade),
+        exit = if (reduced) fadeOut(tween(OnboardingMotion.reducedSheetOutMs, easing = OnboardingMotion.easeOut)) else slideOutVertically(rise) { it } + fadeOut(fade),
     ) {
         val scheme = MaterialTheme.colorScheme
         Box(

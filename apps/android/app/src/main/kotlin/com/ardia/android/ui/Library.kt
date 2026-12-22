@@ -280,9 +280,9 @@ fun ListItemRow(
         Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { leading() }
         Column(Modifier.weight(1f)) {
             Text(headline, style = MaterialType.bodyLarge, color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (supporting != null) Text(supporting, style = MaterialType.bodyMedium, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (supporting != null) Text(supporting, style = MaterialType.bodyMedium.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (trailing != null) Text(trailing, style = MaterialType.labelSmall, color = scheme.onSurfaceVariant)
+        if (trailing != null) Text(trailing, style = MaterialType.bodySmall.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
         trailingContent?.invoke()
     }
 }

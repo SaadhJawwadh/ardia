@@ -94,11 +94,11 @@ fun DownloadConfirmDialog(summary: DownloadSummary, onDownload: () -> Unit, onCa
         onDismissRequest = onCancel,
         shape = Corners.panel,
         icon = { Symbol(ArdiaSymbols.arrowDownCircleFill, tint = scheme.primary) },
-        title = { Text("Download File?", style = MaterialType.titleLarge) },
+        title = { Text("Download file?", style = MaterialType.titleLarge) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.hairline)) {
                 Text(summary.fileName, style = MaterialType.titleSmall, color = scheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(summary.detail, style = MaterialType.bodyMedium, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(summary.detail, style = MaterialType.bodyMedium.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         },
         confirmButton = { TextButton(onClick = onDownload) { Text("Download") } },
