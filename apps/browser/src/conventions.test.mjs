@@ -1625,6 +1625,31 @@ if (ARGS.includes("--expired")) {
     const files = spawnSync("git", ["-C", REPO, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "apps/android/app/src/main/*.kt"], { encoding: "utf8" }).stdout.split("\0").filter((path) => path && existsSync(REPO + path));
     assert.deepEqual(files.filter((path) => writes(readFileSync(REPO + path, "utf8"))).sort(), allowed, "keep a setting in CoreStore; a listed file that stops writing leaves the list");
   });
+  test("every Android text field a person can reach in Incognito tells the keyboard not to learn (#14184)", () => {
+    const fields = /(?<![\w.])(?:Basic|Outlined|Decorated)?TextField\s*\(/g;
+    const bare = (text) => {
+      const { code } = scanFile(text, "kotlin");
+      const covered = [];
+      for (const { index } of code.matchAll(/(?<!fun )\bNoPersonalizedLearning\s*\([^)]*\)\s*\{/g)) {
+        let at = code.indexOf("{", index);
+        const start = at;
+        for (let depth = 0; at < code.length; at++) {
+          if (code[at] === "{") depth++;
+          if (code[at] === "}" && !--depth) break;
+        }
+        covered.push([start, at]);
+      }
+      return [...code.matchAll(fields)].filter(({ index }) => !covered.some(([start, end]) => index > start && index < end)).length;
+    };
+    assert.equal(bare("BasicTextField(a)\nOutlinedTextField (b)\nNoPersonalizedLearning(on) { Box { BasicTextField(c) } }\nTextField(d)"), 3);
+    assert.equal(bare("NoPersonalizedLearning(on) { OutlinedTextField(a) }\nval x: TextFieldValue = y"), 0);
+    const settings = ["AirTrafficPane", "CustomSiteSearchesPane", "FilterListSettings", "SettingsHome"];
+    const wrappedByCaller = ["AddressField"];
+    const allowed = ["sync/SyncSettings", ...[...settings, ...wrappedByCaller].map((name) => `ui/${name}`)].map((name) => `apps/android/app/src/main/kotlin/com/ardia/android/${name}.kt`);
+    const files = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "apps/android/app/src/main/*.kt"]).toString().split("\0").filter((path) => path && existsSync(REPO + path));
+    assert.ok(files.length > 50);
+    assert.deepEqual(files.filter((path) => bare(readFileSync(REPO + path, "utf8"))).sort(), allowed.sort(), "wrap the field in NoPersonalizedLearning(incognito); a listed file that no longer needs it leaves the list");
+  });
   test("Swift tests open their UserDefaults with ScratchDefaults, because a named suite leaves a plist in ~/Library/Preferences", () => {
     const named = (text) => count(scanFile(text, "swift").code, /(?:\bUserDefaults|\.\s*init)\s*\(\s*suiteName\s*:/g);
     assert.equal(named('let a = UserDefaults(suiteName: name)\nlet b = UserDefaults\n  .init(\n    suiteName : "b")\nlet c = names.map(UserDefaults.init(suiteName:))\nlet d: UserDefaults? = .init(suiteName: name)\n'), 4);

@@ -110,6 +110,7 @@ private fun clock(ms: Long): String = DateFormat.getTimeInstance(DateFormat.SHOR
 @Composable
 fun LibraryScreen(browser: Browser, section: LibrarySection) {
     val scheme = MaterialTheme.colorScheme
+    val incognito by browser.incognito.collectAsState()
     var searching by remember(section) { mutableStateOf(false) }
     var query by remember(section) { mutableStateOf("") }
     var folders by remember { mutableStateOf(listOf<BookmarkFolderRef>()) }
@@ -139,7 +140,9 @@ fun LibraryScreen(browser: Browser, section: LibrarySection) {
                 BarIconButton(ArdiaSymbols.arrowRight, "Close Search", { searching = false; query = "" }, flipped = true, tint = scheme.onSurface)
                 Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
                     if (query.isEmpty()) Text("Search ${sectionNames.getValue(section)}", style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant)
-                    BasicTextField(query, { query = it }, singleLine = true, textStyle = MaterialType.bodyLarge.copy(color = scheme.onSurface), cursorBrush = SolidColor(scheme.primary), modifier = Modifier.fillMaxWidth().focusRequester(focus))
+                    NoPersonalizedLearning(incognito) {
+                        BasicTextField(query, { query = it }, singleLine = true, textStyle = MaterialType.bodyLarge.copy(color = scheme.onSurface), cursorBrush = SolidColor(scheme.primary), modifier = Modifier.fillMaxWidth().focusRequester(focus))
+                    }
                 }
                 if (query.isNotEmpty()) BarIconButton(ArdiaSymbols.xmark, "Clear Text", { query = "" })
             }
@@ -679,6 +682,7 @@ private fun DownloadList(browser: Browser, confirmDeleteAll: Boolean, onConfirme
 @Composable
 fun ArchiveScreen(browser: Browser) {
     val scheme = MaterialTheme.colorScheme
+    val incognito by browser.incognito.collectAsState()
     val snapshot by browser.snapshot.collectAsState()
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
@@ -707,7 +711,9 @@ fun ArchiveScreen(browser: Browser) {
             if (searching) {
                 Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
                     if (query.isEmpty()) Text("Search Archive", style = MaterialType.bodyLarge, color = scheme.onSurfaceVariant)
-                    BasicTextField(query, { query = it }, singleLine = true, textStyle = MaterialType.bodyLarge.copy(color = scheme.onSurface), cursorBrush = SolidColor(scheme.primary), modifier = Modifier.fillMaxWidth())
+                    NoPersonalizedLearning(incognito) {
+                        BasicTextField(query, { query = it }, singleLine = true, textStyle = MaterialType.bodyLarge.copy(color = scheme.onSurface), cursorBrush = SolidColor(scheme.primary), modifier = Modifier.fillMaxWidth())
+                    }
                 }
             } else {
                 Text("Archive", modifier = Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialType.titleLarge, color = scheme.onSurface)

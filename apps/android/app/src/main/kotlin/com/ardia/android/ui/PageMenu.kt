@@ -486,7 +486,7 @@ fun LinkMenuSheet(browser: Browser, menu: LinkMenu) {
 }
 
 @Composable
-fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit, isPrivate: Boolean = false) {
+fun PageRequestDialog(request: PageRequest, onChooseFiles: (PageRequest) -> Unit, isPrivate: Boolean) {
     val context = LocalContext.current
     val title = remember(request.id) { runCatching { request.title(context) }.getOrDefault(request.host) }
     when (val kind = request.kind) {
